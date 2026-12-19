@@ -17,3 +17,19 @@ cargo run --release --bin narrows -- relay --config relay.toml
 The listener accepts HTTP/1.1 and cleartext HTTP/2 with prior knowledge.
 The relay forwards credentials and streams upstream responses unchanged. A full or disconnected link returns 503 with Retry-After.
 WebSocket upgrades receive 426. Codex CLI 0.179.0 then switches to HTTP immediately.
+
+## Development
+
+Use x86_64 Linux with rustup, a C/C++ toolchain, CMake, pkg-config, just and cargo-deny.
+Run `rustup toolchain install` in the checkout to install the pinned Rust toolchain.
+Tests need loopback, signals, `/proc` and a filesystem supporting `fallocate`.
+
+- `just check` runs rustfmt, Clippy and the default test suite.
+- `just audit` checks sources, licenses, bans and RustSec advisories.
+  CI checks the first three on each PR and main push, and advisories weekly.
+
+To cut a release, tag the tested commit `vX.Y.Z` and push the tag. Download
+the GNU x86_64 archive and `SHA256SUMS` from the Release workflow artifact.
+To reproduce it locally, run `scripts/package.sh X.Y.Z` at that commit with
+Bash, Git, jq, GNU coreutils, GNU tar and gzip. Verify the archive with
+`(cd dist && sha256sum -c SHA256SUMS)`.
