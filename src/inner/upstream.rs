@@ -75,7 +75,7 @@ pub(super) async fn reserve_upstream<'a>(
     stop: &CancellationToken,
     budget: &mut WriteBudget,
 ) -> Result<Option<mpsc::Permit<'a, Bytes>>, u8> {
-    // A single COPY can fill all 16 slots before DNS/TCP/TLS completes.
+    // A single COPY can fill the queue before DNS/TCP/TLS completes.
     // Connect already has a deadline. Start timing stalls once the writer
     // can consume HTTP bytes, using the actual peer for named targets.
     let limit = match budget {
@@ -226,33 +226,28 @@ async fn forward(
     let (mut parts, mut body) = reply.into_parts();
     crate::headers::strip_hop_headers(&mut parts.headers);
     let sse = parts.status.is_success() && is_sse(&parts.headers);
-    enqueue(
-        output,
-        queued,
-        Frame(HEADERS, id, response(parts.status, &parts.headers)?),
-    )
-    .await?;
+    let headers = response(parts.status, &parts.headers)?;
+    enqueue(output, queued, HEADERS, id, headers.len(), || headers).await?;
     let mut encoder = ir::Encoder::default();
-    let mut records = Vec::new();
-
+    let event = async |record: ir::Record<'_>| {
+        enqueue(output, queued, EVENT, id, record.len(), || record.encode()).await
+    };
     loop {
-        let item = body.frame().await;
-        match item {
+        match body.frame().await {
             Some(Ok(frame)) => {
                 let Ok(data) = frame.into_data() else {
                     continue;
                 };
-                for chunk in data.chunks(MAX_RECORD) {
-                    encoder.push(chunk, sse, &mut records);
-                    for bytes in records.drain(..) {
-                        enqueue(output, queued, Frame(EVENT, id, bytes)).await?;
+                let mut input = data.as_ref();
+                while !input.is_empty() {
+                    if let Some(record) = encoder.next(&mut input, sse) {
+                        event(record).await?;
                     }
                 }
             }
             end => {
-                encoder.flush(&mut records);
-                for bytes in records {
-                    enqueue(output, queued, Frame(EVENT, id, bytes)).await?;
+                if let Some(record) = encoder.tail() {
+                    event(record).await?;
                 }
                 return ensure(end.is_none(), "upstream response body failed");
             }

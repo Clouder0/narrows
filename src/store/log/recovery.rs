@@ -79,24 +79,30 @@ impl Log {
     }
 
     fn restore(&mut self, path: &Path) -> io::Result<()> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
         ensure(
-            path.metadata()?.len() <= MAX_CHECKPOINT,
-            "checkpoint exceeds size limit",
+            (40..=MAX_CHECKPOINT).contains(&len),
+            "invalid checkpoint size",
         )?;
-        let data = fs::read(path)?;
-        ensure(data.len() >= 36, "truncated checkpoint header")?;
-        let (bytes, mut checksum) = data.split_at(data.len() - 4);
-        ensure(
-            CRC.checksum(bytes) == checksum.get_u32_le(),
-            "checkpoint checksum mismatch",
-        )?;
-        let mut buf = &bytes[28..];
-        let n = buf.get_u32_le() as usize;
-        ensure(buf.len() >= 8 * n, "truncated checkpoint file table")?;
+        let mut input = BufReader::with_capacity(256 << 10, file);
+        let mut digest = CRC.digest();
+        let mut read = |bytes: &mut [u8]| -> io::Result<()> {
+            input.read_exact(bytes)?;
+            digest.update(bytes);
+            Ok(())
+        };
+        let mut prefix = [0; 32];
+        read(&mut prefix)?;
+        let n = (&prefix[28..]).get_u32_le() as usize;
+        ensure(40 + 8 * n as u64 <= len, "truncated checkpoint file table")?;
         let mut ends = self.ends.clone();
-        let mut missing = BTreeSet::new();
+        let mut mask = 0u64;
         let mut retired = BTreeSet::new();
         for _ in 0..n {
+            let mut pair = [0; 8];
+            read(&mut pair)?;
+            let mut buf = &pair[..];
             let i = buf.get_u32_le();
             let end = buf.get_u32_le();
             if end == u32::MAX {
@@ -112,29 +118,35 @@ impl Log {
                 )?;
                 ends.insert(i, end);
             } else {
-                missing.insert(i);
+                mask |= 1 << (i % 64);
             }
         }
-        let mut index = Catalog::load(buf, &ends)?;
+        let mut index = Catalog::load(read, &ends)?;
+        let mut checksum = [0; 4];
+        input.read_exact(&mut checksum)?;
+        ensure(
+            input.stream_position()? == len && digest.finalize() == u32::from_le_bytes(checksum),
+            "checkpoint length or checksum mismatch",
+        )?;
         // An older checkpoint may predate an unlink. Filter exact references
         // before replaying the relocation records in the surviving tail.
-        let mask = mask(&missing);
         if mask != 0 {
-            let mut drop_keys = vec![];
-            for (&key, e) in &index.entries {
-                if e.files & mask != 0 {
-                    let v = Version::decode(&reader::load(
-                        &self.segments[&e.addr.file].file,
-                        e.addr,
-                        VERSION,
-                    )?)?;
-                    if v.spans.iter().any(|s| !s.addr.valid(&ends)) {
-                        drop_keys.push(key);
-                    }
+            use std::ops::Bound::{Excluded, Unbounded};
+            let mut start = Unbounded;
+            loop {
+                let mut keys = index.entries.range((start, Unbounded));
+                let Some((&key, e)) = keys.find(|(_, e)| e.files & mask != 0) else {
+                    break;
+                };
+                start = Excluded(key);
+                let v = Version::decode(&reader::load(
+                    &self.segments[&e.addr.file].file,
+                    e.addr,
+                    VERSION,
+                )?)?;
+                if v.spans.iter().any(|s| !s.addr.valid(&ends)) {
+                    index.remove(key);
                 }
-            }
-            for key in drop_keys {
-                index.remove(key);
             }
         }
         self.index = index;

@@ -4,7 +4,7 @@
 //! new upstream extensions, are literals. Never round-trip via a JSON Value.
 use crate::{
     ensure, invalid,
-    wire::{MAX_RECORD, number, varint},
+    wire::{MAX_RECORD, number, varint, width},
 };
 use bytes::Bytes;
 use memchr::{memchr2, memmem};
@@ -124,13 +124,34 @@ impl Part {
     }
 }
 
+// The worker can reserve the exact frame charge before encoding, even
+// when thousands of short events share one HTTP read.
+pub(crate) struct Record<'a> {
+    seq: u64,
+    tag: u8,
+    value: &'a [u8],
+}
+
+impl<'a> Record<'a> {
+    fn new(next: &mut u64, tag: u8, value: &'a [u8]) -> Self {
+        let seq = *next;
+        *next += 1;
+        Self { seq, tag, value }
+    }
+    pub fn len(&self) -> usize {
+        width(self.seq) + 1 + self.value.len()
+    }
+    pub fn encode(self) -> Bytes {
+        let mut buf = Vec::with_capacity(self.len());
+        varint(self.seq, &mut buf);
+        buf.push(self.tag);
+        buf.extend_from_slice(self.value);
+        buf.into()
+    }
+}
+
 pub(crate) fn record(seq: &mut u64, tag: u8, value: &[u8]) -> Bytes {
-    let mut buf = Vec::with_capacity(4 + value.len());
-    varint(*seq, &mut buf);
-    *seq += 1;
-    buf.push(tag);
-    buf.extend_from_slice(value);
-    buf.into()
+    Record::new(seq, tag, value).encode()
 }
 
 /// Encodes one response into ordered, individually numbered records.
@@ -144,22 +165,17 @@ pub struct Encoder {
     seq: u64,
     part: Option<Part>,
     pending: Vec<u8>,
+    consumed: bool,
 }
 
 impl Encoder {
-    fn encode(&mut self) -> Bytes {
-        if let Some(part) = &mut self.part
-            && let Some(value) = part.delta(&self.pending)
-        {
-            return record(&mut self.seq, DELTA, value);
-        }
-        if let Some(part) = Part::parse(&self.pending) {
-            self.part = Some(part);
-            record(&mut self.seq, START, &self.pending)
-        } else {
-            record(&mut self.seq, RAW, &self.pending)
+    fn clear_record(&mut self) {
+        if self.consumed {
+            self.pending.clear();
+            self.consumed = false;
         }
     }
+
     /// Append records to `out`. Use the same `sse` mode for the whole response.
     /// SSE mode may buffer a partial event and compact matching envelopes.
     /// Other input is literal, including an empty non-SSE chunk.
@@ -168,14 +184,26 @@ impl Encoder {
     /// varint. One call can produce many records. For bounded memory, feed
     /// bounded chunks and drain `out` between calls.
     pub fn push(&mut self, mut input: &[u8], sse: bool, out: &mut Vec<Bytes>) {
-        if !sse {
-            while input.len() > MAX_RECORD {
-                let (chunk, rest) = input.split_at(MAX_RECORD);
-                out.push(record(&mut self.seq, RAW, chunk));
-                input = rest;
+        loop {
+            if let Some(record) = self.next(&mut input, sse) {
+                out.push(record.encode());
             }
-            out.push(record(&mut self.seq, RAW, input));
-            return;
+            if input.is_empty() {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn next<'a, 'b: 'a>(
+        &'a mut self,
+        input: &mut &'b [u8],
+        sse: bool,
+    ) -> Option<Record<'a>> {
+        self.clear_record();
+        if !sse {
+            let (chunk, rest) = input.split_at(input.len().min(MAX_RECORD));
+            *input = rest;
+            return Some(Record::new(&mut self.seq, RAW, chunk));
         }
         // An upstream may send one data line per HTTP chunk. Only skip
         // buffering when the entire envelope matches, including the blank
@@ -187,31 +215,51 @@ impl Encoder {
             && memchr2(b'\n', b'\r', line).is_none()
             && let Some(value) = self.part.as_mut().and_then(|p| p.delta(input))
         {
-            out.push(record(&mut self.seq, DELTA, value));
-            return;
+            *input = &[];
+            return Some(Record::new(&mut self.seq, DELTA, value));
         }
         while !input.is_empty() {
             let limit = input.len().min(MAX_RECORD - self.pending.len());
             let n = memchr2(b'\n', b'\r', &input[..limit]).map_or(limit, |i| i + 1);
             self.pending.extend_from_slice(&input[..n]);
-            input = &input[n..];
+            *input = &input[n..];
             if self.pending.ends_with(b"\n\n")
                 || self.pending.ends_with(b"\r\n\r\n")
                 || self.pending.ends_with(b"\r\r")
             {
-                out.push(self.encode());
-                self.pending.clear();
+                self.consumed = true;
+                if let Some(part) = &mut self.part
+                    && let Some(value) = part.delta(&self.pending)
+                {
+                    return Some(Record::new(&mut self.seq, DELTA, value));
+                }
+                let tag = if let Some(part) = Part::parse(&self.pending) {
+                    self.part = Some(part);
+                    START
+                } else {
+                    RAW
+                };
+                return Some(Record::new(&mut self.seq, tag, &self.pending));
             } else if self.pending.len() == MAX_RECORD {
-                self.flush(out);
+                return self.tail();
             }
         }
+        None
+    }
+
+    pub(crate) fn tail(&mut self) -> Option<Record<'_>> {
+        self.clear_record();
+        if self.pending.is_empty() {
+            return None;
+        }
+        self.consumed = true;
+        Some(Record::new(&mut self.seq, RAW, &self.pending))
     }
 
     /// Emit any pending SSE bytes as a literal, even for a truncated event.
     pub fn flush(&mut self, out: &mut Vec<Bytes>) {
-        if !self.pending.is_empty() {
-            out.push(record(&mut self.seq, RAW, &self.pending));
-            self.pending.clear();
+        if let Some(record) = self.tail() {
+            out.push(record.encode());
         }
     }
 }

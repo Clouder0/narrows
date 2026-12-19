@@ -1,6 +1,9 @@
 //! Rebuild edited uploads against an in-memory base without disk or HTTP.
 use super::*;
-use crate::{dedup::Plan, upload::Upload};
+use crate::{
+    dedup::{MAX_LITERAL, Plan},
+    upload::Upload,
+};
 use proptest::prelude::*;
 use std::collections::HashMap;
 
@@ -42,7 +45,7 @@ fn apply(buf: &[u8], base: &Bytes) -> io::Result<Vec<u8>> {
                 };
                 while !bytes.is_empty() {
                     let next = bytes.split_to(bytes.len().min(MAX_LITERAL));
-                    output.extend_from_slice(&gate.literal(next)?);
+                    output.extend_from_slice(gate.accept(&next)?);
                     assert!(output.len() < open.size);
                 }
             }

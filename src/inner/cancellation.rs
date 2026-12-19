@@ -91,3 +91,31 @@ async fn cancel_before_release_drains_and_verifies_but_never_sends_the_last_byte
     assert_eq!((tag, id, code.as_ref()), (CLOSE, 1, &[FAILED][..]));
     assert!(replies.try_recv().is_err() && data.try_recv().is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn event_credit_precedes_encoding_and_survives_slicing() {
+    let mut encoder = crate::ir::Encoder::default();
+    let dense = b"\n\n".repeat(MAX_RECORD / 2);
+    let mut input = dense.as_slice();
+    let record = encoder.next(&mut input, true).unwrap();
+    assert_eq!(input.len(), MAX_RECORD - 2);
+    let cost = Frame::encoded_len(42, record.len());
+    let budget = Arc::new(Semaphore::new(cost));
+    let held = budget.try_acquire().unwrap();
+    let (output, mut rx) = mpsc::channel(1);
+    let called = std::cell::Cell::new(false);
+    let pending = enqueue(&output, &budget, EVENT, 42, record.len(), || {
+        called.set(true);
+        record.encode()
+    });
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    assert!(!called.get());
+    drop(held);
+    pending.await.unwrap();
+    let last = rx.try_recv().unwrap().2.slice(1..);
+    assert_eq!(budget.available_permits(), 0);
+    assert_eq!(last.as_ref(), b"\0\n\n");
+    drop(last);
+    assert_eq!(budget.available_permits(), cost);
+}

@@ -43,6 +43,15 @@ pub(crate) struct Usage {
     pub segments: usize,
 }
 
+// Separate from upload and reply queues. A reader can finish without
+// acquiring any of the queue credit held by other requests. Leave space
+// above 32 reconstruction arenas for HTTP batches and retained windows.
+// The sequence mutex owns the maintenance share exclusively. Requests
+// must never borrow it: an expired segment needs a durable successor
+// even if every reader is occupied and old responses are still draining.
+const CHECKPOINT_BYTES: usize = 4 << 20;
+pub(crate) const WORK_BYTES: usize = (324 << 20) - CHECKPOINT_BYTES;
+
 pub struct Store {
     pub published: AtomicU64,
     pub publish_errors: AtomicU64,
@@ -52,11 +61,19 @@ pub struct Store {
     log: Mutex<Log>,
     sequence: Mutex<u64>,
     replies: Arc<Semaphore>,
+    work: Arc<Semaphore>,
     #[cfg(test)]
     _scratch: Option<Temp>,
 }
 
 impl Store {
+    pub(crate) fn reserve(&self, bytes: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.work
+            .clone()
+            .try_acquire_many_owned(bytes.try_into().ok()?)
+            .ok()
+    }
+
     pub fn usage(&self) -> Option<Usage> {
         let log = self.log.try_lock().ok()?;
         Some(Usage {
@@ -102,9 +119,24 @@ impl Store {
             checkpoint_errors: Default::default(),
             log: Mutex::new(log),
             sequence: Mutex::new(0),
+            work: Arc::new(Semaphore::new(WORK_BYTES)),
             replies: Arc::new(Semaphore::new(16 << 20)),
             #[cfg(test)]
             _scratch: None,
+        }
+    }
+
+    // Only publication and last-use updates can race the snapshot. If
+    // the bounded preimage table fills, yield to the collector without
+    // holding its log lock. Never abandon an expiry pass due to load.
+    fn writer(&self) -> std::sync::MutexGuard<'_, Log> {
+        loop {
+            let log = self.log.lock().unwrap();
+            if log.index.can_edit() {
+                return log;
+            }
+            drop(log);
+            drop(self.sequence.lock().unwrap());
         }
     }
 
@@ -113,10 +145,10 @@ impl Store {
     }
     fn load_version(&self, key: Key) -> io::Result<Option<Version>> {
         let (file, addr) = {
-            let mut log = self.log.lock().unwrap();
+            let mut log = self.writer();
             let time = log.now();
             ensure(!log.backwards, "store clock went backwards")?;
-            let Some(entry) = log.index.entries.get_mut(&key) else {
+            let Some(entry) = log.index.entries.get(&key) else {
                 return Ok(None);
             };
             if !is_fresh(entry.used, time) {
@@ -124,7 +156,7 @@ impl Store {
             }
             let addr = entry.addr;
             if entry.used < time {
-                entry.used = time;
+                log.index.touch(key, time);
                 // Preserve use by BASE and abandoned uploads even when
                 // rebuilding without either checkpoint.
                 let _ = log.append(&frame(TOUCH, &touch(key, time))?, time);
@@ -326,7 +358,7 @@ impl Write<'_> {
         for &s in &self.v.spans {
             layout.visit(s);
         }
-        let mut log = self.store.log.lock().unwrap();
+        let mut log = self.store.writer();
         ensure(log.index.room(&self.v), "catalog capacity exceeded")?;
         // Retirement fences publication even for an upload that obtained
         // its COPY ranges or flushed literals before the move began.

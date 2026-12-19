@@ -301,3 +301,16 @@ fn shared_range_uses_only_the_newest_bucket_without_extending_other_bytes() {
     assert_eq!(store.read(1, a.hash).unwrap(), common);
     assert!(!contains_x(&dir.0, b"old secret"));
 }
+
+#[test]
+fn in_flight_requests_cannot_starve_expiry() {
+    let dir = Temp::create();
+    let store = simulated(&dir.0, 0);
+    let marker = [0x35; 260];
+    save(&store, 1, &marker);
+    assert!(contains_x(&dir.0, &marker));
+    let _requests = store.reserve(WORK_BYTES).unwrap();
+    at(&store, SEGMENT_LIFETIME_SECS);
+    store.checkpoint().unwrap();
+    assert!(!contains_x(&dir.0, &marker));
+}

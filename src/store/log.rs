@@ -38,6 +38,7 @@ pub(super) struct Log {
     pub segments: BTreeMap<u32, Segment>,
     pub ends: Ends,
     pub index: Catalog,
+    pub windows: reader::Windows,
     pub retiring: BTreeSet<u32>,
     head: Option<u32>,
     groups: BTreeMap<u64, u32>,
@@ -62,6 +63,15 @@ fn create(path: &Path) -> io::Result<File> {
 }
 
 fn replace(root: &Path, dir: &File, name: &str, buf: &[u8]) -> io::Result<()> {
+    replace_with(root, dir, name, |file| file.write_all(buf))
+}
+
+fn replace_with(
+    root: &Path,
+    dir: &File,
+    name: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let temp = root.join(if name == "volume" {
         "volume.tmp"
     } else {
@@ -73,7 +83,7 @@ fn replace(root: &Path, dir: &File, name: &str, buf: &[u8]) -> io::Result<()> {
         .truncate(true)
         .write(true)
         .open(&temp)?;
-    file.write_all(buf)?;
+    write(&mut file)?;
     file.sync_all()?;
     fs::rename(temp, root.join(name))?;
     dir.sync_all()?;
@@ -232,6 +242,7 @@ impl Log {
             ends: segments.keys().map(|&i| (i, 0)).collect(),
             segments,
             index: Catalog::default(),
+            windows: Default::default(),
             retiring: BTreeSet::new(),
             head: None,
             groups: BTreeMap::new(),
@@ -269,6 +280,7 @@ impl Log {
         if self.backwards && !self.invalidated {
             self.read_only = true;
             self.index = Catalog::default();
+            self.windows = Default::default();
             self.segments.clear();
             self.ends.clear();
             invalidate(&self.root, &self.dir)?;
@@ -393,12 +405,14 @@ impl Log {
         self.dir.unlock()?;
         self.read_only = true;
         self.index = Catalog::default();
+        self.windows = Default::default();
         self.segments.clear();
         self.ends.clear();
         Ok(())
     }
 
     pub fn unlink(&mut self) -> io::Result<()> {
+        self.windows = Default::default();
         while let Some(&id) = self.retiring.first() {
             fs::remove_file(&self.segments[&id].path)?;
             self.segments.remove(&id);
@@ -419,48 +433,87 @@ pub(super) fn mask(ids: &BTreeSet<u32>) -> u64 {
 }
 
 impl Store {
-    pub(super) fn snapshot(&self, next: u64) -> io::Result<()> {
-        let (root, dir, files, mut out) = {
+    pub(super) fn snapshot(&self, sequence: &std::sync::MutexGuard<'_, u64>) -> io::Result<()> {
+        // One 512 KiB segment. The rest of the exclusive maintenance
+        // share covers 4096 preimages and <= PREFIXES shared hashes.
+        let next = **sequence + 1;
+        let mut out = Vec::with_capacity(CHECKPOINT_BYTES / 8);
+        let (root, dir, cut, head, count) = {
             let mut log = self.log.lock().unwrap();
             log.check_clock()?;
             log.persist()?;
-            let mut out = Vec::with_capacity(512 + log.index.encoded_size());
             out.extend_from_slice(MAGIC);
             out.extend_from_slice(&self.volume);
             out.put_u64_le(next);
             out.put_u32_le(log.ends.len() as u32);
-            let mut files = vec![];
-            for (&id, &end) in &log.ends {
-                out.put_u32_le(id);
-                if log.retiring.contains(&id) {
-                    out.put_u32_le(u32::MAX);
-                } else {
+            let dir = log.dir.try_clone()?;
+            // Only the current head can grow across this cut. New
+            // segments get fresh ids; relocation and unlink are serial.
+            let head = log.head.map(|id| (id, log.ends[&id]));
+            log.index.freeze();
+            (
+                log.root.clone(),
+                dir,
+                log.next,
+                head,
+                log.index.entries.len(),
+            )
+        };
+        let _thaw = scopeguard::guard((), |_| self.log.lock().unwrap().index.thaw());
+        replace_with(&root, &dir, checkpoint_name(next), |file| {
+            let mut digest = CRC.digest();
+            let mut size = 4;
+            let mut flush = |out: &mut Vec<u8>| -> io::Result<()> {
+                size += out.len() as u64;
+                ensure(size <= MAX_CHECKPOINT, "encoded checkpoint too large")?;
+                digest.update(out);
+                file.write_all(out)?;
+                out.clear();
+                Ok(())
+            };
+            let mut from = 0;
+            loop {
+                if out.len() + 8 > out.capacity() {
+                    flush(&mut out)?;
+                }
+                let data = {
+                    let log = self.log.lock().unwrap();
+                    let Some((&id, &end)) = log.ends.range(from..cut).next() else {
+                        break;
+                    };
+                    from = id + 1;
+                    out.put_u32_le(id);
+                    if log.retiring.contains(&id) {
+                        out.put_u32_le(u32::MAX);
+                        continue;
+                    }
+                    let end = head
+                        .filter(|&(i, _)| i == id)
+                        .map_or(end, |(_, saved)| saved);
                     out.put_u32_le(end);
-                    files.push(log.segments[&id].file.clone());
+                    log.segments[&id].file.clone()
+                };
+                data.sync_all()?;
+                #[cfg(test)]
+                {
+                    use std::os::fd::AsRawFd;
+                    super::tests::power::durable(&fs::read_link(format!(
+                        "/proc/self/fd/{}",
+                        data.as_raw_fd()
+                    ))?);
                 }
             }
-            log.index.save(&mut out);
-            (log.root.clone(), log.dir.try_clone()?, files, out)
-        };
-        for file in files {
-            file.sync_all()?;
-            #[cfg(test)]
-            {
-                use std::os::fd::AsRawFd;
-                super::tests::power::durable(&fs::read_link(format!(
-                    "/proc/self/fd/{}",
-                    file.as_raw_fd()
-                ))?);
+            dir.sync_all()?;
+            out.put_u32_le(count as u32);
+            loop {
+                let done = self.log.lock().unwrap().index.save_chunk(&mut out)?;
+                flush(&mut out)?;
+                if done {
+                    break;
+                }
             }
-        }
-        dir.sync_all()?;
-        let crc = CRC.checksum(&out);
-        out.put_u32_le(crc);
-        ensure(
-            out.len() as u64 <= MAX_CHECKPOINT,
-            "encoded checkpoint too large",
-        )?;
-        replace(&root, &dir, checkpoint_name(next), &out)
+            file.write_all(&digest.finalize().to_le_bytes())
+        })
     }
 }
 #[cfg(test)]

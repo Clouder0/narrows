@@ -65,9 +65,8 @@ impl Inner {
             store,
             ready: AtomicBool::new(false),
             writes: tokio_util::task::TaskTracker::new(),
-            // Reserve 32 x 5 MiB for reconstruction and upstream handoff.
-            // Queued frames have a separate share so a pending reader
-            // cannot consume all permits needed to finish an active one.
+            // Reader slots limit blocking jobs. Store work credit bounds
+            // their scratch and the segments still held by HTTP.
             readers: Arc::new(Semaphore::new(32)),
             allowed: Arc::new(targets.into_iter().collect()),
             upstream: Upstream::new(write_ms),
@@ -130,6 +129,7 @@ impl Receiver {
             loop {
                 tick.tick().await;
                 let readers = 32 - inner.readers.available_permits();
+                // Keep the scheduler's v1 pressure weight per reader.
                 let used = (32 << 20) - inner.uploads.available_permits() + readers * (5 << 20);
                 let mut payload = Vec::with_capacity(12);
                 for n in [DOWN_BYTES - queued.available_permits(), used, readers] {
@@ -305,14 +305,17 @@ async fn handoff<T>(tx: &mpsc::Sender<T>, bytes: T) -> Result<(), u8> {
 async fn enqueue(
     output: &mpsc::Sender<Frame>,
     budget: &Arc<Semaphore>,
-    mut frame: Frame,
+    tag: u8,
+    id: u64,
+    len: usize,
+    encode: impl FnOnce() -> Bytes,
 ) -> io::Result<()> {
     let charge = budget
         .clone()
-        .acquire_many_owned(frame.len() as u32)
+        .acquire_many_owned(Frame::encoded_len(id, len) as u32)
         .await
         .map_err(|_| invalid("response byte budget closed"))?;
-    frame.2 = crate::held_bytes(frame.2, charge);
+    let frame = Frame(tag, id, crate::held_bytes(encode(), charge));
     output
         .send(frame)
         .await

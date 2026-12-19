@@ -10,7 +10,7 @@ impl Store {
         // The next worker runs startup cleanup before admitting OPEN.
         // No further writes or maintenance can race this final snapshot.
         let seq = self.sequence.lock().unwrap();
-        self.snapshot(*seq + 1)?;
+        self.snapshot(&seq)?;
         self.log.lock().unwrap().release()
     }
 
@@ -49,7 +49,7 @@ impl Store {
         self.reclaim(startup)?;
         #[cfg(test)]
         super::tests::power::cut("moved");
-        self.snapshot(*sequence + 1)?;
+        self.snapshot(&sequence)?;
         *sequence += 1;
         let mut log = self.log.lock().unwrap();
         if !log.retiring.is_empty() {

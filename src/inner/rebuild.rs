@@ -2,7 +2,7 @@
 use super::upstream::{WriteBudget, reserve_upstream, send_upstream};
 use super::{Inner, Piece, enqueue};
 use crate::{
-    dedup::{Base, MAX_LITERAL, Op},
+    dedup::{Base, Op},
     ensure, invalid,
     wire::*,
 };
@@ -27,16 +27,16 @@ impl Gate {
         }
     }
 
-    fn literal(&mut self, mut bytes: Bytes) -> io::Result<Bytes> {
+    fn accept<'a>(&mut self, bytes: &'a [u8]) -> io::Result<&'a [u8]> {
         ensure(
-            !bytes.is_empty() && bytes.len() <= MAX_LITERAL && bytes.len() <= self.remaining,
-            "invalid literal length or remaining body",
+            !bytes.is_empty() && bytes.len() <= self.remaining,
+            "invalid rebuilt range or remaining body",
         )?;
-        self.hash.update(&bytes);
+        self.hash.update(bytes);
         self.remaining -= bytes.len();
         if self.remaining == 0 {
             self.last = bytes.last().copied();
-            bytes.truncate(bytes.len() - 1);
+            return Ok(&bytes[..bytes.len() - 1]);
         }
         Ok(bytes)
     }
@@ -46,6 +46,54 @@ impl Gate {
             "END size or digest mismatch",
         )?;
         self.last.ok_or_else(|| invalid("END without final byte"))
+    }
+}
+
+// One bounded batch per handoff. Flush on idle as well as on size:
+// an uploader may wait for its prefix to arrive before producing END.
+const BATCH: usize = 256 << 10;
+
+// Reserve before opening a version or entering the blocking pool. At
+// most one 1 MiB pread, decoded window, literal and packed frame, plus
+// zstd contexts, both span tables and BASE scanning scratch. Publication
+// releases the reader and literals before allocating compaction buffers.
+const REBUILD: usize = 8 << 20;
+// HTTP/1 input (64 KiB), IR pending + old/new templates and header scratch
+// outlive the reader. Queued records pay separately until their last slice.
+const RESPONSE: usize = 256 << 10;
+
+#[derive(Default)]
+struct Batch {
+    bytes: Vec<u8>,
+    charge: Option<OwnedSemaphorePermit>,
+}
+
+impl Batch {
+    fn push(
+        &mut self,
+        store: &crate::store::Store,
+        size: usize,
+        mut data: &[u8],
+        mut send: impl FnMut(Bytes) -> Result<bool, u8>,
+    ) -> Result<(), u8> {
+        let limit = BATCH.min(size);
+        while !data.is_empty() {
+            let n = data.len().min(limit - self.bytes.len());
+            if self.bytes.is_empty() {
+                self.charge = Some(store.reserve(limit).ok_or(FULL)?);
+                self.bytes.reserve_exact(limit);
+            }
+            self.bytes.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            if self.bytes.len() == limit {
+                send(self.take())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn take(&mut self) -> Bytes {
+        crate::held_bytes(std::mem::take(&mut self.bytes), self.charge.take().unwrap())
     }
 }
 
@@ -75,11 +123,26 @@ impl Rebuild {
     ) {
         let budget = self.queued.clone();
         let (id, control, output) = (self.id, self.control.clone(), self.output.clone());
-        let admission = self.inner.readers.clone().try_acquire_owned();
+        let admission = self
+            .inner
+            .readers
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .and_then(|reader| {
+                // Small literal-only bodies cannot pin a full base window.
+                let scratch = if self.open.base == Base::None && self.open.size <= DIRECT_UPLOAD {
+                    REBUILD / 2
+                } else {
+                    REBUILD
+                };
+                let work = self.inner.store.reserve(scratch + RESPONSE)?;
+                Some((reader, work))
+            });
         let result = match admission {
-            Ok(permit) => tokio::task::spawn_blocking(move || {
-                let _reader = permit;
-                self.process()
+            Some((reader, mut work)) => tokio::task::spawn_blocking(move || {
+                let _reader = reader;
+                self.process(work.split(RESPONSE).unwrap())
             })
             .await
             .unwrap_or(ResultFrame::Close(FAILED)),
@@ -89,7 +152,7 @@ impl Rebuild {
         drop(header);
         match result {
             ResultFrame::Control(tag, data) => {
-                let _ = enqueue(&control, &budget, Frame(tag, id, data)).await;
+                let _ = enqueue(&control, &budget, tag, id, data.len(), || data).await;
             }
             ResultFrame::Close(code) => {
                 let _ = control.send(Frame(CLOSE, id, vec![code].into())).await;
@@ -107,7 +170,7 @@ impl Rebuild {
         }
     }
 
-    fn process(mut self) -> ResultFrame {
+    fn process(mut self, response: OwnedSemaphorePermit) -> ResultFrame {
         let suggest = || match self.inner.store.best(&self.open) {
             Some(reply) => ResultFrame::Control(BASE, reply),
             None => ResultFrame::Close(FULL),
@@ -137,7 +200,7 @@ impl Rebuild {
                 Ok(Some(write)) => Some(write),
             }
         };
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(2);
         let (stop, output, open, id) = (
             self.stop.clone(),
             self.output.clone(),
@@ -149,6 +212,7 @@ impl Rebuild {
         let mut budget = WriteBudget::Connecting(pending);
         let upstream = self.upstream;
         let task = tokio::spawn(async move {
+            let _response = response;
             tokio::select! {
                 biased;
                 _=stop.cancelled()=>None,
@@ -166,6 +230,8 @@ impl Rebuild {
         let mut gate = Gate::new(&self.open);
         let mut prefix = std::collections::VecDeque::with_capacity(LIT_PREFIX);
         let mut failure = None;
+        let mut batch = Batch::default();
+        let mut decoder = crate::upload::Expansion::default();
         let mut send =
             |bytes: Bytes| {
                 if bytes.is_empty() || self.stop.is_cancelled() {
@@ -205,10 +271,10 @@ impl Rebuild {
                 }
                 break;
             }
-            let Ok(data) = crate::upload::expand(piece.data, prefix.make_contiguous()) else {
+            let Ok(data) = decoder.expand(&piece.data, prefix.make_contiguous()) else {
                 return miss();
             };
-            let Ok(op) = Op::decode(&data) else {
+            let Ok(op) = Op::decode(data) else {
                 return miss();
             };
             // Only the tail of a long COPY can be referenced by the next LIT.
@@ -221,11 +287,13 @@ impl Rebuild {
                 skip = skip.saturating_sub(b.len());
                 prefix.drain(..(prefix.len() + tail.len()).saturating_sub(LIT_PREFIX));
                 prefix.extend(tail);
-                for chunk in b.chunks(MAX_LITERAL) {
-                    if let Err(code) = send(gate.literal(Bytes::copy_from_slice(chunk))?) {
-                        failure = Some(code);
-                        return Err(invalid("upstream body delivery failed"));
-                    }
+                let verified = gate.accept(b)?;
+                if !self.stop.is_cancelled()
+                    && let Err(code) =
+                        batch.push(&self.inner.store, self.open.size, verified, &mut send)
+                {
+                    failure = Some(code);
+                    return Err(invalid("upstream body delivery failed"));
                 }
                 Ok(())
             };
@@ -236,7 +304,10 @@ impl Rebuild {
                 }
                 Op::Copy(at, len) => write.copy(at, len, emit),
             };
-            if result.is_err() {
+            if result.is_ok() && self.rx.is_empty() && !batch.bytes.is_empty() {
+                failure = send(batch.take()).err();
+            }
+            if result.is_err() || failure.is_some() {
                 return match failure {
                     Some(FULL) => ResultFrame::Close(FULL),
                     Some(_) => {
@@ -249,7 +320,13 @@ impl Rebuild {
         }
         let Ok(last) = gate.end() else { return miss() };
         if !self.stop.is_cancelled() {
-            match send(vec![last].into()) {
+            let bytes = if batch.bytes.is_empty() {
+                Bytes::copy_from_slice(&[last])
+            } else {
+                batch.bytes.push(last);
+                batch.take()
+            };
+            match send(bytes) {
                 Err(FULL) => return ResultFrame::Close(FULL),
                 Err(_) => {
                     let _ = scopeguard::ScopeGuard::into_inner(abort);

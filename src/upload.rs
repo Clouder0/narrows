@@ -285,19 +285,46 @@ pub fn charge(data: &[u8]) -> usize {
     }
 }
 
-pub fn expand(data: Bytes, prefix: &[u8]) -> io::Result<Bytes> {
-    let Some(frame) = data.strip_prefix(&[LIT_ZSTD]) else {
-        return Ok(data);
-    };
-    let mut ctx = DCtx::default();
-    ctx.ref_prefix(prefix)
-        .map_err(|_| invalid("cannot set LIT decompression prefix"))?;
-    let mut decoded = vec![LIT_RAW; charge(&data).min(MAX_LITERAL + 1)];
-    let n = ctx
-        .decompress(&mut decoded[1..], frame)
-        .map_err(|_| invalid("LIT decompression failed"))?;
-    decoded.truncate(n + 1);
-    Ok(decoded.into())
+// One decoder per reconstruction. Only this request's preceding output
+// is a dictionary, even across a COPY or a raw literal.
+#[derive(Default)]
+pub(crate) struct Expansion {
+    ctx: Option<DCtx<'static>>,
+    decoded: Vec<u8>,
 }
+
+impl Expansion {
+    pub fn expand<'a>(&'a mut self, data: &'a [u8], prefix: &[u8]) -> io::Result<&'a [u8]> {
+        let Some(frame) = data.strip_prefix(&[LIT_ZSTD]) else {
+            return Ok(data);
+        };
+        self.decoded.resize(MAX_LITERAL + 1, LIT_RAW);
+        let dst = &mut self.decoded[1..charge(data).min(MAX_LITERAL + 1)];
+        // usingDict auto-detects a formatted dictionary. Such a magic
+        // number can also be arbitrary body data. Force raw prefix mode
+        // there, with a context scoped to this borrow.
+        let n =
+            if prefix.starts_with(&zstd_safe::MAGIC_DICTIONARY.to_le_bytes()) || prefix.len() < 8 {
+                let mut ctx = DCtx::default();
+                ctx.ref_prefix(prefix)
+                    .map_err(|_| invalid("cannot set LIT decompression prefix"))?;
+                ctx.decompress(dst, frame)
+            } else {
+                self.ctx
+                    .get_or_insert_default()
+                    .decompress_using_dict(dst, frame, prefix)
+            }
+            .map_err(|_| invalid("LIT decompression failed"))?;
+        Ok(&self.decoded[..n + 1])
+    }
+}
+
+#[cfg(test)]
+pub fn expand(data: Bytes, prefix: &[u8]) -> io::Result<Bytes> {
+    Expansion::default()
+        .expand(&data, prefix)
+        .map(Bytes::copy_from_slice)
+}
+
 #[cfg(test)]
 mod tests;

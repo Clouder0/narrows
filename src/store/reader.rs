@@ -3,19 +3,103 @@ use super::*;
 use crate::dedup::{Part, StreamingParts};
 use std::os::unix::fs::FileExt;
 
-pub(super) fn load(file: &File, addr: Address, expected: u32) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0; addr.bytes as usize];
-    file.read_exact_at(&mut buf, addr.offset as u64)?;
-    let (tag, raw) = check(&buf)?;
-    ensure(tag == expected, "unexpected log frame tag")?;
-    if raw + HEADER == buf.len() {
-        buf.copy_within(HEADER.., 0);
-        buf.truncate(raw);
-        Ok(buf)
-    } else {
-        let bytes = zstd::bulk::decompress(&buf[HEADER..], raw)?;
-        ensure(bytes.len() == raw, "invalid DATA decompressed length")?;
-        Ok(bytes)
+pub(super) fn load(file: &File, addr: Address, expected: u32) -> io::Result<Bytes> {
+    Scratch::default().load(file, addr, expected, None)
+}
+
+// Retain at most eight large, already checked DATA windows between
+// requests. The on-disk frame must still match byte for byte, including
+// its checksum. Never reuse a LIT prefix, version or compression history.
+#[derive(Clone)]
+struct Window {
+    tenant: i64,
+    addr: Address,
+    packed: Bytes,
+    decoded: Bytes,
+}
+
+#[derive(Default)]
+pub(super) struct Windows(std::collections::VecDeque<Window>);
+
+impl Windows {
+    fn find(&mut self, tenant: i64, addr: Address) -> Option<Window> {
+        let pos = self
+            .0
+            .iter()
+            .position(|w| w.tenant == tenant && w.addr == addr)?;
+        let w = self.0.remove(pos)?;
+        self.0.push_back(w.clone());
+        Some(w)
+    }
+
+    fn remember(&mut self, w: Window) {
+        // Two concurrent cold readers may finish the same frame.
+        self.0
+            .retain(|old| old.addr != w.addr || old.tenant != w.tenant);
+        if self.0.len() == 8 {
+            self.0.pop_front();
+        }
+        self.0.push_back(w);
+    }
+}
+
+#[derive(Default)]
+struct Scratch {
+    input: Vec<u8>,
+    decoder: Option<zstd::bulk::Decompressor<'static>>,
+}
+
+impl Scratch {
+    fn load(
+        &mut self,
+        file: &File,
+        addr: Address,
+        expected: u32,
+        reuse: Option<(&Store, i64)>,
+    ) -> io::Result<Bytes> {
+        let size = addr.bytes as usize;
+        let buf = &mut self.input;
+        if buf.len() < size {
+            buf.reserve_exact(size - buf.len());
+            buf.resize(size, 0);
+        }
+        let buf = &mut buf[..size];
+        file.read_exact_at(buf, addr.offset as u64)?;
+        if let Some((store, tenant)) = reuse {
+            let saved = store.log.lock().unwrap().windows.find(tenant, addr);
+            if let Some(window) = saved
+                && window.packed.as_ref() == buf
+            {
+                return Ok(window.decoded);
+            }
+        }
+        let (tag, raw) = check(buf)?;
+        ensure(tag == expected, "unexpected log frame tag")?;
+        if raw + HEADER == buf.len() {
+            return Ok(Bytes::copy_from_slice(&buf[HEADER..]));
+        }
+        let decoder = match &mut self.decoder {
+            Some(ctx) => ctx,
+            None => self.decoder.insert(zstd::bulk::Decompressor::new()?),
+        };
+        let mut decoded = Bytes::from(decoder.decompress(&buf[HEADER..], raw)?);
+        ensure(decoded.len() == raw, "invalid DATA decompressed length")?;
+        if let Some((store, tenant)) = reuse
+            && let Some(charge) = store.reserve(size + raw)
+        {
+            decoded = crate::held_bytes(decoded, charge);
+            let window = Window {
+                tenant,
+                addr,
+                packed: Bytes::copy_from_slice(buf),
+                decoded: decoded.clone(),
+            };
+            let mut log = store.log.lock().unwrap();
+            if addr.valid(&log.ends) {
+                log.windows.remember(window);
+            }
+        }
+        Ok(decoded)
     }
 }
 
@@ -23,7 +107,8 @@ pub(super) fn load(file: &File, addr: Address, expected: u32) -> io::Result<Vec<
 // service a cold read. A seek means a discontinuity in file offsets.
 #[derive(Default)]
 pub(super) struct Cache {
-    recent: Vec<(Span, Vec<u8>)>,
+    scratch: Scratch,
+    recent: Vec<(Span, Bytes)>,
     last: Option<Address>,
     pub seeks: usize,
     pub read: usize,
@@ -55,7 +140,7 @@ impl Cache {
         {
             self.recent.remove(0);
         }
-        self.recent.push((s, vec![]));
+        self.recent.push((s, Bytes::new()));
         false
     }
 
@@ -64,10 +149,19 @@ impl Cache {
         s: Span,
         file: impl FnOnce() -> io::Result<Arc<File>>,
     ) -> io::Result<&[u8]> {
+        self.get_with(s, file, None)
+    }
+
+    fn get_with(
+        &mut self,
+        s: Span,
+        file: impl FnOnce() -> io::Result<Arc<File>>,
+        reuse: Option<(&Store, i64)>,
+    ) -> io::Result<&[u8]> {
         let hit = self.visit(s);
         let (_, bytes) = self.recent.last_mut().unwrap();
         if !hit {
-            *bytes = load(&*file()?, s.addr, DATA)?;
+            *bytes = self.scratch.load(&*file()?, s.addr, DATA, reuse)?;
         }
         ensure(
             bytes.len() == s.raw as usize,
@@ -124,7 +218,11 @@ impl Reader {
             span.len = (span.len - skip).min(at + len - pos);
             let bytes = self
                 .cache
-                .get(span, || store.log.lock().unwrap().file(span.addr))
+                .get_with(
+                    span,
+                    || store.log.lock().unwrap().file(span.addr),
+                    (span.raw as usize >= WINDOW / 8).then_some((store, self.version.key.0)),
+                )
                 .inspect_err(|_| store.read_error())?;
             emit(span, bytes)?;
             pos += span.len;

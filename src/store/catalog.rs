@@ -17,13 +17,49 @@ pub(super) struct Entry {
 
 #[derive(Default)]
 pub(super) struct Catalog {
-    pub entries: HashMap<Key, Entry>,
+    pub entries: BTreeMap<Key, Entry>,
+    frozen: Option<Frozen>,
     pub points: HashMap<Key, Points>,
     slots: usize,
     prefixes: BTreeMap<(i64, u64, u64), Name>,
 }
 
+// The sequence lock excludes removal and expiry for the duration of a
+// snapshot. Only publish (including prefix retirement) and touch can
+// race the cursor. Keep the first preimage of each unseen key, including
+// absence for new names. A publication can change at most two keys.
+#[derive(Default)]
+struct Frozen {
+    through: Option<Key>,
+    before: BTreeMap<Key, Option<(Entry, Option<Points>)>>,
+}
+
 impl Catalog {
+    pub fn can_edit(&self) -> bool {
+        self.frozen
+            .as_ref()
+            .is_none_or(|f| f.before.len() <= 4096 - 2)
+    }
+
+    fn preserve(&mut self, key: Key) {
+        let Some(frozen) = &mut self.frozen else {
+            return;
+        };
+        if frozen.through.is_some_and(|k| key <= k) || frozen.before.contains_key(&key) {
+            return;
+        }
+        let old = self
+            .entries
+            .get(&key)
+            .map(|&e| (e, self.points.get(&key).cloned()));
+        frozen.before.insert(key, old);
+    }
+
+    pub fn touch(&mut self, key: Key, time: u64) {
+        self.preserve(key);
+        self.entries.get_mut(&key).unwrap().used = time;
+    }
+
     pub fn expire(&mut self, time: u64) {
         self.entries.retain(|_, e| is_fresh(e.used, time));
         self.points.retain(|k, _| self.entries.contains_key(k));
@@ -47,6 +83,7 @@ impl Catalog {
     }
 
     fn retire(&mut self, key: Key) {
+        self.preserve(key);
         if let Some(points) = self.points.remove(&key) {
             self.slots -= points.len();
             let order = self.entries[&key].order;
@@ -127,42 +164,69 @@ impl Catalog {
         self.entries.insert(key, e);
     }
 
-    pub fn encoded_size(&self) -> usize {
-        4 + self.entries.len() * 80 + self.slots * 8
+    pub fn freeze(&mut self) {
+        self.frozen = Some(Frozen::default());
     }
 
-    pub fn save(&self, out: &mut Vec<u8>) {
+    pub fn thaw(&mut self) {
+        self.frozen = None;
+    }
+
+    // The caller flushes the segment outside the log lock. Stop before
+    // the next complete row would grow the buffer.
+    pub fn save_chunk(&mut self, out: &mut Vec<u8>) -> io::Result<bool> {
         use bytes::BufMut;
-        out.put_u32_le(self.entries.len() as u32);
-        for (&key, &entry) in &self.entries {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let frozen = self
+            .frozen
+            .as_mut()
+            .ok_or_else(|| invalid("snapshot invalidated"))?;
+        let start = frozen.through.map_or(Unbounded, Excluded);
+        for (&key, &live) in self.entries.range((start, Unbounded)) {
+            let (entry, points) = match frozen.before.get(&key) {
+                Some(None) => {
+                    frozen.before.remove(&key);
+                    frozen.through = Some(key);
+                    continue;
+                }
+                Some(Some((old, p))) => (*old, p.as_deref()),
+                None => (live, self.points.get(&key).map(AsRef::as_ref)),
+            };
+            let points = points.unwrap_or_default();
+            if out.len() + 80 + points.len() * 8 > out.capacity() {
+                return Ok(false);
+            }
             out.put_i64_le(key.0);
             out.extend_from_slice(&key.1);
             out.put_u64_le(entry.used);
             entry.addr.put(out);
             out.put_u64_le(entry.files);
             out.put_u64_le(entry.order);
-            let points = self.points.get(&key).map_or(&[][..], |p| p.as_ref());
             out.put_u32_le(points.len() as u32);
             for &hash in points {
                 out.put_u64_le(hash);
             }
+            frozen.before.remove(&key);
+            frozen.through = Some(key);
         }
+        Ok(true)
     }
 
-    pub fn load(mut data: &[u8], ends: &log::Ends) -> io::Result<Self> {
+    pub fn load(
+        mut read: impl FnMut(&mut [u8]) -> io::Result<()>,
+        ends: &log::Ends,
+    ) -> io::Result<Self> {
         use bytes::Buf;
-        ensure(data.len() >= 4, "missing catalog entry count")?;
-        let n = data.get_u32_le() as usize;
-        ensure(
-            n <= NAMES && data.len() >= n * 80,
-            "invalid catalog entry count",
-        )?;
-        let mut this = Self {
-            entries: HashMap::with_capacity(n),
-            ..Default::default()
-        };
+        let mut count = [0; 4];
+        read(&mut count)?;
+        let n = u32::from_le_bytes(count) as usize;
+        ensure(n <= NAMES, "invalid catalog entry count")?;
+        let mut this = Self::default();
+        let mut row = [0; 80];
+        let mut hashes = Vec::new();
         for _ in 0..n {
-            ensure(data.len() >= 80, "truncated catalog entry")?;
+            read(&mut row)?;
+            let mut data = &row[..];
             let (key, used) = read_touch(&mut data)?;
             let addr = Address::get(&mut data);
             let files = data.get_u64_le();
@@ -170,13 +234,15 @@ impl Catalog {
             let count = data.get_u32_le() as usize;
             ensure(
                 count <= point_count(MAX_BODY)
-                    && data.len() >= 8 * count
                     && this.slots + count <= PREFIXES
                     && files & addr.bit() != 0
                     && !this.entries.contains_key(&key),
                 "invalid catalog key, file mask or checkpoints",
             )?;
-            let points = (0..count).map(|_| data.get_u64_le()).collect();
+            hashes.resize(8 * count, 0);
+            read(&mut hashes)?;
+            let mut input = hashes.as_slice();
+            let points = (0..count).map(|_| input.get_u64_le()).collect();
             if addr.valid(ends) {
                 this.insert(
                     key,
@@ -190,7 +256,6 @@ impl Catalog {
                 );
             }
         }
-        ensure(data.is_empty(), "trailing catalog bytes")?;
         Ok(this)
     }
 }

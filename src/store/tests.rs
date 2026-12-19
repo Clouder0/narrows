@@ -502,8 +502,7 @@ fn contains_x(root: &Path, x: &[u8]) -> bool {
 pub(super) mod power;
 mod retention;
 // Keep the real filenames, allocator padding and checksums. Sort directory
-// entries only. Catalog::save iterates a HashMap, so checkpoint exactly one
-// live version per slot. The snapshot itself is compared verbatim.
+// entries only. Compare the snapshot itself verbatim.
 fn volume_vector(root: &Path, name: &str) {
     let mut files: Vec<_> = fs::read_dir(root)
         .unwrap()
@@ -583,4 +582,32 @@ fn base_releases_unused_reservation_then_holds_only_encoded_bytes() {
     assert_eq!(pool.available_permits(), total - size);
     drop(parts);
     assert_eq!(pool.available_permits(), total);
+}
+
+#[test]
+fn warm_data_is_verified_again_and_released_with_the_log() {
+    let store = Store::default();
+    let body = vec![41; WINDOW];
+    let o = save(&store, 1, &body);
+    let load = || {
+        let mut reader = Reader::new(store.access((1, o.hash)).unwrap().unwrap());
+        let mut ptr = None;
+        reader
+            .all(&store, |b| {
+                assert_eq!(b, body);
+                ptr = Some(b.as_ptr());
+                Ok(())
+            })
+            .unwrap();
+        (reader, ptr.unwrap())
+    };
+    let (cold, p) = load();
+    let (warm, q) = load();
+    assert_eq!(p, q);
+    corrupt(&store, 1, o.hash);
+    assert!(store.read(1, o.hash).is_none());
+    store.release().unwrap();
+    assert!(store.reserve(WORK_BYTES).is_none());
+    drop((cold, warm));
+    assert!(store.reserve(WORK_BYTES).is_some());
 }
