@@ -1,3 +1,4 @@
+//! Retry transient accept errors for HTTP listeners. Services own socket limits.
 use std::{io::ErrorKind, time::Duration};
 use tokio::net::{TcpListener, TcpStream};
 

@@ -1,3 +1,4 @@
+//! Check SSE byte identity across splits and extensions before packing.
 use super::*;
 use proptest::prelude::*;
 

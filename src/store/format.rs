@@ -7,9 +7,9 @@ use crc::{CRC_32_ISCSI, Crc};
 pub(super) const WINDOW: usize = 1 << 20;
 pub(super) const MAX_SPANS: usize = 8192;
 pub(super) const HEADER: usize = 16;
-pub(super) const DATA: u32 = u32::from_le_bytes(*b"OL1D");
-pub(super) const VERSION: u32 = u32::from_le_bytes(*b"OL1V");
-pub(super) const TOUCH: u32 = u32::from_le_bytes(*b"OL1T");
+pub(super) const DATA: u32 = u32::from_le_bytes(*b"NR1D");
+pub(super) const VERSION: u32 = u32::from_le_bytes(*b"NR1V");
+pub(super) const TOUCH: u32 = u32::from_le_bytes(*b"NR1T");
 pub(super) const CRC: Crc<u32, crc::Table<16>> = Crc::<u32, crc::Table<16>>::new(&CRC_32_ISCSI);
 
 pub(super) fn frame(tag: u32, raw: &[u8]) -> io::Result<Vec<u8>> {

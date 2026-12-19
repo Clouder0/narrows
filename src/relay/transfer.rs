@@ -1,0 +1,464 @@
+//! Plan and drive one upload, including BASE, MISS and STORED. Connection owns h2 and demultiplexing.
+use super::{Attempt, Connection, Delivery, Error, Head, Meter, Shared, StreamMeter};
+use crate::{
+    Body, Volume,
+    dedup::{Base, Name, Parts, Plan, Points, read_parts},
+    ensure, invalid, now,
+    queue::UPLOAD_BLOCK,
+    stream_body,
+    upload::{self, Upload},
+    wire::*,
+};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use http_body_util::BodyExt;
+use std::{
+    io,
+    sync::{Arc, atomic::Ordering::Relaxed},
+};
+use tokio::{
+    sync::{OwnedSemaphorePermit, mpsc, oneshot},
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+struct Pending {
+    open: Open,
+    parts: Parts,
+    // The caller's existing retry charge travels with the slices, even
+    // while finishing a cancelled upload or a blocking compression job.
+    source: Arc<Vec<Bytes>>,
+    _metadata: OwnedSemaphorePermit,
+}
+
+struct Hint {
+    tenant: i64,
+    hash: Name,
+    points: Points,
+    parts: Parts,
+    replaced: Option<Name>,
+}
+
+impl Pending {
+    fn hint(&self) -> Hint {
+        Hint {
+            tenant: self.open.tenant,
+            hash: self.open.hash,
+            points: self.open.points.clone(),
+            parts: self.parts.clone(),
+            replaced: self.open.base.replaced(),
+        }
+    }
+}
+
+// READY and HEADERS both end the resend window. STORED may arrive
+// on either side of that boundary, including an empty acknowledgement.
+enum UploadState {
+    Resend(Pending),
+    StoredEarly(Pending),
+    Released(Hint, OwnedSemaphorePermit),
+    Complete,
+}
+
+impl UploadState {
+    fn resend(&self) -> Option<&Pending> {
+        match self {
+            Self::Resend(p) | Self::StoredEarly(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn release(self) -> Self {
+        match self {
+            Self::Resend(p) => Self::Released(p.hint(), p._metadata),
+            Self::StoredEarly(_) => Self::Complete,
+            other => other,
+        }
+    }
+
+    fn stored(self, data: &[u8], shared: &Shared, volume: Volume) -> io::Result<Self> {
+        let (hint, _metadata, next) = match self {
+            Self::Resend(p) => (p.hint(), None, Self::StoredEarly(p)),
+            Self::Released(hint, permit) => (hint, Some(permit), Self::Complete),
+            _ => return Err(invalid("unexpected STORED")),
+        };
+        if !data.is_empty() {
+            ensure(data == hint.hash, "STORED digest mismatch")?;
+            let mut hints = shared.hints.lock().unwrap();
+            if hints.volume == volume {
+                let evicted = hints.stored(
+                    hint.tenant,
+                    hint.hash,
+                    hint.points,
+                    hint.parts,
+                    hint.replaced,
+                    now,
+                );
+                shared.stats.hint_evictions.fetch_add(evicted, Relaxed);
+            }
+        }
+        Ok(next)
+    }
+}
+
+fn prepare(
+    method: http::Method,
+    mut a: Attempt,
+    size: usize,
+    hold: Arc<dyn Send + Sync>,
+    shared: &Shared,
+) -> Result<Pending, Error> {
+    let (hash, points, parts) = if size == 0 {
+        a.chunks = vec![Bytes::new()];
+        (
+            *blake3::hash(b"").as_bytes(),
+            Points::default(),
+            Parts::default(),
+        )
+    } else {
+        upload::scan(&a.chunks)?
+    };
+    a.headers.retain(|name, _| {
+        !matches!(
+            name.as_str(),
+            "content-length"
+                | "host"
+                | "expect"
+                | "transfer-encoding"
+                | "connection"
+                | "upgrade"
+                | "te"
+        )
+    });
+    let open = Open {
+        method,
+        tenant: a.tenant,
+        session: a.session,
+        target: a.target,
+        path: a.path,
+        size,
+        hash,
+        headers: a.headers,
+        base: Base::None,
+        points,
+    };
+    let cost = open.encode()?.len() + std::mem::size_of_val(&*parts);
+    let metadata = shared
+        .metadata
+        .clone()
+        .try_acquire_many_owned(cost as u32)
+        .map_err(|_| Error::Full)?;
+    Ok(Pending {
+        open,
+        parts,
+        source: Arc::new(
+            a.chunks
+                .into_iter()
+                .map(|data| crate::held_bytes(data, hold.clone()))
+                .collect(),
+        ),
+        _metadata: metadata,
+    })
+}
+
+enum Choice {
+    Local,
+    Suggested(Bytes),
+    Whole,
+}
+enum Prepared {
+    Small(Upload, OwnedSemaphorePermit),
+    Large(Plan, u32),
+}
+
+fn prepare_upload(
+    mut pending: Pending,
+    choice: Choice,
+    id: u64,
+    shared: &Shared,
+) -> Result<(Pending, Prepared), Error> {
+    let open = &mut pending.open;
+    let plan = match choice {
+        Choice::Local => {
+            let candidate = shared
+                .hints
+                .lock()
+                .unwrap()
+                .best(open.tenant, &open.points, now());
+            Plan::choose(open.hash, &pending.parts, candidate, false)
+        }
+        Choice::Suggested(data) => {
+            let candidate = if data.is_empty() {
+                None
+            } else {
+                Some((
+                    *data
+                        .first_chunk()
+                        .ok_or_else(|| invalid("truncated BASE name"))?,
+                    read_parts(&data[32..])?,
+                ))
+            };
+            Plan::choose(open.hash, &pending.parts, candidate, true)
+        }
+        Choice::Whole => Plan::literal(open.size),
+    };
+    open.base = plan.base;
+    let source = &pending.source;
+    let bound = upload::bound(open, source.len(), &plan)?;
+    if plan.base != Base::Ask && bound as usize > DIRECT_UPLOAD {
+        return Ok((pending, Prepared::Large(plan, bound)));
+    }
+    let permit = shared
+        .encoded
+        .clone()
+        .try_acquire_many_owned(bound)
+        .map_err(|_| Error::Full)?;
+    let upload = Upload::encode(id, open, source, plan)?;
+    Ok((pending, Prepared::Small(upload, permit)))
+}
+
+// The same h2 stream carries a compact OPEN, waits for ADMIT on the
+// downlink, then carries the real OPEN and upload. Dropping the grant on
+// FULL ends the stream without taking encoded credit or starting zstd.
+fn reserve_body(
+    meter: StreamMeter,
+    reserve: Frame,
+    grant: oneshot::Receiver<(Open, Arc<Vec<Bytes>>, Plan, OwnedSemaphorePermit)>,
+    cancel: CancellationToken,
+    stop: CancellationToken,
+) -> Body {
+    stream_body(async_stream::try_stream! {
+        let id = reserve.1;
+        meter.control(reserve.len(),false);
+        yield reserve.bytes();
+        let Ok((open, source, plan, permit)) = grant.await else { return };
+        let work = stop.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            Upload::encode_until(id, &open, &source, plan, &work)
+        }).await.map_err(|_| invalid("upload encoding task failed"))?;
+        let mut body = upload_body(meter, id, result?, permit, cancel, Some(stop)).into_data_stream();
+        while let Some(bytes) = body.next().await {
+            yield bytes?;
+        }
+    })
+}
+
+pub(super) fn upload_body(
+    meter: StreamMeter,
+    id: u64,
+    upload: Upload,
+    permit: OwnedSemaphorePermit,
+    token: CancellationToken,
+    stop: Option<CancellationToken>,
+) -> Body {
+    stream_body(async_stream::try_stream! {
+        let _permit=permit;
+        let stopped = || stop.as_ref().is_some_and(CancellationToken::is_cancelled);
+        if stopped() {return}
+        meter.control(upload.open.len(),upload.body.is_empty());
+        if upload.body.len()==1 && upload.open.len()+upload.body[0].bytes.len()<UPLOAD_BLOCK && !token.is_cancelled(){
+            // A typical hit fits in one DATA. Do not make the outer
+            // wait for a second TLS record to finish that request.
+            meter.block(&upload.body[0]);
+            yield Bytes::from([&upload.open[..], &upload.body[0].bytes[..]].concat());
+            return;
+        }
+        yield upload.open;
+        // Let the h2 writer flush OPEN before polling a large body.
+        if upload.body.len()>1 {tokio::task::yield_now().await;}
+        // Inline only here: a raw literal's header and borrowed bytes can
+        // span consecutive chunks. Later cancellations use the control stream.
+        if stopped() {return}
+        if token.is_cancelled() && !upload.body.is_empty(){
+            let bytes=Frame::control(CANCEL,id,&[]).bytes();
+            meter.control(bytes.len(),false);
+            yield bytes;
+        }
+        for block in upload.body{
+            if stopped() {return}
+            meter.block(&block);
+            yield block.bytes
+        }
+    })
+}
+
+pub(super) async fn drive(
+    shared: Arc<Shared>,
+    conn: Arc<Connection>,
+    (method, attempt, hold): (http::Method, Attempt, Arc<dyn Send + Sync>),
+    meter: Arc<Meter>,
+    cancel: CancellationToken,
+    deadline: Instant,
+    reply: &mut Option<oneshot::Sender<Head>>,
+) -> Result<(), Error> {
+    let state = shared.clone();
+    let size = meter.size;
+    let mut pending =
+        tokio::task::spawn_blocking(move || prepare(method, attempt, size, hold, &state))
+            .await
+            .map_err(|_| invalid("request preparation task failed"))??;
+    let volume = shared.hints.lock().unwrap().volume;
+    let mut choice = Choice::Local;
+    loop {
+        let may_ask = matches!(choice, Choice::Local);
+        let whole = matches!(choice, Choice::Whole);
+        let stream = StreamMeter {
+            meter: meter.clone(),
+            resend: whole,
+        };
+        let id = conn.next_id();
+        let state = shared.clone();
+        let (next, prepared) =
+            tokio::task::spawn_blocking(move || prepare_upload(pending, choice, id, &state))
+                .await
+                .map_err(|_| invalid("upload preparation task failed"))??;
+        pending = next;
+        let hit = matches!(pending.open.base, Base::Named { .. });
+        let mut rx = conn.register(id, stream.clone())?;
+        let mut grant = None;
+        let mut encoding = None;
+        let body = match prepared {
+            Prepared::Small(upload, permit) => {
+                upload_body(stream.clone(), id, upload, permit, cancel.clone(), None)
+            }
+            Prepared::Large(plan, bound) => {
+                let ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(crate::MAX_UPLOAD_TIME.as_millis()) as u32;
+                let data = [
+                    &bound.to_be_bytes()[..],
+                    &pending.open.tenant.to_be_bytes(),
+                    &ms.to_be_bytes(),
+                    &[cancel.is_cancelled() as u8],
+                ]
+                .concat();
+                let (tx, rx) = oneshot::channel();
+                grant = Some((tx, plan, bound));
+                let stop = CancellationToken::new();
+                encoding = Some(stop.clone().drop_guard());
+                reserve_body(
+                    stream.clone(),
+                    Frame(RESERVE, id, data.into()),
+                    rx,
+                    cancel.clone(),
+                    stop,
+                )
+            }
+        };
+        let _encoding = encoding;
+        let started = Instant::now();
+        let ack = conn.post(body)?;
+        tokio::pin!(ack);
+        let mut acked = false;
+        let mut cancelled = false;
+        let mut events = None;
+        let mut state = UploadState::Resend(pending);
+        loop {
+            let delivery = tokio::select! {
+                _=cancel.cancelled(),if !cancelled=>{
+                    cancelled=true;
+                    conn.cancel(id,&stream);
+                    continue
+                }
+                ack=&mut ack,if !acked=>{
+                    ack?;
+                    // A control on another stream may have overtaken OPEN.
+                    // After this ACK the outer has installed the route.
+                    if cancelled{conn.cancel(id,&stream);}
+                    acked=true;
+                    continue
+                }
+                item=rx.recv()=>item.ok_or_else(|| invalid("upload reply channel closed"))?
+            };
+            let Delivery(Frame(tag, _, ref data), _, _) = delivery;
+            match tag {
+                ADMIT => {
+                    let pending = state
+                        .resend()
+                        .ok_or_else(|| invalid("ADMIT after release"))?;
+                    let (tx, plan, bound) = grant
+                        .take()
+                        .ok_or_else(|| invalid("ADMIT without RESERVE"))?;
+                    if cancel.is_cancelled() {
+                        conn.cancel(id, &stream);
+                    }
+                    let permit = shared
+                        .encoded
+                        .clone()
+                        .try_acquire_many_owned(bound)
+                        .map_err(|_| Error::Full)?;
+                    tx.send((pending.open.clone(), pending.source.clone(), plan, permit))
+                        .map_err(|_| invalid("ADMIT channel closed"))?;
+                }
+                REFUSED => {
+                    ensure(
+                        data.as_ref() == [1] && state.resend().is_some(),
+                        "invalid REFUSED payload or state",
+                    )?;
+                    shared.stats.full.fetch_add(1, Relaxed);
+                    shared
+                        .stats
+                        .max_full_us
+                        .fetch_max(started.elapsed().as_micros() as u64, Relaxed);
+                    return Err(Error::Full);
+                }
+                MISS | BASE => {
+                    pending = match state {
+                        UploadState::Resend(p) | UploadState::StoredEarly(p) => p,
+                        _ => continue,
+                    };
+                    if tag == BASE {
+                        ensure(
+                            may_ask && matches!(pending.open.base, Base::Ask | Base::Named { .. }),
+                            "unexpected BASE",
+                        )?;
+                        shared.stats.bases.fetch_add(1, Relaxed);
+                        choice = Choice::Suggested(data.clone());
+                    } else {
+                        shared.stats.misses.fetch_add(1, Relaxed);
+                        if whole {
+                            narrows_log!("repeated whole-body verification failure");
+                        }
+                        ensure(
+                            !whole && !cancel.is_cancelled(),
+                            "MISS after resend or cancellation",
+                        )?;
+                        choice = Choice::Whole;
+                    }
+                    break;
+                }
+                READY => {
+                    state = state.release();
+                    if hit {
+                        shared.stats.hits.fetch_add(1, Relaxed);
+                    }
+                }
+                STORED => state = state.stored(data, &shared, volume)?,
+                HEADERS => {
+                    state = state.release();
+                    let (status, headers) = read_response(data)?;
+                    let (tx, body) = mpsc::unbounded_channel();
+                    events = Some(tx);
+                    let mut response = http::Response::new(body);
+                    *response.status_mut() = status;
+                    *response.headers_mut() = headers;
+                    let _ = reply
+                        .take()
+                        .ok_or_else(|| invalid("duplicate HEADERS"))?
+                        .send(Ok(response));
+                }
+                CLOSE | EVENT => {
+                    let tx = events
+                        .as_ref()
+                        .ok_or_else(|| invalid("EVENT or CLOSE before HEADERS"))?;
+                    let _ = tx.send(delivery);
+                    if tag == CLOSE {
+                        return Ok(());
+                    }
+                }
+                _ => return Err(Error::Disconnected),
+            }
+        }
+    }
+}

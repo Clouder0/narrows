@@ -1,0 +1,335 @@
+//! Shared TLS, h2 socket policy, heartbeat and frame streams. Roles own dialing and routing.
+use crate::{Body, FLUSH, Volume, ensure, invalid, queue::TEST_SMALL_QUEUES, stream_body, wire::*};
+use bytes::Bytes;
+use futures_util::{StreamExt, stream::BoxStream};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use rustls::{
+    ClientConfig, RootCertStore, ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+};
+use std::{
+    io::{self, Write},
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    net::TcpStream,
+    sync::mpsc,
+    time::{Instant, timeout},
+};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use zstd::stream::raw::{Decoder, Operation};
+
+pub const PATH: &str = "/narrows/v1";
+pub const RESPONSE_BATCH: usize = if TEST_SMALL_QUEUES { 4096 } else { 64 * 1024 };
+
+pub(crate) const WINDOW: u32 = 2 << 20;
+pub(crate) const CONNECT: Duration = Duration::from_secs(10);
+
+/// Validated zstd parameters for a downlink. The default targets the WAN hop.
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(try_from = "CompressionFields")]
+pub struct Compression {
+    level: i32,
+    window_log: u32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompressionFields {
+    level: i32,
+    window_log: u32,
+}
+impl TryFrom<CompressionFields> for Compression {
+    type Error = io::Error;
+    fn try_from(fields: CompressionFields) -> io::Result<Self> {
+        Self::new(fields.level, fields.window_log)
+    }
+}
+impl Default for Compression {
+    fn default() -> Self {
+        Self {
+            level: 3,
+            window_log: 20,
+        }
+    }
+}
+impl Compression {
+    /// Default downlink compression from outer to relay.
+    pub fn for_relay() -> Self {
+        Self {
+            level: 5,
+            ..Self::default()
+        }
+    }
+
+    /// Use a level from −5 to 5 and a base-two window logarithm from 10 to 23.
+    pub fn new(level: i32, window_log: u32) -> io::Result<Self> {
+        ensure(
+            (-5..=5).contains(&level) && (10..=23).contains(&window_log),
+            "invalid zstd level or window_log",
+        )?;
+        Ok(Self { level, window_log })
+    }
+    pub(crate) fn encoder(self) -> io::Result<Encoder> {
+        let mut z = zstd::stream::write::Encoder::new(Vec::new(), self.level)?;
+        z.window_log(self.window_log)?;
+        Ok(Encoder(z))
+    }
+}
+pub(crate) struct Encoder(zstd::stream::write::Encoder<'static, Vec<u8>>);
+impl Encoder {
+    pub fn compress(&mut self, input: &[u8]) -> io::Result<Bytes> {
+        self.0.write_all(input)?;
+        self.0.flush()?;
+        Ok(std::mem::take(self.0.get_mut()).into())
+    }
+}
+
+/// Mutual TLS credentials for one hop. Upstream HTTPS uses independent roots.
+pub struct Tls {
+    /// Trusted peer certificate authorities.
+    pub roots: RootCertStore,
+    /// Local certificate chain, leaf first.
+    pub chain: Vec<CertificateDer<'static>>,
+    /// Private key matching the leaf certificate.
+    pub key: PrivateKeyDer<'static>,
+}
+impl Tls {
+    /// Load CA, certificate chain and key from PEM file paths. Disable process dumps.
+    pub fn load(ca: &str, cert: &str, key: &str) -> io::Result<Self> {
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
+        let mut roots = RootCertStore::empty();
+        for root in CertificateDer::pem_file_iter(ca).map_err(io::Error::other)? {
+            roots
+                .add(root.map_err(io::Error::other)?)
+                .map_err(io::Error::other)?;
+        }
+        Ok(Self {
+            roots,
+            chain: CertificateDer::pem_file_iter(cert)
+                .map_err(io::Error::other)?
+                .collect::<Result<_, _>>()
+                .map_err(io::Error::other)?,
+            key: PrivateKeyDer::from_pem_file(key).map_err(io::Error::other)?,
+        })
+    }
+    /// Build an h2 client connector with TLS 1.3 and client authentication.
+    pub fn client(self) -> io::Result<TlsConnector> {
+        let mut config = ClientConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_root_certificates(self.roots)
+        .with_client_auth_cert(self.chain, self.key)
+        .map_err(io::Error::other)?;
+        // One OPEN must fit in the initial TCP congestion window even
+        // when immediately followed by a 16 KiB literal DATA frame.
+        config.max_fragment_size = Some(8192);
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        Ok(TlsConnector::from(Arc::new(config)))
+    }
+    pub(crate) fn server(self) -> io::Result<TlsAcceptor> {
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(self.roots),
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .build()
+        .map_err(io::Error::other)?;
+        let mut config = ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(self.chain, self.key)
+        .map_err(io::Error::other)?;
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+}
+
+pub(crate) fn socket(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    socket2::SockRef::from(stream).set_tcp_notsent_lowat(32 * 1024)
+}
+
+pub fn upstream(body: Incoming) -> BoxStream<'static, io::Result<Frame>> {
+    parse(
+        body.into_data_stream()
+            .map(|r| r.map_err(|_| invalid("relay POST body read failed"))),
+    )
+}
+
+pub(crate) fn parse(
+    mut body: impl futures_util::Stream<Item = io::Result<Bytes>> + Unpin + Send + 'static,
+) -> BoxStream<'static, io::Result<Frame>> {
+    async_stream::try_stream! {
+        let mut frames=Frames::default();
+        while let Some(bytes)=body.next().await{
+            frames.push(&bytes?);
+            while let Some(frame)=frames.next()?{yield frame}
+        }
+    }
+    .boxed()
+}
+
+pub fn decode(
+    mut body: BoxStream<'static, io::Result<Bytes>>,
+) -> BoxStream<'static, io::Result<(Frame, usize)>> {
+    async_stream::try_stream! {
+        let mut unpack=crate::deltas::Unpack::default();
+        let mut decoder=Decoder::new()?;
+        decoder.set_parameter(zstd::stream::raw::DParameter::WindowLogMax(23))?;
+        let mut buf=vec![0;RESPONSE_BATCH];
+        let mut frames=Frames::default();
+        while let Some(bytes)=body.next().await {
+            let bytes=bytes?;
+            let mut data=&bytes[..];
+            loop {
+                let step=decoder.run_on_buffers(data,&mut buf)?;
+                data=&data[step.bytes_read..];
+                frames.push(&buf[..step.bytes_written]);
+                while let Some(frame)=unpack.next(&mut frames)?{yield frame}
+                if data.is_empty() && step.bytes_written<buf.len(){break}
+                ensure(step.bytes_read+step.bytes_written>0, "downlink zstd decoder stalled")?;
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    .boxed()
+}
+
+pub async fn hello(
+    mut stream: impl futures_util::Stream<Item = io::Result<Frame>> + Unpin,
+    role: &[u8],
+    volume: bool,
+) -> io::Result<Bytes> {
+    let frame = timeout(CONNECT, stream.next())
+        .await?
+        .ok_or_else(|| invalid("missing HELLO"))??;
+    ensure(
+        frame.0 == HELLO
+            && frame.1 == 0
+            && frame.2.starts_with(role)
+            && frame.2.len() == if volume { 18 } else { 2 },
+        "invalid HELLO tag, stream, version, role or length",
+    )?;
+    Ok(frame.2.slice(2..))
+}
+
+pub(crate) struct Downstream {
+    pub(crate) control: mpsc::Receiver<Frame>,
+    pub(crate) data: mpsc::Receiver<Frame>,
+}
+impl Downstream {
+    pub(crate) async fn next(&mut self) -> Option<Frame> {
+        // Only independent controls bypass queued events. An upstream's CLOSE
+        // always shares the FIFO of that stream's HEADERS and EVENTs.
+        tokio::select! {
+            biased;
+            Some(frame)=self.control.recv()=>Some(frame),
+            Some(frame)=self.data.recv()=>Some(frame),
+            else=>None,
+        }
+    }
+}
+
+pub(crate) fn downstream(mut rx: Downstream, config: Compression, volume: Option<Volume>) -> Body {
+    stream_body(async_stream::try_stream! {
+        let mut z=config.encoder()?;
+        let mut pack=crate::deltas::Pack::default();
+        let mut batch=Vec::new();
+        let mut buf=Vec::with_capacity(RESPONSE_BATCH*2);
+        if let Some(volume)=volume{
+            Frame(HELLO,0,[INNER,&volume].concat().into()).write(&mut buf);
+            yield z.compress(&buf)?;
+        }
+        while let Some(mut frame)=rx.next().await {
+            buf.clear();
+            let deadline=Instant::now()+FLUSH;
+            let mut size=0;
+            loop {
+                let immediate=matches!(frame.0,REFUSED|HELLO|ADMIT);
+                size+=frame.len();
+                batch.push(frame);
+                if immediate || size>=RESPONSE_BATCH || Instant::now()>=deadline {break}
+                let Ok(Some(ready))=tokio::time::timeout_at(deadline,rx.next()).await else{break};
+                frame=ready;
+            }
+            pack.write(&mut batch,&mut buf)?;
+            batch.clear();
+            yield z.compress(&buf)?;
+        }
+    })
+}
+
+pub(crate) trait Transport:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
+{
+}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Transport for T {}
+
+pub(crate) fn private_address(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_loopback()
+                || matches!(v4.octets(), [100, 64..=127, _, _])
+        }
+        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local() || v6.is_loopback(),
+    }
+}
+
+// Tunnel mode asserts an encrypted, authenticated path. Also reject accidental
+// exposure on public or wildcard addresses, even if the firewall is absent.
+pub(crate) fn check_wan(addr: SocketAddr, mtls: bool) -> io::Result<()> {
+    let ip = addr.ip().to_canonical();
+    if ip.is_unspecified() || addr.port() == 0 || !mtls && !private_address(ip) {
+        return Err(io::Error::other(
+            "expected a specific WAN IP:port, private tunnel address required for tunnel mode",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn wan_socket(tcp: &TcpStream) -> io::Result<()> {
+    socket(tcp)?;
+    let _ = socket2::SockRef::from(tcp).set_tcp_congestion(b"bbr");
+    Ok(())
+}
+
+pub(crate) fn incoming(mut body: h2::RecvStream) -> BoxStream<'static, io::Result<Bytes>> {
+    async_stream::try_stream! {
+        while let Some(bytes)=body.data().await {
+            let bytes=bytes.map_err(|_|invalid("WAN h2 DATA read failed"))?;
+            body.flow_control().release_capacity(bytes.len()).map_err(|_|invalid("WAN h2 receive window update failed"))?;
+            yield bytes
+        }
+    }
+    .boxed()
+}
+
+pub(crate) const LANE: &str = "narrows-lane";
+const PING: Duration = Duration::from_secs(1);
+pub(crate) const DEAD: Duration = Duration::from_secs(3);
+
+pub(crate) async fn heartbeat(mut ping: h2::PingPong) -> io::Result<()> {
+    let mut tick = tokio::time::interval_at(Instant::now() + PING, PING);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        timeout(DEAD, ping.ping(h2::Ping::opaque()))
+            .await?
+            .map_err(|_| invalid("WAN h2 ping failed"))?;
+    }
+}
+
+pub const UPLOAD: &str = "/narrows/v1/upload";
+
+#[cfg(test)]
+mod tests;

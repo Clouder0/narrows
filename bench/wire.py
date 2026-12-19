@@ -1,4 +1,4 @@
-"""Observe v7 h2 DATA on both hops in a separate, untimed replay."""
+"""Observe v1 h2 DATA on both hops in a separate, untimed replay."""
 
 import asyncio
 import ssl
@@ -240,7 +240,7 @@ def measure(streams, baseline, cases, relay):
         for body in h2(up, True):
             for tag, sid, data, n in frames(body):
                 if tag == HELLO:
-                    require(data[0] == 7, "expected v7")
+                    require(data[0] == 1, "expected v1")
                     continue
                 require(tag in (OPEN, RESERVE, BODY, END), "unexpected upload")
                 if tag == OPEN:

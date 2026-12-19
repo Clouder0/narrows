@@ -62,7 +62,7 @@ class BenchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=machine.SCRATCH) as tmp:
             root = Path(tmp)
             path = root / "0001.log"
-            path.write_bytes(record(b"OL1D") + record(b"OL1V") + record(b"OL1T") + bytes(4096))
+            path.write_bytes(record(b"NR1D") + record(b"NR1V") + record(b"NR1T") + bytes(4096))
             self.assertEqual(machine.journal(root, 1), (34, 17))
             with self.assertRaises(ValueError):
                 machine.journal(root, 2)

@@ -1,0 +1,205 @@
+//! Maintain one mTLS connection and route replies. Per-attempt retries belong to transfer.
+use super::{Connection, Delivery, Route, Shared, StreamMeter};
+use crate::{
+    Body, ensure, invalid,
+    queue::MAX_IN_FLIGHT,
+    stream_body,
+    transport::{self, PATH, UPLOAD},
+    wire::*,
+};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use http::Request;
+use http_body_util::BodyExt;
+use hyper::client::conn::http2::Builder;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::pki_types::ServerName;
+use std::{
+    io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use tokio::{
+    net::TcpStream,
+    sync::{Semaphore, mpsc},
+    time::timeout,
+};
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+
+impl Connection {
+    pub(super) fn next_id(&self) -> u64 {
+        self.next.fetch_add(1, Relaxed)
+    }
+
+    pub(super) fn register(
+        &self,
+        id: u64,
+        stream: StreamMeter,
+    ) -> io::Result<impl std::ops::DerefMut<Target = mpsc::UnboundedReceiver<Delivery>> + '_> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut routes = self.routes.lock().unwrap();
+        ensure(!self.stop.is_cancelled(), "relay connection stopped")?;
+        routes.insert(
+            id,
+            Route {
+                stream,
+                tx,
+                credit: Arc::new(Semaphore::new(1 << 20)),
+            },
+        );
+        Ok(scopeguard::guard(rx, move |_| {
+            self.routes.lock().unwrap().remove(&id);
+        }))
+    }
+
+    pub(super) fn post(&self, body: Body) -> io::Result<impl Future<Output = io::Result<()>>> {
+        let req = Request::post(&self.url)
+            .body(body)
+            .map_err(|_| invalid("invalid upload POST"))?;
+        let ack = self.client.clone().send_request(req);
+        Ok(async move {
+            ensure(
+                ack.await.is_ok_and(|r| r.status() == 200),
+                "upload POST failed or rejected",
+            )
+        })
+    }
+
+    pub(super) fn cancel(&self, id: u64, meter: &StreamMeter) {
+        if self
+            .control
+            .try_send((Frame::control(CANCEL, id, &[]).bytes(), meter.clone()))
+            .is_err()
+        {
+            self.stop.cancel();
+        }
+    }
+    pub(super) fn receive(&self, frame: Frame, size: usize, shared: &Shared) {
+        let mut routes = self.routes.lock().unwrap();
+        let id = frame.1;
+        let Some(route) = routes.get(&id) else { return };
+        route.stream.meter.download(frame.0, size);
+        let send = || {
+            let n = (frame.len() + 128) as u32;
+            let local = route.credit.clone().try_acquire_many_owned(n).ok()?;
+            let global = shared.responses.clone().try_acquire_many_owned(n).ok()?;
+            route.tx.send(Delivery(frame, local, global)).ok()
+        };
+        if send().is_none() {
+            self.cancel(id, &route.stream);
+            routes.remove(&id);
+        }
+    }
+}
+
+impl Shared {
+    pub(super) async fn connect(
+        &self,
+        addr: &str,
+        name: ServerName<'static>,
+        tls: &TlsConnector,
+    ) -> io::Result<()> {
+        let (conn, mut frames, mut driver) = timeout(Duration::from_secs(10), async {
+            let tcp = TcpStream::connect(addr).await?;
+            transport::socket(&tcp)?;
+            let stream = tls.connect(name, tcp).await?;
+            ensure(
+                stream.get_ref().1.alpn_protocol() == Some(b"h2"),
+                "outer did not negotiate h2",
+            )?;
+            let (mut client, driver) = Builder::new(TokioExecutor::new())
+                .timer(TokioTimer::new())
+                .initial_stream_window_size(transport::WINDOW)
+                .initial_connection_window_size(transport::WINDOW)
+                .max_send_buf_size(32 << 10)
+                .keep_alive_interval(Duration::from_secs(1))
+                .keep_alive_timeout(Duration::from_secs(3))
+                .handshake(TokioIo::new(stream))
+                .await
+                .map_err(|_| invalid("outer h2 handshake failed"))?;
+            let driver = scopeguard::guard(tokio::spawn(driver), |d| d.abort());
+            let (control, mut rx) = mpsc::channel::<(Bytes, StreamMeter)>(MAX_IN_FLIGHT);
+            let body = stream_body(async_stream::try_stream! {
+                yield Frame::control(HELLO,0,RELAY).bytes();
+                while let Some((bytes,meter))=rx.recv().await{
+                    meter.control(bytes.len(),false);
+                    drop(meter);
+                    yield bytes
+                }
+            });
+            let request = Request::post(format!("https://{addr}{PATH}"))
+                .body(body)
+                .map_err(|_| invalid("invalid relay control request"))?;
+            let response = client
+                .send_request(request)
+                .await
+                .map_err(|_| invalid("relay control POST failed"))?;
+            ensure(response.status() == 200, "relay control POST rejected")?;
+            let mut frames = transport::decode(
+                response
+                    .into_body()
+                    .into_data_stream()
+                    .map(|r| r.map_err(|_| invalid("relay downlink read failed")))
+                    .boxed(),
+            );
+            let volume = transport::hello(
+                frames.by_ref().map(|r| r.map(|(frame, _)| frame)),
+                OUTER,
+                true,
+            )
+            .await?;
+            if volume[..] != [0; 16] {
+                self.hints
+                    .lock()
+                    .unwrap()
+                    .bind(volume[..].try_into().unwrap());
+            }
+            let conn = Arc::new(Connection {
+                client,
+                url: format!("https://{addr}{UPLOAD}"),
+                control,
+                routes: Mutex::default(),
+                stop: CancellationToken::new(),
+                next: AtomicU64::new(1),
+            });
+            Ok::<_, io::Error>((conn, frames, driver))
+        })
+        .await??;
+        self.live.send_replace(Some(conn.clone()));
+        let _closed = scopeguard::guard((), |_| {
+            self.live.send_replace(None);
+            conn.stop.cancel();
+            conn.routes.lock().unwrap().clear();
+        });
+        loop {
+            let item = tokio::select! {
+                item=frames.next()=>item,
+                _=&mut *driver=>None,
+                _=conn.stop.cancelled()=>None
+            };
+            let (frame, size) = item.ok_or_else(|| invalid("relay downlink closed"))??;
+            if frame.0 == STALL {
+                ensure(
+                    frame.1 == 0 && frame.2.is_empty(),
+                    "invalid STALL stream id or payload",
+                )?;
+                self.stats.outer_stalls.fetch_add(1, Relaxed);
+            } else if frame.0 == HELLO {
+                ensure(
+                    frame.1 == 0 && frame.2.starts_with(OUTER) && frame.2.len() == 18,
+                    "invalid outer HELLO",
+                )?;
+                self.hints
+                    .lock()
+                    .unwrap()
+                    .bind(frame.2[2..].try_into().unwrap());
+            } else {
+                conn.receive(frame, size, self);
+            }
+        }
+    }
+}

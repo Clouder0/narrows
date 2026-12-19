@@ -1,5 +1,5 @@
 //! Tenant-scoped inner journal. All disk operations run on blocking
-//! workers. Only an upload that passes the gateway digest gate can publish
+//! workers. Only an upload that passes the last-byte gate can publish
 //! a version. Disk write failure disables storage, never delivery.
 mod catalog;
 mod format;

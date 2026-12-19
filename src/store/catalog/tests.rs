@@ -1,3 +1,4 @@
+//! Check exact and prefix lookups without journal I/O.
 use super::*;
 #[test]
 fn bounded_candidate_slots_released_by_retirement_and_expiry() {

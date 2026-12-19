@@ -1,3 +1,4 @@
+//! Check scheduling and cancellation independently of h2 socket readiness.
 use super::*;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
@@ -93,7 +94,7 @@ fn inline_cancel_before_control_still_aborts_and_drops_the_large_body() {
 }
 
 #[test]
-fn stalled_bulk_cannot_bank_a_burst_ahead_of_small_requests() {
+fn stalled_large_upload_cannot_bank_a_burst_ahead_of_small_requests() {
     let mut q = Queue::default();
     q.submit(1, job(1, 0, 500_000));
     for id in 2..40 {
@@ -101,20 +102,20 @@ fn stalled_bulk_cannot_bank_a_burst_ahead_of_small_requests() {
         assert_eq!(batch(&mut q, [false, true])[0].1, id);
     }
     q.submit(2, job(40, 1, 1000));
-    let mut bulk = 0;
+    let mut large_bytes = 0;
     loop {
         let frames = batch(&mut q, [true; 2]);
         if frames[0].1 == 40 {
             break;
         }
-        bulk += frames.iter().map(Frame::len).sum::<usize>();
-        assert!(bulk <= 2 * QUANTUM);
+        large_bytes += frames.iter().map(Frame::len).sum::<usize>();
+        assert!(large_bytes <= 2 * QUANTUM);
     }
-    assert!(bulk > 0);
+    assert!(large_bytes > 0);
 }
 
 #[test]
-fn sustained_small_backlog_leaves_bulk_its_byte_share_even_on_partial_credit() {
+fn sustained_small_backlog_leaves_large_uploads_their_byte_share_even_on_partial_credit() {
     let mut q = Queue::default();
     q.submit(1, job(1, 0, 2_000_000));
     let mut large = 0;
@@ -172,7 +173,7 @@ fn small_preempts_large_and_saturated_lane_cannot_block_other_lane() {
 }
 
 #[test]
-fn no_bulk_reads_when_only_priority_has_credit() {
+fn no_large_upload_reads_when_only_priority_has_credit() {
     let mut q = Queue::default();
     q.submit(1, job(1, 0, 500000));
     let mut buf = vec![];

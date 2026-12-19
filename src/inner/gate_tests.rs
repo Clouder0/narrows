@@ -1,13 +1,16 @@
 //! Put a counting TCP relay in front of an HTTP application.
 //! Synchronize at N-2 on the wire, then try to release the final bytes.
 //! Drain each socket to EOF so an erroneous late write cannot pass by luck.
+use super::upstream::{WriteBudget, http1, reserve_upstream, send_upstream, upstream_tls};
 use super::*;
-
+use crate::dedup::MAX_LITERAL;
+use rustls::RootCertStore;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::oneshot,
 };
+use tokio::{net::TcpStream, sync::oneshot};
+use tokio_rustls::TlsConnector;
 
 // The server must receive the entire Content-Length before the handler runs.
 async fn upstream() -> (SocketAddr, mpsc::UnboundedReceiver<Bytes>) {
@@ -399,7 +402,7 @@ async fn cancelled_while_waiting_for_the_last_byte_never_reserves_a_slot() {
     let cancel = CancellationToken::new();
     tx.send(Bytes::from_static(b"ab")).await.unwrap();
     let mut budget = WriteBudget::Ready(Duration::from_millis(10));
-    let pending = reserve_gpu(&tx, &cancel, &mut budget);
+    let pending = reserve_upstream(&tx, &cancel, &mut budget);
     tokio::pin!(pending);
     assert!(futures_util::poll!(&mut pending).is_pending());
     cancel.cancel();
@@ -461,7 +464,7 @@ async fn full_copy_queue_waits_for_connect_then_bounds_writer_stalls() {
     tx.send(Bytes::from_static(b"ab")).await.unwrap();
     let (connected, handshake) = oneshot::channel();
     let mut budget = WriteBudget::Connecting(handshake);
-    let pending = reserve_gpu(&tx, &cancel, &mut budget);
+    let pending = reserve_upstream(&tx, &cancel, &mut budget);
     tokio::pin!(pending);
     assert!(futures_util::poll!(&mut pending).is_pending());
     tokio::time::advance(Duration::from_millis(100)).await;
@@ -490,13 +493,12 @@ async fn writer_stalls_use_the_connected_address_or_tls_and_the_configured_limit
         let mut budget = WriteBudget::Ready(limit);
         let start = tokio::time::Instant::now();
         assert!(matches!(
-            reserve_gpu(&tx, &cancel, &mut budget).await,
+            reserve_upstream(&tx, &cancel, &mut budget).await,
             Err(FULL)
         ));
         assert_eq!(start.elapsed(), Duration::from_millis(ms));
     }
-    assert!(inner.set_remote_write("0").is_err());
-    inner.set_remote_write("275").unwrap();
+    inner.upstream = Upstream::new("275".parse().unwrap());
     assert_eq!(
         inner
             .upstream
@@ -524,7 +526,7 @@ async fn plain_http_reports_connection_and_local_budget() {
     let (connected, ready) = oneshot::channel();
     let budget = Arc::new(Semaphore::new(DOWN_BYTES));
     let inner = Inner::new(vec![]);
-    let upstream = gpu(open, 1, rx, &out, &budget, inner.upstream, connected);
+    let upstream = send_upstream(open, 1, rx, &out, &budget, inner.upstream, connected);
     let upload = async move {
         // No body can be consumed before HTTP setup signals the writer.
         assert_eq!(ready.await.unwrap(), Duration::from_millis(10));

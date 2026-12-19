@@ -8,7 +8,6 @@ import struct
 import zlib
 from dataclasses import dataclass
 
-# Shape targets from badjack docs/research/origin-link-2.md §0 and §1.
 # Mean request KiB and new KiB/turn. Use the smaller CC image cohort.
 SHAPES = {"cc": (471, 7), "codex": (1437, 27.6), "image": (1103, 43)}
 PATHS = {"messages": "/v1/messages", "responses": "/v1/responses", "chat": "/v1/chat/completions"}

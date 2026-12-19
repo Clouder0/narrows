@@ -5,6 +5,7 @@ use http::uri::{Authority, PathAndQuery, Scheme};
 use rustls::pki_types::ServerName;
 use std::{fmt, io, net::SocketAddr, str::FromStr};
 
+/// HTTP or HTTPS scheme and authority used for the upstream request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Target {
     scheme: Scheme,
@@ -39,7 +40,7 @@ impl Target {
             port.parse::<u16>()
                 .map_err(|_| invalid("invalid target port"))?
         };
-        // Preserve the numeric interface scope of legacy IPv6 sockets.
+        // Preserve the numeric interface scope of IPv6 sockets.
         // Use this same address for the allowlist and the actual dial.
         let socket = if host.starts_with('[') {
             ensure(
@@ -63,9 +64,11 @@ impl Target {
         })
     }
 
+    /// Host and optional port in HTTP authority form.
     pub fn authority(&self) -> &str {
         self.authority.as_str()
     }
+    /// Host without port or IPv6 brackets, suitable for TLS name verification.
     pub fn host(&self) -> &str {
         self.authority.host().trim_matches(['[', ']'])
     }
@@ -110,20 +113,23 @@ impl fmt::Display for Target {
     }
 }
 
-/// The channel base path is prepended once at the gateway. OPEN carries
+/// The channel base path is prepended once by the caller. OPEN carries
 /// only the final path and query, separate from the upstream authority.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Destination {
+    /// Upstream endpoint without the path prefix.
     pub target: Target,
     prefix: String,
 }
 
 impl Destination {
+    /// Prepend the configured path prefix to a request path and query.
     pub fn path(&self, path: &str) -> Result<PathAndQuery, http::uri::InvalidUri> {
         format!("{}{path}", self.prefix).parse()
     }
 }
 
+/// Parse an HTTP or HTTPS base URL with an optional path prefix and no query or fragment.
 pub fn target(base: &str) -> Option<Destination> {
     let (scheme, rest) = base.split_once("://")?;
     if rest.contains(['?', '#']) {

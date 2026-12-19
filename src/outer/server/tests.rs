@@ -1,87 +1,7 @@
+//! Exercise connection lifetimes and flow control independently of scheduling.
 use super::*;
-
-#[tokio::test(start_paused = true)]
-async fn previous_versions_refused_before_the_first_body() {
-    for (role, volume) in [(OUTER, false), (OUTER, true), (RELAY, false), (INNER, true)] {
-        assert_eq!(role[0], 7);
-        for old in [[5, role[1]], [6, role[1]]] {
-            for (sent, expected) in [(role, &old[..]), (&old[..], role)] {
-                let mut payload = sent.to_vec();
-                if volume {
-                    payload.extend([9; 16]);
-                }
-                let mut stream = futures_util::stream::iter([
-                    Ok(Frame(HELLO, 0, payload.into())),
-                    Ok(Frame::control(BODY, 1, &[2])),
-                ]);
-                assert_eq!(
-                    hello(&mut stream, expected, volume)
-                        .await
-                        .unwrap_err()
-                        .kind(),
-                    io::ErrorKind::InvalidData
-                );
-                assert_eq!(stream.next().await.unwrap().unwrap().0, BODY);
-            }
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn ping_after_one_second_and_three_seconds_without_pong_kills_lane() {
-    use tokio::io::AsyncReadExt;
-    let (client, mut peer) = tokio::io::duplex(8192);
-    let (_tx, mut driver) = h2::client::handshake(client).await.unwrap();
-    let ping = driver.ping_pong().unwrap();
-    let driver = tokio::spawn(driver);
-    let now = Instant::now();
-    let beat = tokio::spawn(heartbeat(ping));
-    let mut preface = [0; 24];
-    peer.read_exact(&mut preface).await.unwrap();
-    loop {
-        let mut head = [0; 9];
-        peer.read_exact(&mut head).await.unwrap();
-        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
-        peer.read_exact(&mut vec![0; len]).await.unwrap();
-        if head[3] == 6 {
-            assert_eq!(len, 8);
-            assert_eq!(now.elapsed(), Duration::from_secs(1));
-            break;
-        }
-    }
-    assert_eq!(
-        beat.await.unwrap().unwrap_err().kind(),
-        io::ErrorKind::TimedOut
-    );
-    assert_eq!(now.elapsed(), Duration::from_secs(4));
-    driver.abort();
-}
-
-#[tokio::test(start_paused = true)]
-async fn two_millisecond_timer_and_batch_threshold() {
-    let (tx, data) = mpsc::channel(10);
-    let (_priority, control) = mpsc::channel(10);
-    let mut response = downstream(
-        Downstream { control, data },
-        Compression::default(),
-        Some([0; 16]),
-    );
-    // HELLO is not a request.
-    response.frame().await.unwrap().unwrap();
-    let now = Instant::now();
-    tx.send(Frame::control(EVENT, 1, b"first")).await.unwrap();
-    response.frame().await.unwrap().unwrap();
-    assert_eq!(Instant::now() - now, FLUSH);
-    let now = Instant::now();
-    for _ in 0..4 {
-        tx.send(Frame(EVENT, 2, Bytes::from(vec![0; MAX_RECORD])))
-            .await
-            .unwrap();
-    }
-    response.frame().await.unwrap().unwrap();
-    assert_eq!(Instant::now(), now);
-}
-
+use crate::{InnerConfig, Volume, WorkerConfig, WorkerMode, serve_inner, stream_body};
+use bytes::Bytes;
 #[tokio::test]
 async fn stall_reaches_relay_stats_outside_request_accounting() {
     use crate::relay::{Attempt, Error, Relay};
@@ -151,9 +71,9 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
 }
 
 #[tokio::test]
-async fn one_edge_connection_can_open_past_1024_long_responses() {
+async fn one_relay_connection_can_open_past_1024_long_responses() {
     // Use a single h2 connection with real flow control. Hold the
-    // first 1100 response bodies open without opening any GPU sockets.
+    // first 1100 response bodies open without opening any upstream sockets.
     {
         let (client, server) = tokio::io::duplex(1024 * 1024);
         tokio::spawn(async move {
@@ -181,14 +101,14 @@ async fn one_edge_connection_can_open_past_1024_long_responses() {
         tokio::spawn(driver);
         let mut held = vec![];
         for _ in 0..1100 {
-            let request = Request::post("http://edge/hold")
+            let request = Request::post("http://relay/hold")
                 .body(Body::default())
                 .unwrap();
             let response = tx.send_request(request).await.unwrap();
             assert_eq!(response.status(), 200);
             held.push(response);
         }
-        let request = Request::post("http://edge/full")
+        let request = Request::post("http://relay/full")
             .body(Body::default())
             .unwrap();
         let reply = tx.send_request(request).await.unwrap();
@@ -196,4 +116,34 @@ async fn one_edge_connection_can_open_past_1024_long_responses() {
         assert_eq!(reply.headers()["retry-after"], "1");
         drop(held);
     };
+}
+pub(crate) async fn verify_new_hello(root: std::path::PathBuf, old: Volume) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let worker = WorkerConfig::new(root.clone(), vec![addr]);
+    let config = InnerConfig::new(addr, None, worker, Compression::default()).unwrap();
+    let inner = tokio::spawn(serve_inner(config, WorkerMode::Embedded));
+    let outer = Arc::new(Outer::new(Default::default()));
+    let (data_tx, _data) = mpsc::channel(10);
+    let (control_tx, mut control) = mpsc::channel(10);
+    let peer = Arc::new(RelayConnection::new(
+        data_tx,
+        control_tx,
+        outer.credit.clone(),
+    ));
+    outer.register(&peer).unwrap();
+    control.recv().await.unwrap();
+    let wan = tokio::spawn(listen_wan(listener, None, outer));
+    let Frame(tag, id, payload) = timeout(Duration::from_secs(5), control.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((tag, id), (HELLO, 0));
+    assert_ne!(payload[2..], old);
+    assert_eq!(
+        payload[2..],
+        std::fs::read(root.join("volume")).unwrap()[4..20]
+    );
+    wan.abort();
+    inner.abort();
 }

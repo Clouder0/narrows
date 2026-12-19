@@ -1,3 +1,4 @@
+//! Test capacity estimates with synthetic samples without querying the kernel.
 use super::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

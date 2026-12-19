@@ -17,6 +17,16 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
       - run: scripts/package.sh "${GITHUB_REF_NAME#v}" x86_64-unknown-linux-gnu
+      - name: Check the executable and all three example configs
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          tar -xzf narrows-*.tar.gz
+          cd "narrows-${GITHUB_REF_NAME#v}-x86_64-unknown-linux-gnu"
+          test "$(ls -1 bin)" = narrows
+          for role in relay outer inner; do
+            test -s "examples/$role.toml"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: narrows-x86_64-unknown-linux-gnu

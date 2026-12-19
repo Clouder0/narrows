@@ -1,9 +1,15 @@
+//! Check authority and path parsing without DNS or TLS.
 use super::*;
 
 #[test]
 fn channels_keep_the_authority_separate_from_the_path() {
     for (path, host, port, tls) in [
-        ("http://gpu.internal:30000", "gpu.internal", 30000, false),
+        (
+            "http://upstream.internal:30000",
+            "upstream.internal",
+            30000,
+            false,
+        ),
         ("http://localhost", "localhost", 80, false),
         ("https://api.example", "api.example", 443, true),
         ("https://[::1]:8443", "::1", 8443, true),

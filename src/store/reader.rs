@@ -1,3 +1,4 @@
+//! Read bounded windows of a stored version. Publication and relocation belong to the writer.
 use super::*;
 use crate::dedup::{Part, StreamingParts};
 use std::os::unix::fs::FileExt;

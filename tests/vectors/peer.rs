@@ -2,8 +2,12 @@
 //! Pack, or the production zstd encoder. Only the ephemeral mTLS socket is
 //! real. Its address and certificate never enter a vector.
 use super::*;
+use crate::outer::server::relay_server;
 use crate::relay::{Attempt, Relay};
+use hyper::service::service_fn;
+use std::io::Write;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 fn attempt(tenant: i64, data: Bytes) -> Attempt {
     let mut headers = http::HeaderMap::new();
@@ -77,11 +81,11 @@ pub(super) async fn capture() -> Capture {
             .await;
     });
     let (req, ack) = requests.recv().await.unwrap();
-    assert_eq!(req.uri().path(), "/link/v7");
+    assert_eq!(req.uri().path(), "/narrows/v1");
     let mut control = req.into_body();
     let mut commands = vec![];
     read(&mut control, &mut commands, 5).await;
-    assert_eq!(commands, [1, 0, 2, 7, 3]);
+    assert_eq!(commands, [1, 0, 2, 1, 3]);
     let (tx, mut rx) = mpsc::channel::<Bytes>(8);
     ack.send(crate::test_support::server::stream(
         async_stream::try_stream! {
@@ -95,7 +99,7 @@ pub(super) async fn capture() -> Capture {
         z.flush().unwrap();
         tx.try_send(std::mem::take(z.get_mut()).into()).unwrap();
     };
-    send(&[&[1, 0, 18, 7, 1][..], &VOLUME].concat());
+    send(&[&[1, 0, 18, 1, 1][..], &VOLUME].concat());
     relay.ready().await.unwrap();
 
     let mut seed = [0; 1024];
@@ -140,7 +144,7 @@ pub(super) async fn capture() -> Capture {
             }
         }
         let (req, ack) = requests.recv().await.unwrap();
-        assert_eq!(req.uri().path(), "/link/v7/upload");
+        assert_eq!(req.uri().path(), "/narrows/v1/upload");
         let mut body = req.into_body();
         let mut buf = vec![];
         if id == 2 {

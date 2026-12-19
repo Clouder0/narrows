@@ -1,11 +1,7 @@
-//! Deployment acceptance through the real link (deploy/origin-link/README.md
-//! "验收"). `gpu` stands in for SGLang behind the inner and answers each
-//! request with the BLAKE3 and length of the body it received. `relay` stands
-//! in for a gateway: it sends one synthetic conversation that grows every
-//! turn, so turns after the first go out as COPY, and compares each answer
-//! with what it sent. Synthetic bytes only, on a tenant id no customer has.
-#[path = "common/listener.rs"]
-mod listener;
+//! Probe a deployment with a synthetic conversation, independent of production routes.
+//! The upstream reports the digest and length it received. The relay checks each
+//! response and requires a COPY hit before reporting success.
+use crate::listener;
 use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::{BodyExt, Full, Limited};
@@ -14,18 +10,18 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder,
 };
-use narrows::{Tls, cli, relay};
+use narrows::{Tls, relay};
 use std::{
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const USAGE: &str = "usage: origin-check gpu LISTEN_IP:PORT
-       origin-check relay OUTER_DNS_OR_IP:PORT RELAY_CA.pem CLIENT.pem CLIENT.key GPU_IP:PORT [TURNS [INTERVAL_MS]]
-gpu: answers every request with the BLAKE3 and length of the body it received.
+pub const USAGE: &str = "usage: narrows check upstream LISTEN_IP:PORT
+       narrows check relay OUTER_DNS_OR_IP:PORT RELAY_CA.pem CLIENT.pem CLIENT.key UPSTREAM_IP:PORT [TURNS [INTERVAL_MS]]
+upstream: answers every request with the BLAKE3 and length of the body it received.
 relay: connects to the relay port (7443). Wait for both inner lanes to dial the WAN port (7444).
 Sends TURNS (default 20) turns of one synthetic conversation, one every INTERVAL_MS
-(default 1000), through the outer and inner to GPU_IP:PORT, and compares every answer with
+(default 1000), through the outer and inner to UPSTREAM_IP:PORT, and compares every answer with
 the body it sent. One line per turn, then a summary.
 Exit 0: every answered turn matched, at least one went out as COPY and the last turn was
 answered. 1: a MISMATCH line, or a setup error on stderr (arguments, certificates).
@@ -49,7 +45,7 @@ fn digest(body: &[u8]) -> String {
     format!("{} {}", blake3::hash(body).to_hex(), body.len())
 }
 
-async fn gpu(listen: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn upstream(listen: &str) -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     println!("{}", listener.local_addr()?);
     loop {
@@ -102,7 +98,7 @@ async fn relay(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
             text(start ^ (turn as u64 + 1), 8 << 10)
         ));
         let body = Bytes::from(format!(
-            r#"{{"model":"origin-check","stream":false,"messages":[{}]}}"#,
+            r#"{{"model":"narrows-check","stream":false,"messages":[{}]}}"#,
             messages.join(",")
         ));
         let mut headers = http::HeaderMap::new();
@@ -166,11 +162,9 @@ async fn relay(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
 }
 
 #[tokio::main(worker_threads = 2)]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    cli::answer(USAGE);
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match args.split_first() {
-        Some((mode, [listen])) if mode == "gpu" => gpu(listen).await,
+        Some((mode, [listen])) if mode == "upstream" => upstream(listen).await,
         Some((mode, rest)) if mode == "relay" => std::process::exit(relay(rest).await?),
         _ => Err(USAGE.into()),
     }

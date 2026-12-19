@@ -1,0 +1,218 @@
+//! Restore checkpoints and replay valid log tails. Allocation and rotation stay in log.
+use super::*;
+impl Log {
+    pub fn recover(&mut self, volume: Volume) -> io::Result<u64> {
+        let mut candidates = vec![];
+        for slot in 0..2 {
+            let path = self.root.join(checkpoint_name(slot));
+            if let Ok(mut file) = File::open(&path) {
+                let mut prefix = [0; 28];
+                if file.read_exact(&mut prefix).is_ok()
+                    && &prefix[..4] == MAGIC
+                    && prefix[4..20] == volume
+                {
+                    candidates.push(((&prefix[20..]).get_u64_le(), path));
+                }
+            }
+        }
+        candidates.sort_unstable();
+        let mut sequence = 0;
+        for (seq, path) in candidates.into_iter().rev() {
+            if self.restore(&path).is_ok() {
+                sequence = seq;
+                break;
+            }
+        }
+        if !self.retiring.is_empty() {
+            self.unlink()?;
+        }
+        let time = self.now();
+        let mut torn = BTreeSet::new();
+        for group in [true, false] {
+            for i in self.ends.keys().copied().collect::<Vec<_>>() {
+                let s = &self.segments[&i];
+                if s.group != group {
+                    continue;
+                }
+                let expires = s.expires;
+                self.scan(i, &mut torn)?;
+                if group {
+                    if expires > time && !self.segments[&i].sealed {
+                        self.groups.insert(expires, i);
+                    }
+                } else {
+                    self.head = (expires > time + RETENTION_SECS).then_some(i);
+                }
+            }
+        }
+        // A later head can contain a surviving VERSION beyond the
+        // durable end of a group. Never let new DATA fill that address,
+        // even across another restart and loss of both checkpoints.
+        for id in torn {
+            let Some(s) = self.segments.get_mut(&id) else {
+                continue;
+            };
+            if s.group && !s.sealed {
+                let path = self.root.join(format!("{id:04}-s{}.log", s.expires));
+                fs::rename(&s.path, &path)?;
+                s.sealed = true;
+                s.path = path;
+                self.groups.retain(|_, i| *i != id);
+                self.dir.sync_all()?;
+            }
+        }
+        self.index.expire(time);
+        // Truncate every file we might append to before reusing a torn tail.
+        let mut writable = Vec::new();
+        for &i in self.groups.values().chain(self.head.iter()) {
+            let file = &self.segments[&i].file;
+            file.set_len(self.ends[&i] as u64)?;
+            if fallocate(file, FallocateFlags::empty(), 0, self.file_bytes).is_ok() {
+                writable.push(i);
+            }
+            file.sync_all()?;
+        }
+        self.head = self.head.filter(|i| writable.contains(i));
+        self.groups.retain(|_, i| writable.contains(i));
+        self.check_clock()?;
+        Ok(sequence)
+    }
+
+    fn restore(&mut self, path: &Path) -> io::Result<()> {
+        ensure(
+            path.metadata()?.len() <= MAX_CHECKPOINT,
+            "checkpoint exceeds size limit",
+        )?;
+        let data = fs::read(path)?;
+        ensure(data.len() >= 36, "truncated checkpoint header")?;
+        let (bytes, mut checksum) = data.split_at(data.len() - 4);
+        ensure(
+            CRC.checksum(bytes) == checksum.get_u32_le(),
+            "checkpoint checksum mismatch",
+        )?;
+        let mut buf = &bytes[28..];
+        let n = buf.get_u32_le() as usize;
+        ensure(buf.len() >= 8 * n, "truncated checkpoint file table")?;
+        let mut ends = self.ends.clone();
+        let mut missing = BTreeSet::new();
+        let mut retired = BTreeSet::new();
+        for _ in 0..n {
+            let i = buf.get_u32_le();
+            let end = buf.get_u32_le();
+            if end == u32::MAX {
+                if self.segments.contains_key(&i) {
+                    retired.insert(i);
+                }
+                continue;
+            }
+            if let Some(s) = self.segments.get(&i) {
+                ensure(
+                    end as u64 <= s.file.metadata()?.len() && end as u64 <= FILE_BYTES,
+                    "checkpoint offset outside log",
+                )?;
+                ends.insert(i, end);
+            } else {
+                missing.insert(i);
+            }
+        }
+        let mut index = Catalog::load(buf, &ends)?;
+        // An older checkpoint may predate an unlink. Filter exact references
+        // before replaying the relocation records in the surviving tail.
+        let mask = mask(&missing);
+        if mask != 0 {
+            let mut drop_keys = vec![];
+            for (&key, e) in &index.entries {
+                if e.files & mask != 0 {
+                    let v = Version::decode(&reader::load(
+                        &self.segments[&e.addr.file].file,
+                        e.addr,
+                        VERSION,
+                    )?)?;
+                    if v.spans.iter().any(|s| !s.addr.valid(&ends)) {
+                        drop_keys.push(key);
+                    }
+                }
+            }
+            for key in drop_keys {
+                index.remove(key);
+            }
+        }
+        self.index = index;
+        self.ends = ends;
+        self.retiring = retired;
+        Ok(())
+    }
+
+    fn scan(&mut self, i: u32, torn: &mut BTreeSet<u32>) -> io::Result<()> {
+        let s = &self.segments[&i];
+        let mut reader = BufReader::with_capacity(WINDOW, &*s.file);
+        reader.seek(SeekFrom::Start(self.ends[&i] as u64))?;
+        let mut buf = vec![];
+        loop {
+            buf.resize(HEADER, 0);
+            if !read_exact(&mut reader, &mut buf)? {
+                break;
+            }
+            let Ok((_, len, _)) = header(&buf) else { break };
+            buf.resize(HEADER + len, 0);
+            let addr = Address {
+                file: i,
+                offset: self.ends[&i],
+                bytes: buf.len() as u32,
+            };
+            if addr.end() > FILE_BYTES || !read_exact(&mut reader, &mut buf[HEADER..])? {
+                break;
+            }
+            let Ok((tag, _)) = check(&buf) else { break };
+            if s.group && tag != DATA {
+                break;
+            }
+            match tag {
+                VERSION => {
+                    let Ok(v) = Version::decode(&buf[HEADER..]) else {
+                        break;
+                    };
+                    if v.spans.iter().all(|s| s.addr.valid(&self.ends)) {
+                        self.last = self.last.max(v.time);
+                        if !self.index.room(&v) {
+                            self.index.expire(v.time);
+                        }
+                        if self.index.room(&v) {
+                            self.index.publish(addr, v);
+                        }
+                    } else {
+                        torn.extend(
+                            v.spans
+                                .iter()
+                                .filter(|s| !s.addr.valid(&self.ends))
+                                .map(|s| s.addr.file),
+                        );
+                    }
+                }
+                TOUCH => {
+                    let mut fields = &buf[HEADER..];
+                    let Ok((key, time)) = read_touch(&mut fields) else {
+                        break;
+                    };
+                    if !fields.is_empty() {
+                        break;
+                    }
+                    self.last = self.last.max(time);
+                    if let Some(e) = self.index.entries.get_mut(&key) {
+                        e.used = e.used.max(time);
+                    }
+                }
+                _ => {}
+            }
+            self.ends.insert(i, addr.end() as u32);
+        }
+        Ok(())
+    }
+}
+fn read_exact(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
+    match reader.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}

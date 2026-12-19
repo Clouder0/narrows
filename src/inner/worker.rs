@@ -1,0 +1,220 @@
+//! Own the volume lock, dispatch uploads and maintain the store. The parent owns WAN sockets.
+use super::{Inner, Receiver};
+use crate::{
+    ensure, invalid,
+    queue::MAX_IN_FLIGHT,
+    store::Store,
+    transport::{Downstream, RESPONSE_BATCH},
+    wire::*,
+};
+use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    sync::mpsc,
+    time::Instant,
+};
+/// Settings inherited by each inner worker generation.
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerConfig {
+    /// Existing private directory on the dedicated store volume.
+    pub store: PathBuf,
+    /// Exact upstream sockets. An empty list allows all targets, including DNS names.
+    #[serde(default)]
+    pub allowlist: Vec<SocketAddr>,
+    /// Writer stall limit for HTTPS or public peers, in milliseconds.
+    #[serde(default = "write_timeout")]
+    pub upstream_write_ms: std::num::NonZeroU32,
+}
+pub(super) fn write_timeout() -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::new(1000).unwrap()
+}
+impl WorkerConfig {
+    /// Create worker settings with the default upstream write timeout.
+    pub fn new(store: PathBuf, allowlist: Vec<SocketAddr>) -> Self {
+        Self {
+            store,
+            allowlist,
+            upstream_write_ms: write_timeout(),
+        }
+    }
+}
+/// Run the private worker entry point with a connected Unix socket on stdin.
+/// The parent controls volume acquisition and draining over that socket.
+pub async fn inner_worker(config: WorkerConfig) -> io::Result<()> {
+    let fd = rustix::io::dup(std::io::stdin())?;
+    let socket = std::os::unix::net::UnixStream::from(fd);
+    socket.set_nonblocking(true)?;
+    worker(UnixStream::from_std(socket)?, config).await
+}
+
+async fn dispatch(
+    receiver: &mut Receiver,
+    read: &mut (impl tokio::io::AsyncRead + Unpin),
+    inner: &Inner,
+    drain: mpsc::Sender<()>,
+) -> io::Result<()> {
+    let mut input = Frames::default();
+    let mut deadline = None;
+    loop {
+        let next = if let Some(at) = deadline {
+            tokio::select! {
+                biased;
+                _=tokio::time::sleep_until(at)=>{
+                    receiver.abort_uploads();
+                    deadline=None;
+                    continue;
+                }
+                next=input.read(read)=>next?,
+            }
+        } else {
+            input.read(read).await?
+        };
+        let Some(frame) = next else { return Ok(()) };
+        if frame.0 == HELLO {
+            deadline = Some(Instant::now() + Duration::from_secs(5));
+            drain
+                .try_send(())
+                .map_err(|_| invalid("worker drain notification failed"))?;
+        } else {
+            if frame.0 == OPEN {
+                ensure(!inner.writes.is_closed(), "OPEN while worker draining")?;
+                // A failed checkpoint resumed admission on the old writer.
+                deadline = None;
+            }
+            receiver.receive(frame).await?;
+        }
+    }
+}
+
+pub(super) async fn worker(mut socket: UnixStream, config: WorkerConfig) -> io::Result<()> {
+    socket.write_u8(VERSION).await?;
+    match socket.read_u8().await? {
+        0 => return Ok(()), // handover aborted, previous worker kept the lock
+        1 => {}
+        _ => return Err(invalid("invalid worker acquisition command")),
+    }
+    let store = tokio::task::spawn_blocking(move || Store::discover(&config.store)).await??;
+    socket.write_all(&store.volume).await?;
+    let inner = Arc::new(Inner::configured(
+        config.allowlist,
+        store,
+        config.upstream_write_ms,
+    ));
+    let (data_tx, data) = mpsc::channel(2048);
+    let (control_tx, control) = mpsc::channel(2 * MAX_IN_FLIGHT);
+    let mut receiver = Receiver::new(inner.clone(), data_tx, control_tx.clone());
+    let load = receiver.load_reports(control_tx.clone());
+    let mut output = Downstream { control, data };
+    let (mut read, mut write) = socket.split();
+    let (drain, mut draining) = mpsc::channel(1);
+    let incoming = dispatch(&mut receiver, &mut read, &inner, drain);
+    let outgoing = async {
+        // Drain only frames already queued. No second timer before the
+        // parent's 2 ms batch. Bound the extra copy to one batch + one frame.
+        let mut buf = Vec::with_capacity(RESPONSE_BATCH);
+        while let Some(frame) = output.next().await {
+            buf.clear();
+            frame.write(&mut buf);
+            while buf.len() < RESPONSE_BATCH {
+                let Ok(ready) = output
+                    .control
+                    .try_recv()
+                    .or_else(|_| output.data.try_recv())
+                else {
+                    break;
+                };
+                ready.write(&mut buf);
+            }
+            write.write_all(&buf).await?;
+        }
+        Ok(())
+    };
+    let state = inner.clone();
+    let maintenance = async {
+        let state = inner.clone();
+        tokio::task::spawn_blocking(move || state.store.recover()).await??;
+        inner
+            .ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        control_tx
+            .send(Frame::control(READY, 0, &[]))
+            .await
+            .map_err(|_| invalid("worker READY channel closed"))?;
+        loop {
+            maintain(&inner, &mut draining).await?;
+            let writer = inner.clone();
+            if tokio::task::spawn_blocking(move || writer.store.release())
+                .await?
+                .is_ok()
+            {
+                break;
+            }
+            // Failed to make a durable checkpoint. Keep serving from
+            // the same writer and lock. Never undo clock invalidation.
+            inner.store.clock()?;
+            inner.writes.reopen();
+            control_tx
+                .send(Frame::control(HELLO, 0, &[]))
+                .await
+                .map_err(|_| invalid("worker abort notice channel closed"))?;
+        }
+        control_tx
+            .send(Frame::control(CLOSE, 0, &[]))
+            .await
+            .map_err(|_| invalid("worker release notice channel closed"))?;
+        std::future::pending::<io::Result<()>>().await
+    };
+    tokio::pin!(outgoing, incoming);
+    tokio::select! {
+        r=&mut incoming=>r,r=&mut outgoing=>r,
+        _=load=>Err(invalid("worker LOAD reporter stopped")),
+        r=maintenance=>{
+            if r.is_err() && state.store.invalidated() {
+                // Invalidation has fenced all writers and released the lock.
+                // Force fresh WAN HELLOs with the replacement UUID.
+                control_tx.send(Frame::control(MISS,0,&[])).await.map_err(|_|invalid("worker invalidation channel closed"))?;
+                tokio::select!{r=outgoing=>r, r=incoming=>r}
+            } else {r}
+        }
+    }
+}
+
+async fn maintain(inner: &Arc<Inner>, draining: &mut mpsc::Receiver<()>) -> io::Result<()> {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut due = Instant::now() + Duration::from_secs(60);
+    // A slow or abandoned upload must not suspend expiry or clock checks.
+    let finished = async {
+        draining.recv().await;
+        inner.writes.close();
+        inner.writes.wait().await;
+    };
+    tokio::pin!(finished);
+    loop {
+        tokio::select! {
+            _=&mut finished=>return Ok(()),
+            _=tick.tick()=>{}
+        }
+        let state = inner.clone();
+        let checkpoint = Instant::now() >= due;
+        if checkpoint {
+            due = Instant::now() + Duration::from_secs(60);
+        }
+        tokio::task::spawn_blocking(move || {
+            state.store.clock()?;
+            if (checkpoint || state.store.full()) && state.store.checkpoint().is_err() {
+                // A failed checkpoint keeps its victims until a durable
+                // successor. Continue forwarding as on other write errors.
+                state.store.clock()?;
+                narrows_log!("checkpoint failed");
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await??;
+    }
+}
+
+#[cfg(test)]
+mod tests;

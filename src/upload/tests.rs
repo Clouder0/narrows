@@ -1,3 +1,4 @@
+//! Check literal compression and scatter/gather boundaries without h2 framing.
 use super::*;
 
 #[test]
@@ -42,7 +43,7 @@ fn threshold_uses_last_16k_across_empty_and_short_chunks() {
         points,
         base: Base::None,
     };
-    let upload = Upload::encode(1, &open, &chunks, Plan::full(size)).unwrap();
+    let upload = Upload::encode(1, &open, &chunks, Plan::literal(size)).unwrap();
     let mut frames = Frames::default();
     for block in upload.body {
         frames.push(&block.bytes);
@@ -90,7 +91,7 @@ fn scattered_digest_checkpoint_and_literal_slices() {
         hash,
         base: Base::None,
     };
-    let upload = Upload::encode(1234, &open, &chunks, Plan::full(data.len())).unwrap();
+    let upload = Upload::encode(1234, &open, &chunks, Plan::literal(data.len())).unwrap();
     let shared = upload
         .body
         .iter()

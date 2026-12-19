@@ -5,7 +5,6 @@ import asyncio
 import hashlib
 import json
 import math
-import os
 import platform
 import subprocess
 import sys
@@ -22,7 +21,7 @@ from pathlib import Path
 
 import machine
 from corpus import SHAPES, TOKENS, session
-from machine import HOST, LOCK
+from machine import HOST
 from stack import HERE, manifest, running
 from wire import measure, require
 
@@ -157,17 +156,17 @@ async def capture(stack, sessions, rpm, plan):
     logs = await stack.logs(n)
     disk, _ = machine.journal(stack.store, n)
     require(
-        len(stack.taps["edge"]) == stack.count and len(stack.taps["wan"]) == 2, "link reconnected"
+        len(stack.taps["relay"]) == stack.count and len(stack.taps["wan"]) == 2, "link reconnected"
     )
     stable, live = {}, {}
     for leg, streams in stack.taps.items():
-        stable[leg], live[leg] = measure(streams, stack.baseline[leg], cases, leg == "edge")
+        stable[leg], live[leg] = measure(streams, stack.baseline[leg], cases, leg == "relay")
     for metric in ("hits", "up_bytes", "full_resends"):
         require(
-            stable["edge"][metric] == sum(r[metric] for r in logs), f"relay log mismatch: {metric}"
+            stable["relay"][metric] == sum(r[metric] for r in logs), f"relay log mismatch: {metric}"
         )
     for metric in ("hits", "full_resends", "base", "miss", "delta_tokens"):
-        require(stable["edge"][metric] == stable["wan"][metric], f"hop mismatch: {metric}")
+        require(stable["relay"][metric] == stable["wan"][metric], f"hop mismatch: {metric}")
     stable.update(
         logs=logs,
         disk_bytes=disk,
@@ -238,10 +237,7 @@ async def bench(args, cores, cpus, bins, shaping):
         python=platform.python_version(),
         zstd=zstd.zstd_version,
         binaries={
-            v: {
-                b: hashlib.sha256((path / b).read_bytes()).hexdigest()
-                for b in ("origin-outer", "origin-inner", "narrows")
-            }
+            v: {"narrows": hashlib.sha256((path / "narrows").read_bytes()).hexdigest()}
             for v, path in bins.items()
         },
         cores=cores,
@@ -250,13 +246,6 @@ async def bench(args, cores, cpus, bins, shaping):
         busy=[],
         cases=[],
     )
-    if LOCK.exists():
-        lock = await asyncio.to_thread(
-            subprocess.run, [LOCK, "status"], capture_output=True, text=True, check=False
-        )
-        require(lock.returncode == 1 and "held by" in lock.stdout, "missing load lock")
-        facts["lock"] = lock.stdout.strip()
-
     configs = [(1, list(SHAPES), 2400)]
     if args.scenario == "scale":
         configs = [(count, list(SHAPES), 3600) for count in (1, 2, 4)]
@@ -293,11 +282,11 @@ def summary(facts):
     if "equal_counters" in facts:
         print("A/B equal counters", facts["equal_counters"])
     print(
-        "variant shape relays RPM/relay hits%  ↑B/req(edge WAN) ↓IR B/tok(edge WAN) ↓plain(edge WAN) disk B/req BASE MISS resend"
+        "variant shape relays RPM/relay hits%  ↑B/req(relay WAN) ↓IR B/tok(relay WAN) ↓plain(relay WAN) disk B/req BASE MISS resend"
     )
     for result in facts["cases"]:
         counters = result["counters"]
-        e, w = counters["edge"], counters["wan"]
+        r, w = counters["relay"], counters["wan"]
         names = {"cc": "Messages", "codex": "Responses", "chat": "Chat"}
         label = names[result["shapes"][0]] if len(result["shapes"]) == 1 else "mix"
         relays = result["rounds"][0]["relays"]
@@ -307,10 +296,10 @@ def summary(facts):
             len(relays),
             "/".join(f"{r['rpm']:.0f}" for r in relays),
             "/".join(f"{r['hit_rate']:.1%}" for r in relays),
-            f"{e['up_B_req']:.1f} {w['up_B_req']:.1f}  {e['ir_B_tok']:.3f} {w['ir_B_tok']:.3f}  {e['plain_B_tok']:.3f} {w['plain_B_tok']:.3f}  {counters['disk_B_req']:.1f} {e['base']} {e['miss']} {e['full_resends']}",
+            f"{r['up_B_req']:.1f} {w['up_B_req']:.1f}  {r['ir_B_tok']:.3f} {w['ir_B_tok']:.3f}  {r['plain_B_tok']:.3f} {w['plain_B_tok']:.3f}  {counters['disk_B_req']:.1f} {r['base']} {r['miss']} {r['full_resends']}",
         )
         down = result["live_down_B_tok"]
-        print(f"  live down B/token edge {down['edge']:.3f} WAN {down['wan']:.3f}")
+        print(f"  live down B/token relay {down['relay']:.3f} WAN {down['wan']:.3f}")
         for run in result["rounds"]:
             print(
                 f"  added first/end ms p50,p99 {run['first_added_ms']} {run['end_added_ms']}  RPM {run['rpm']:.1f}  rebuild MiB/s {run['rebuild_MiB_s']:.1f}  live disk B/req {run['live_disk_B_req']:.1f}"
@@ -328,7 +317,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scenario", choices=["quick", "scale", "protocols", "link"])
     parser.add_argument(
-        "--baseline", type=Path, help="quick only, directory with compatible release binaries"
+        "--baseline", type=Path, help="quick only, directory with a compatible narrows executable"
     )
     parser.add_argument("--seed", type=int, default=335)
     parser.add_argument("--rpm", type=int)
@@ -341,14 +330,6 @@ def main():
     )
     args = parser.parse_args()
     require(args.rpm is None or args.rpm > 0, "invalid RPM")
-    if LOCK.exists():
-        sys.path.insert(0, str(LOCK.parent))
-        import load_lock
-
-        if not load_lock.inherited():
-            os.execv(
-                LOCK, [str(LOCK), "run", "narrows-bench", "--", sys.executable, "-B", *sys.argv]
-            )
     args.scratch = machine.SCRATCH
     args.scratch.mkdir(mode=0o700, exist_ok=True)
     target = json.loads(command("cargo", "metadata", "--format-version", "1", "--no-deps"))[

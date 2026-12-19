@@ -1,16 +1,13 @@
-//! The tunnel owns the WAN byte budget. Neither fingerprints nor application
+//! The outer owns the WAN byte budget. Neither fingerprints nor application
 //! payloads are interpreted here. Every relay and WAN connection has its own
 //! stream-id namespace and compression context.
 use crate::{
-    RATE, Volume,
-    carrier::Compression,
-    ensure, invalid,
-    queue::{DownlinkWindow, Job, MAX_IN_FLIGHT, QUANTUM, Queue, Refusal, SMALL_UPLOAD},
+    Volume, ensure, invalid,
+    queue::{DownlinkWindow, MAX_IN_FLIGHT, QUANTUM, Queue, Refusal},
     rate::{Estimate, MIN_RATE},
     wire::*,
 };
 use bytes::{Buf, Bytes};
-use futures_util::{StreamExt, stream::BoxStream};
 use std::{
     collections::HashMap,
     io,
@@ -23,40 +20,18 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Copy)]
-pub struct Settings {
-    pub rate: usize,
-    pub max_wait: Duration,
-    pub big_percent: usize,
-    pub cancel_bytes: usize,
-    pub cancel_time: Duration,
-    pub compression: Compression,
-}
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            rate: RATE,
-            max_wait: Duration::from_millis(100),
-            big_percent: 30,
-            cancel_bytes: 1 << 20,
-            cancel_time: Duration::from_secs(1),
-            // Outbound relay bytes are metered separately. See T-264.
-            compression: Compression {
-                level: 5,
-                ..Default::default()
-            },
-        }
-    }
-}
-
-pub struct Session {
+mod admission;
+mod limits;
+pub(crate) mod server;
+pub use limits::OuterLimits;
+pub struct RelayConnection {
     pub stop: CancellationToken,
     pub timing: Arc<crate::queue::Timings>,
     data_tx: mpsc::Sender<Frame>,
     control_tx: mpsc::Sender<Frame>,
     credit: Arc<Semaphore>,
 }
-impl Session {
+impl RelayConnection {
     pub fn new(
         data_tx: mpsc::Sender<Frame>,
         control_tx: mpsc::Sender<Frame>,
@@ -96,13 +71,13 @@ impl Session {
 struct Route {
     tenant: i64,
     lane: usize,
-    session: Arc<Session>,
+    connection: Arc<RelayConnection>,
     local: u64,
     query_size: usize,
     cancelled: bool,
 }
 // Keep room for priority traffic inside h2 when a loss blocks the socket.
-// Excess bulk requires an empty send buffer. The guaranteed share can
+// Excess large uploads require an empty send buffer. The guaranteed share can
 // use priority credit, one frame at a time.
 pub const SEND_WINDOW: usize = MAX_FRAME + 2 * QUANTUM;
 
@@ -123,7 +98,7 @@ struct State {
     lanes: [Option<Lane>; 2],
     queue: Queue,
     routes: HashMap<u64, Route>,
-    sessions: HashMap<u64, Arc<Session>>,
+    connections: HashMap<u64, Arc<RelayConnection>>,
     ids: HashMap<(u64, u64), u64>,
     next: u64,
     volume: Option<Volume>,
@@ -171,9 +146,11 @@ impl State {
             return None;
         }
         self.last_progress = None;
-        for session in self.sessions.values() {
+        for connection in self.connections.values() {
             // Best-effort telemetry must not disconnect a slow relay.
-            let _ = session.control_tx.try_send(Frame::control(STALL, 0, &[]));
+            let _ = connection
+                .control_tx
+                .try_send(Frame::control(STALL, 0, &[]));
         }
         Some(Stall {
             paced: self.paced(cap),
@@ -230,20 +207,20 @@ impl State {
         &mut self,
         tenant: i64,
         size: usize,
-        settings: Settings,
+        settings: OuterLimits,
         now: Instant,
         deadline: Instant,
     ) -> Option<Refusal> {
-        let rate = self.rate(settings.rate);
+        let rate = self.rate(settings.rate_bytes_per_second);
         let paced = rate * 9 / 10;
         self.queue
             .full(
                 tenant,
                 size,
-                (paced as u128 * settings.max_wait.as_millis() / 1000) as usize,
+                (paced as u128 * u128::from(settings.max_wait_ms) / 1000) as usize,
                 now,
                 deadline,
-                paced * settings.big_percent / 100,
+                paced * settings.large_share_percent / 100,
             )
             .or_else(|| {
                 // One worker broadcasts the same global sample on both lanes.
@@ -258,63 +235,38 @@ impl State {
                 }
             })
     }
-    fn tail(&self, settings: Settings) -> usize {
+    fn tail(&self, settings: OuterLimits) -> usize {
         settings.cancel_bytes.max(
-            (self.paced(settings.rate) as u128 * settings.cancel_time.as_millis() / 1000) as usize,
+            (self.paced(settings.rate_bytes_per_second) as u128 * u128::from(settings.cancel_ms)
+                / 1000) as usize,
         )
     }
-    fn refuse(&mut self, session: &Session, local: u64, reason: Refusal) {
+    fn refuse(&mut self, connection: &RelayConnection, local: u64, reason: Refusal) {
         self.refusals[reason as usize] += 1;
         self.total_refusals[reason as usize] += 1;
-        session.deliver(Frame::full(local));
+        connection.deliver(Frame::full(local));
     }
     fn remove(&mut self, id: u64, disconnected: bool) -> Option<Route> {
         let r = self.routes.remove(&id)?;
-        self.ids.remove(&(r.session_id(), r.local));
+        self.ids.remove(&(r.connection_id(), r.local));
         self.queue.remove(r.tenant, id, r.lane, disconnected);
         Some(r)
     }
 }
 impl Route {
-    fn session_id(&self) -> u64 {
-        Arc::as_ptr(&self.session) as u64
+    fn connection_id(&self) -> u64 {
+        Arc::as_ptr(&self.connection) as u64
     }
 }
 
-fn wan_bytes(bytes: usize, frames: usize, local: u64, id: u64) -> io::Result<usize> {
-    ensure(
-        frames > 0 && frames * (width(local) + 2) <= bytes,
-        "invalid OPEN frame count",
-    )?;
-    Ok(bytes - frames * width(local) + frames * width(id))
-}
-
-fn checked(
-    local: u64,
-    stream: BoxStream<'static, io::Result<Frame>>,
-) -> BoxStream<'static, io::Result<Frame>> {
-    stream
-        .map(move |result| {
-            let frame = result?;
-            ensure(
-                frame.1 == local
-                    && matches!(frame.0, BODY | CANCEL | END)
-                    && frame.2.len() <= MAX_BODY_FRAME,
-                "invalid upload stream id, tag or length",
-            )?;
-            Ok(frame)
-        })
-        .boxed()
-}
-
 pub struct Outer {
-    settings: Settings,
+    settings: OuterLimits,
     state: Mutex<State>,
     pub changed: Notify,
     pub credit: Arc<Semaphore>,
 }
 impl Outer {
-    pub fn new(settings: Settings) -> Self {
+    pub fn new(settings: OuterLimits) -> Self {
         Self {
             settings,
             state: Default::default(),
@@ -322,25 +274,25 @@ impl Outer {
             credit: Arc::new(Semaphore::new(64 << 20)),
         }
     }
-    pub fn register(&self, s: &Arc<Session>) -> io::Result<()> {
+    pub fn register(&self, s: &Arc<RelayConnection>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         ensure(
             state
-                .sessions
+                .connections
                 .insert(Arc::as_ptr(s) as u64, s.clone())
                 .is_none(),
-            "duplicate relay session",
+            "duplicate relay connection",
         )?;
         s.hello(state.volume.unwrap_or_default());
         Ok(())
     }
-    pub fn disconnect(&self, s: &Arc<Session>) {
+    pub fn disconnect(&self, s: &Arc<RelayConnection>) {
         let mut state = self.state.lock().unwrap();
-        state.sessions.remove(&(Arc::as_ptr(s) as u64));
+        state.connections.remove(&(Arc::as_ptr(s) as u64));
         let ids = state
             .routes
             .iter()
-            .filter_map(|(&id, r)| Arc::ptr_eq(s, &r.session).then_some(id))
+            .filter_map(|(&id, r)| Arc::ptr_eq(s, &r.connection).then_some(id))
             .collect::<Vec<_>>();
         for id in ids {
             state.remove(id, true);
@@ -368,7 +320,7 @@ impl Outer {
             self.changed.notify_one();
         }
         let stop = CancellationToken::new();
-        link_log!("WAN lane={lane} online");
+        narrows_log!("WAN lane={lane} online");
         state.lanes[lane] = Some(Lane {
             stop: stop.clone(),
             tx,
@@ -378,7 +330,7 @@ impl Outer {
         });
         if state.volume != Some(volume) {
             state.volume = Some(volume);
-            for s in state.sessions.values() {
+            for s in state.connections.values() {
                 s.hello(volume);
             }
         }
@@ -399,10 +351,11 @@ impl Outer {
             .iter()
             .filter_map(|(&id, r)| (r.lane == lane).then_some(id))
             .collect::<Vec<_>>();
-        link_log!("WAN lane={lane} offline streams={}", ids.len());
+        narrows_log!("WAN lane={lane} offline streams={}", ids.len());
         for id in ids {
             let r = state.remove(id, false).unwrap();
-            r.session.deliver(Frame::control(CLOSE, r.local, &[FAILED]));
+            r.connection
+                .deliver(Frame::control(CLOSE, r.local, &[FAILED]));
         }
     }
     pub fn sample(&self, active: &Active, sample: crate::rate::Sample) {
@@ -411,8 +364,8 @@ impl Outer {
             && let Some(l) = state.lanes[active.lane].as_mut()
         {
             l.estimate
-                .observe(Instant::now(), sample, self.settings.rate);
-            if state.accelerate(self.settings.rate) {
+                .observe(Instant::now(), sample, self.settings.rate_bytes_per_second);
+            if state.accelerate(self.settings.rate_bytes_per_second) {
                 self.changed.notify_one();
             }
         }
@@ -422,7 +375,7 @@ impl Outer {
     pub fn report(&self) {
         let mut state = self.state.lock().unwrap();
         state.expire_idle();
-        let stall = state.stall(self.settings.rate);
+        let stall = state.stall(self.settings.rate_bytes_per_second);
         let full = if state.refusals != [0; 5]
             && state
                 .last_report
@@ -440,12 +393,12 @@ impl Outer {
             full: [uplink, downlink, inner, recovery, deadline],
         }) = stall
         {
-            link_log!(
-                "STALL paced_Bps={paced} small_bytes={small} large_bytes={large} total_uplink_wait={uplink} total_downlink={downlink} total_inner_budget_disk={inner} total_handover_recovery={recovery} total_deadline_size={deadline}"
+            narrows_log!(
+                "STALL paced_bytes_per_second={paced} small_bytes={small} large_bytes={large} total_uplink_wait={uplink} total_downlink={downlink} total_inner_budget_disk={inner} total_handover_recovery={recovery} total_deadline_size={deadline}"
             );
         }
         if let Some([uplink, downlink, inner, recovery, deadline]) = full {
-            link_log!(
+            narrows_log!(
                 "FULL uplink_wait={uplink} downlink={downlink} inner_budget_disk={inner} handover_recovery={recovery} deadline_size={deadline}"
             );
         }
@@ -489,175 +442,13 @@ impl Outer {
             } else {
                 Refusal::Inner
             };
-            let session = r.session.clone();
-            state.refuse(&session, frame.1, reason);
+            let connection = r.connection.clone();
+            state.refuse(&connection, frame.1, reason);
         } else {
-            r.session.deliver(frame);
+            r.connection.deliver(frame);
         }
         if terminal {
             state.remove(id, false);
-            self.changed.notify_one();
-        }
-        Ok(())
-    }
-    pub fn cancel(&self, session: &Arc<Session>, local: u64) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(&id) = state.ids.get(&(Arc::as_ptr(session) as u64, local)) {
-            let route = state.routes.get_mut(&id).unwrap();
-            if !std::mem::replace(&mut route.cancelled, true) {
-                let (tenant_id, lane, query_size) = (route.tenant, route.lane, route.query_size);
-                let tail = state.tail(self.settings);
-                if query_size > tail || !state.queue.cancel(tenant_id, id, lane, tail) {
-                    state.remove(id, true);
-                    session.deliver(Frame::control(CLOSE, local, &[FAILED]));
-                }
-                self.changed.notify_one();
-            }
-        }
-    }
-    pub async fn upload(
-        &self,
-        session: &Arc<Session>,
-        mut stream: BoxStream<'static, io::Result<Frame>>,
-    ) -> io::Result<()> {
-        let Frame(tag, local, mut data) = stream
-            .next()
-            .await
-            .ok_or_else(|| invalid("missing OPEN or RESERVE"))??;
-        ensure(
-            local != 0 && data.len() >= 16 && matches!(tag, OPEN | RESERVE),
-            "invalid OPEN or RESERVE prefix",
-        )?;
-        let remaining = data.get_u32() as usize;
-        let count = if tag == OPEN {
-            data.get_u32() as usize
-        } else {
-            0
-        };
-        let query_size = if remaining == 0 { count } else { 0 };
-        let tenant = (&data[..]).get_i64();
-        let now = Instant::now();
-        let mut cancelled = false;
-        let budget = if tag == RESERVE {
-            ensure(
-                data.len() == 13 && remaining > DIRECT_UPLOAD,
-                "invalid RESERVE size or length",
-            )?;
-            let ms = (&data[8..]).get_u32();
-            cancelled = data[12] != 0;
-            Duration::from_millis(ms as u64).min(crate::MAX_UPLOAD_TIME)
-        } else {
-            crate::MAX_UPLOAD_TIME
-        };
-        // Allow a second for the grant, WAN round trip and response headers.
-        let deadline = now + budget.saturating_sub(Duration::from_secs(1));
-        let id = {
-            let mut state = self.state.lock().unwrap();
-            let sid = Arc::as_ptr(session) as u64;
-            ensure(
-                state.sessions.contains_key(&sid) && !state.ids.contains_key(&(sid, local)),
-                "unknown session or duplicate upload id",
-            )?;
-            state.last_progress = Some(Instant::now());
-            let mut lane = usize::from(blake3::hash(&tenant.to_be_bytes()).as_bytes()[0] & 1);
-            if state.lanes[lane].is_none() {
-                lane = 1 - lane;
-            }
-            if state.lanes[lane].is_none() || cancelled && remaining > state.tail(self.settings) {
-                session.deliver(Frame::control(CLOSE, local, &[FAILED]));
-                return Ok(());
-            }
-            state.next += 1;
-            let id = state.next;
-            let remaining = if tag == OPEN && remaining > 0 {
-                wan_bytes(remaining, count, local, id)?
-            } else {
-                remaining
-            };
-            let open = Frame(tag, id, data);
-            let size = if tag == RESERVE {
-                remaining
-            } else {
-                remaining + open.len()
-            };
-            ensure(
-                tag == RESERVE || size <= DIRECT_UPLOAD || remaining == 0,
-                "large OPEN without RESERVE",
-            )?;
-            if let Some(reason) = state.full(tenant, size, self.settings, now, deadline) {
-                state.refuse(session, local, reason);
-                return Ok(());
-            }
-            state.ids.insert((sid, local), id);
-            state.routes.insert(
-                id,
-                Route {
-                    tenant,
-                    lane,
-                    session: session.clone(),
-                    local,
-                    query_size,
-                    cancelled,
-                },
-            );
-            let mut job = Job {
-                lane,
-                id,
-                timing: (size <= SMALL_UPLOAD).then(|| session.timing.clone()),
-                open: Some(open),
-                stream: futures_util::stream::empty().boxed(),
-                remaining,
-                at: now,
-                deadline,
-                cancelled,
-            };
-            if tag == OPEN {
-                job.stream = checked(local, stream);
-                state.queue.submit(tenant, job);
-                self.changed.notify_one();
-                return Ok(());
-            }
-            // Count the upper bound and occupy the FIFO position atomically
-            // before granting permission to compress. No WAN OPEN yet.
-            state.queue.submit(tenant, job);
-            id
-        };
-        let reservation = scopeguard::guard(id, |id| {
-            self.state.lock().unwrap().remove(id, false);
-            self.changed.notify_one();
-        });
-        session.deliver(Frame::control(ADMIT, local, &[]));
-        let next = tokio::time::timeout_at(deadline, stream.next()).await;
-        let Ok(Some(Ok(Frame(OPEN, actual, mut data)))) = next else {
-            let mut state = self.state.lock().unwrap();
-            if state.routes.contains_key(&id) {
-                if next.is_err() {
-                    state.refuse(session, local, Refusal::Deadline);
-                } else {
-                    session.deliver(Frame::control(CLOSE, local, &[FAILED]));
-                }
-            }
-            return Ok(());
-        };
-        ensure(
-            actual == local && data.len() >= 16,
-            "invalid reserved OPEN id or length",
-        )?;
-        let remaining = wan_bytes(data.get_u32() as usize, data.get_u32() as usize, local, id)?;
-        ensure(
-            (&data[..]).get_i64() == tenant,
-            "reserved OPEN tenant mismatch",
-        )?;
-        let mut state = self.state.lock().unwrap();
-        if state.routes.contains_key(&id) {
-            state.last_progress = Some(Instant::now());
-            state.queue.activate(
-                tenant,
-                Frame(OPEN, id, data),
-                remaining,
-                checked(local, stream),
-            )?;
-            scopeguard::ScopeGuard::into_inner(reservation);
             self.changed.notify_one();
         }
         Ok(())
@@ -688,19 +479,22 @@ impl Outer {
                     };
                     lane.tx.reserve_capacity(SEND_WINDOW);
                     // Register for the next increase, including when some
-                    // space remains but not enough to accept a bulk frame.
+                    // space remains but not enough to accept a large frame.
                     while let std::task::Poll::Ready(Some(Ok(_))) = lane.tx.poll_capacity(cx) {}
                     lane.tx.capacity()
                 });
                 let mut buf = Vec::new();
                 let ready = capacity.map(|n| n >= QUANTUM);
-                let bulk = capacity.map(|n| n >= SEND_WINDOW);
+                let large_ready = capacity.map(|n| n >= SEND_WINDOW);
                 let tail = state.tail(self.settings);
-                let Some(lane) =
-                    state
-                        .queue
-                        .batch(cx, ready, &mut buf, bulk, self.settings.big_percent, tail)
-                else {
+                let Some(lane) = state.queue.batch(
+                    cx,
+                    ready,
+                    &mut buf,
+                    large_ready,
+                    self.settings.large_share_percent,
+                    tail,
+                ) else {
                     return std::task::Poll::Pending;
                 };
                 let n = buf.len();
@@ -711,7 +505,7 @@ impl Outer {
                     .send_data(buf.into(), false)
                     .is_ok()
                 {
-                    state.sent(n, self.settings.rate);
+                    state.sent(n, self.settings.rate_bytes_per_second);
                 }
                 std::task::Poll::Ready(())
             });

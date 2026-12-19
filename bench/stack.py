@@ -123,23 +123,18 @@ class Stack:
         self.count, self.shaping, self.capture = count, shaping, capture
         self.children = {}
         self.store = root / "store"
-        self.taps = {"wan": [], "edge": []}
+        self.taps = {"wan": [], "relay": []}
         self.relays = []
 
     async def launch(self, role, *cmd):
         with (self.root / role).open("wb") as log:
-            env = {k: v for k, v in os.environ.items() if not k.startswith("ORIGIN_")}
-            # Simulate a fast LAN in unshaped runs. Keep 30 Mbps for link.
-            if role == "outer" and not self.shaping:
-                env["ORIGIN_MBPS"] = "1000"
-            fd = os.environ.get("BADJACK_LOAD_FD")
+            fd = os.environ.get("NARROWS_LOAD_FD")
             child = await asyncio.create_subprocess_exec(
                 "taskset",
                 "-c",
                 ",".join(map(str, self.cores[role])),
                 *cmd,
                 cwd=self.root,
-                env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=log,
                 pass_fds=(int(fd),) if fd else (),
@@ -161,17 +156,21 @@ class Stack:
             "upstream", sys.executable, "-B", HERE / "upstream.py", manifest
         )
         self.upstream = await upstream()
-        outer = await self.launch(
-            "outer",
-            self.bins / "origin-outer",
-            ADDR,
-            "ca.pem",
-            "node.pem",
-            "node.key",
-            ADDR,
-            "--tunnel",
-        )
-        edge, wan = await outer(), await outer()
+        binary = self.bins / "narrows"
+        # The unshaped scenarios simulate a 1 Gbit/s LAN.
+        rate = 3_750_000 if self.shaping else 125_000_000
+        (self.root / "outer.toml").write_text(f'''listen = "{ADDR}"
+wan_listen = "{ADDR}"
+tunnel = true
+[tls]
+ca = "ca.pem"
+cert = "node.pem"
+key = "node.key"
+[limits]
+rate_bytes_per_second = {rate}
+''')
+        outer = await self.launch("outer", binary, "outer", "outer.toml")
+        relay_port, wan = await outer(), await outer()
         if self.shaping == "netem":
             machine.shape(wan)
             self.cleanup.callback(
@@ -183,15 +182,14 @@ class Stack:
                 tap(wan, connections, paced=self.shaping == "pacer")
             )
         if self.capture:
-            edge = await self.links.enter_async_context(tap(edge, self.taps["edge"], self.root))
-        await self.launch(
-            "inner",
-            self.bins / "origin-inner",
-            f"{HOST}:{wan}",
-            "--tunnel",
-            "store",
-            f"{HOST}:{self.upstream}",
-        )
+            relay_port = await self.links.enter_async_context(tap(relay_port, self.taps["relay"], self.root))
+        (self.root / "inner.toml").write_text(f'''outer = "{HOST}:{wan}"
+tunnel = true
+[worker]
+store = "store"
+allowlist = ["{HOST}:{self.upstream}"]
+''')
+        await self.launch("inner", binary, "inner", "inner.toml")
         while (self.root / "outer").read_text().count(" online") < 2 or "ready in" not in (
             self.root / "inner"
         ).read_text():
@@ -201,19 +199,20 @@ class Stack:
             name = f"relay{i}"
             config = self.root / (name + ".toml")
             config.write_text(f'''listen = "{ADDR}"
-outer = "{HOST}:{edge}"
-ca = "ca.pem"
-cert = "node.pem"
-key = "node.key"
-memory_mib = 1024
+outer = "{HOST}:{relay_port}"
+memory_bytes = 1073741824
 max_body_bytes = 67108864
 tenant_header = "x-tenant"
 session_header = "x-session"
+[tls]
+ca = "ca.pem"
+cert = "node.pem"
+key = "node.key"
 [[routes]]
 prefix = "/"
 target = "http://{HOST}:{self.upstream}"
 ''')
-            relay = await self.launch(name, self.bins / "narrows", "relay", "--config", config)
+            relay = await self.launch(name, binary, "relay", config)
             port = await relay()
             while not await asyncio.to_thread(probe, port):
                 self.check()
@@ -241,9 +240,9 @@ target = "http://{HOST}:{self.upstream}"
                 while True:
                     lines = (self.root / f"relay{i}").read_text().splitlines()
                     entries = [
-                        dict(field.split("=", 1) for field in line.split())
+                        dict(field.split("=", 1) for field in line.split()[1:])
                         for line in lines
-                        if line.startswith("method=POST ") and "outcome=" in line
+                        if line.startswith("narrows: method=POST ") and "outcome=" in line
                     ]
                     if len(entries) >= n // self.count:
                         break
@@ -254,8 +253,8 @@ target = "http://{HOST}:{self.upstream}"
             )
             rows.append(
                 dict(
-                    hits=sum(int(e["copy"]) > 0 and e["outcome"] != "MISS" for e in entries),
-                    up_bytes=sum(int(e["up"]) for e in entries),
+                    hits=sum(int(e["copy_bytes"]) > 0 and e["outcome"] != "MISS" for e in entries),
+                    up_bytes=sum(int(e["uplink_bytes"]) for e in entries),
                     full_resends=sum(e["outcome"] == "MISS" for e in entries),
                 )
             )

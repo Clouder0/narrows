@@ -1,0 +1,39 @@
+//! Parse outer bindings and build its validated TLS and admission policy.
+//! Binding happens in the command runner.
+use super::{Identity, wan};
+use crate::Error;
+use narrows::{Compression, OuterConfig, OuterLimits};
+use serde::Deserialize;
+use std::net::SocketAddr;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    listen: SocketAddr,
+    wan_listen: SocketAddr,
+    tls: Identity,
+    #[serde(default)]
+    tunnel: bool,
+    wan_tls: Option<Identity>,
+    #[serde(default)]
+    limits: OuterLimits,
+    #[serde(default = "Compression::for_relay")]
+    compression: Compression,
+}
+
+pub struct Config {
+    pub listen: SocketAddr,
+    pub wan_listen: SocketAddr,
+    pub service: OuterConfig,
+}
+
+pub fn parse(text: &str) -> Result<Config, Error> {
+    let file: File =
+        toml::from_str(text).map_err(|_| "invalid outer TOML, see examples/outer.toml")?;
+    let tls = wan(file.tunnel, file.wan_tls)?;
+    Ok(Config {
+        listen: file.listen,
+        wan_listen: file.wan_listen,
+        service: OuterConfig::new(file.tls.load()?, tls, file.limits, file.compression)?,
+    })
+}

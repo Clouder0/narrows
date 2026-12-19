@@ -9,7 +9,7 @@ use rustix::net::{
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::time::Instant;
 
-// The smallest supported ORIGIN_MBPS is one. Use this floor ONCE on
+// The minimum rate is 1 Mbit/s. Use this floor ONCE on
 // the shared link, before applying the 90% pacing allowance.
 pub const MIN_RATE: usize = 125_000;
 const MAX_INTERVAL: Duration = Duration::from_secs(1);

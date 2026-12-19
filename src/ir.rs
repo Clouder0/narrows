@@ -177,7 +177,7 @@ impl Encoder {
             out.push(record(&mut self.seq, RAW, input));
             return;
         }
-        // SGLang normally sends one data line per HTTP chunk. Only skip
+        // An upstream may send one data line per HTTP chunk. Only skip
         // buffering when the entire envelope matches, including the blank
         // line. A chunk can also contain multiple events, or just a tail.
         if self.pending.is_empty()

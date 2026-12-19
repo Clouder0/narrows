@@ -1,11 +1,28 @@
-//! Golden v7 DATA payloads. Keep transport framing, TLS and socket addresses
+//! Golden v1 DATA payloads. Keep transport framing, TLS and socket addresses
 //! outside the capture. Never decode and re-encode a frame before comparing it.
-use super::*;
 use crate::outer::Active;
+use crate::{
+    Body, Volume,
+    inner::{Inner, Receiver},
+    outer::{Outer, OuterLimits, RelayConnection},
+    queue::TEST_SMALL_QUEUES,
+    transport::*,
+    wire::*,
+};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use http::{Request, Response};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
 use std::fmt::Write as _;
 use std::fs;
+use std::{io, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{net::TcpListener, sync::mpsc, time::timeout};
+use zstd::stream::raw::{Decoder, Operation};
 
+mod diff;
 mod peer;
 mod worker;
 
@@ -25,17 +42,7 @@ pub(crate) fn golden(name: &str, bytes: &[u8]) {
     } else {
         let expected = fs::read_to_string(&path).unwrap();
         if hex != expected {
-            let line = expected
-                .lines()
-                .zip(hex.lines())
-                .take_while(|(a, b)| a == b)
-                .count();
-            panic!(
-                "{path} differs at line {}, expected {:?}, got {:?}",
-                line + 1,
-                expected.lines().nth(line),
-                hex.lines().nth(line)
-            );
+            panic!("{path}: {}", diff::explain(name, &expected, bytes));
         }
     }
 }
@@ -112,7 +119,6 @@ async fn capture_down(name: &str, body: Body) -> Vec<Frame> {
     tokio::time::pause();
     let compressed = body.collect().await.unwrap().to_bytes();
     tokio::time::resume();
-    golden(&format!("{name}-zstd"), &compressed);
     let mut raw = vec![0; 8192];
     let step = Decoder::new()
         .unwrap()
@@ -120,6 +126,7 @@ async fn capture_down(name: &str, body: Body) -> Vec<Frame> {
         .unwrap();
     assert_eq!(step.bytes_read, compressed.len());
     golden(name, &raw[..step.bytes_written]);
+    golden(&format!("{name}-zstd"), &compressed);
     let mut frames = decode(futures_util::stream::iter([Ok(compressed)]).boxed());
     let mut out = vec![];
     while let Some(item) = frames.next().await {
@@ -129,15 +136,15 @@ async fn capture_down(name: &str, body: Body) -> Vec<Frame> {
 }
 
 async fn route(capture: peer::Capture) {
-    let outer = Arc::new(Outer::new(Settings::default()));
+    let outer = Arc::new(Outer::new(OuterLimits::default()));
     let mut lanes = [
         Lane::connect(&outer, 0).await,
         Lane::connect(&outer, 1).await,
     ];
     let (tx, data) = mpsc::channel(64);
     let (priority, control) = mpsc::channel(8);
-    let session = Arc::new(Session::new(tx, priority, outer.credit.clone()));
-    outer.register(&session).unwrap();
+    let connection = Arc::new(RelayConnection::new(tx, priority, outer.credit.clone()));
+    outer.register(&connection).unwrap();
     // Real relay ids 6,1..5 become WAN ids 1..6. Then replay the
     // selected COPY with fresh local ids for the error paths.
     let upload = |local: usize| {
@@ -157,24 +164,24 @@ async fn route(capture: peer::Capture) {
     };
     // A stalled queue triggers one alert before scheduling starts.
     tokio::time::pause();
-    outer.upload(&session, upload(6)).await.unwrap();
+    outer.upload(&connection, upload(6)).await.unwrap();
     tokio::time::advance(Duration::from_secs(11)).await;
     outer.report();
     let scheduler = outer.clone();
     let driver = tokio::spawn(async move { scheduler.schedule().await });
     lanes[1].until(END, 1).await;
-    outer.cancel(&session, 6);
+    outer.cancel(&connection, 6);
     lanes[1].until(CANCEL, 1).await;
     for id in 2..=9 {
         let local = if id <= 6 { id - 1 } else { id };
-        outer.upload(&session, upload(local)).await.unwrap();
+        outer.upload(&connection, upload(local)).await.unwrap();
         lanes[0]
             .until(if matches!(id, 2 | 4) { OPEN } else { END }, id as u64)
             .await;
     }
     driver.abort();
     outer.downloaded(4_000_000);
-    outer.upload(&session, upload(10)).await.unwrap(); // Direct REFUSED.
+    outer.upload(&connection, upload(10)).await.unwrap(); // Direct REFUSED.
     tokio::time::resume();
     for (i, lane) in lanes.into_iter().enumerate() {
         golden(&format!("outer-inner-{i}"), &lane.bytes);
@@ -187,13 +194,9 @@ async fn route(capture: peer::Capture) {
             outer.receive(&lane.active, frame).unwrap();
         }
     }
-    outer.disconnect(&session);
-    drop(session);
-    let body = downstream(
-        Downstream { data, control },
-        Settings::default().compression,
-        None,
-    );
+    outer.disconnect(&connection);
+    drop(connection);
+    let body = downstream(Downstream { data, control }, Compression::for_relay(), None);
     let frames = capture_down("outer-relay", body).await;
     assert!(frames.iter().any(|f| f.0 == ADMIT && f.1 == 2));
     let has = |tag, id, payload: &[u8]| {

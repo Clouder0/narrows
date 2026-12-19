@@ -36,6 +36,14 @@ jobs:
           key: registry-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       # Run on the VM for /proc, loopback, signals and file preallocation.
       - run: just check
+      - run: just vectors-tuned
+      - name: Check the single executable and role help
+        run: |
+          cargo build --locked --bin narrows
+          target/debug/narrows --version
+          for role in relay outer inner dump check; do
+            target/debug/narrows "$role" --help
+          done
 
   deny:
     runs-on: ubuntu-24.04

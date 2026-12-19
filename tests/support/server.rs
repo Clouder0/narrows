@@ -1,3 +1,4 @@
+//! Local HTTP fixtures for tests. No external network dependencies.
 use super::Body;
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};

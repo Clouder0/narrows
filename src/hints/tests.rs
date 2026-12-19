@@ -1,3 +1,4 @@
+//! Exercise tenant lookup, eviction and snapshots without an inner store.
 use super::*;
 use crate::{
     dedup::{Base, Plan},
@@ -7,7 +8,7 @@ use crate::{
 
 #[test]
 fn hints_vectors() {
-    use crate::carrier::vectors::{VOLUME, golden};
+    use crate::vectors::{VOLUME, golden};
     let dir = crate::test_support::Temp::create();
     let path = dir.0.join("hints");
     let mut hints = Hints::default();

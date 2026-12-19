@@ -9,7 +9,7 @@ use hyper::{
     client::conn::{http1, http2},
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use narrows::{Body, Settings, Tls, serve_inner, serve_outer};
+use narrows::{Body, Tls, serve_inner, serve_outer};
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -84,7 +84,7 @@ impl Fixture {
                         assert!(!parts.headers.contains_key("transfer-encoding"));
                         assert_eq!(parts.headers["authorization"], "Bearer private-fixture");
                         assert_eq!(parts.headers["x-api-key"], "another-private-fixture");
-                        assert_eq!(parts.headers["x-bj-link-test"], "end-to-end");
+                        assert_eq!(parts.headers["x-narrows-test"], "end-to-end");
                         return reply
                             .body(full(format!(
                                 "{} {} {}",
@@ -119,23 +119,22 @@ impl Fixture {
         let wan = listener().await;
         let store = dir.0.join("store");
         fs::create_dir(&store).unwrap();
-        tokio::spawn(serve_inner(
-            wan.local_addr().unwrap(),
-            vec![target],
-            None,
-            Default::default(),
-            store,
-        ));
-        tokio::spawn(serve_outer(
-            public,
+        let worker = narrows::WorkerConfig::new(store, vec![target]);
+        let config =
+            narrows::InnerConfig::new(wan.local_addr().unwrap(), None, worker, Default::default())
+                .unwrap();
+        tokio::spawn(serve_inner(config, narrows::WorkerMode::Embedded));
+        let config = narrows::OuterConfig::new(
             tls,
-            wan,
             None,
-            Settings {
-                big_percent: 1,
+            narrows::OuterLimits {
+                large_share_percent: 1,
                 ..Default::default()
             },
-        ));
+            narrows::Compression::for_relay(),
+        )
+        .unwrap();
+        tokio::spawn(serve_outer(public, wan, config));
         Self {
             dir,
             target,
@@ -152,13 +151,15 @@ impl Fixture {
                 r#"
 listen = "127.0.0.1:0"
 outer = "{outer}"
+hints = "{name}.hints"
+memory_bytes = 268435456
+max_body_bytes = 6000000
+{extra}
+[tls]
 cert = "cert.pem"
 ca = "cert.pem"
 key = "key.pem"
-hints = "{name}.hints"
-memory_mib = 256
-max_body_bytes = 6000000
-{extra}
+
 [[routes]]
 host = "127.0.0.1"
 prefix = "/v1/"
@@ -181,7 +182,7 @@ impl RelayProcess {
     fn new(path: &Path) -> Self {
         let mut child = support::spawn(
             Command::new(env!("CARGO_BIN_EXE_narrows"))
-                .args(["relay", "--config"])
+                .arg("relay")
                 .arg(path)
                 .current_dir(path.parent().unwrap())
                 .env("TOKIO_WORKER_THREADS", "2")
@@ -213,7 +214,7 @@ impl RelayProcess {
     async fn log(&mut self) -> String {
         let line = self.logs.recv().await.unwrap();
         assert!(!line.contains("private-fixture") && !line.contains("/v1/"));
-        assert!(line.starts_with("method="));
+        assert!(line.starts_with("narrows: method="));
         line
     }
 
@@ -311,7 +312,7 @@ async fn transparent_http_and_disconnect() {
                 .version(version)
                 .header("authorization", "Bearer private-fixture")
                 .header("x-api-key", "another-private-fixture")
-                .header("x-bj-link-test", "end-to-end");
+                .header("x-narrows-test", "end-to-end");
             if version == Version::HTTP_11 {
                 request = request
                     .header("connection", "keep-alive, X-Remove")
@@ -350,13 +351,13 @@ async fn growing_conversation_across_relays_and_tenants() {
         let second = format!(r#"{{"messages":["{text}","another"]}}"#);
         let third = format!(r#"{{"messages":["{text}","another","third"]}}"#);
         let initial = a.echo(&first, "private-fixture").await;
-        let initial_up = counter(&initial, "up=");
-        assert!(initial_up > 100_000 && counter(&initial, "copy=") == 0);
+        let initial_up = counter(&initial, "uplink_bytes=");
+        assert!(initial_up > 100_000 && counter(&initial, "copy_bytes=") == 0);
         let next = a.echo(&second, "private-fixture").await;
         assert!(
             next.contains("outcome=COPY")
-                && counter(&next, "copy=") > 0
-                && counter(&next, "up=") < initial_up / 20
+                && counter(&next, "copy_bytes=") > 0
+                && counter(&next, "uplink_bytes=") < initial_up / 20
         );
         let mut b = f.relay("b", f.outer, "");
         // Wait only for the mTLS connection. The very first admitted request
@@ -372,16 +373,20 @@ async fn growing_conversation_across_relays_and_tenants() {
                 assert_eq!(data, third);
                 break log;
             }
-            assert!(status == 503 && log.contains("outcome=DOWN") && counter(&log, "up=") == 0);
+            assert!(
+                status == 503
+                    && log.contains("outcome=DOWN")
+                    && counter(&log, "uplink_bytes=") == 0
+            );
         };
         assert!(
             remote.contains("outcome=BASE")
-                && counter(&remote, "copy=") > 0
-                && counter(&remote, "up=") < initial_up / 20
+                && counter(&remote, "copy_bytes=") > 0
+                && counter(&remote, "uplink_bytes=") < initial_up / 20
         );
         let isolated = b.echo(&third, "second-private-fixture").await;
-        assert_eq!(counter(&isolated, "copy="), 0);
-        assert!(counter(&isolated, "lit=") > 100_000);
+        assert_eq!(counter(&isolated, "copy_bytes="), 0);
+        assert!(counter(&isolated, "lit_bytes=") > 100_000);
     })
     .await
     .unwrap();
@@ -391,7 +396,7 @@ async fn growing_conversation_across_relays_and_tenants() {
 async fn local_errors_and_outer_refusal() {
     timeout(Duration::from_secs(20), async {
         let f = Fixture::start().await;
-        let mut relay = f.relay("full", f.outer, "retry_after = 17");
+        let mut relay = f.relay("full", f.outer, "retry_after_seconds = 17");
         relay.ready().await;
         let url = format!("{}/v1/echo", relay.url);
         let post = || Request::post(&url).header("authorization", "Bearer private-fixture");
@@ -401,7 +406,7 @@ async fn local_errors_and_outer_refusal() {
         assert_eq!(refused.status(), 503);
         assert_eq!(refused.headers()["retry-after"], "17");
         let log = relay.log().await;
-        assert!(log.contains("outcome=FULL") && counter(&log, "up=") > 0);
+        assert!(log.contains("outcome=FULL") && counter(&log, "uplink_bytes=") > 0);
         let large = stream(futures_util::stream::iter([
             Ok::<_, std::io::Error>(Bytes::from(vec![42; 3_000_000])),
             Ok(Bytes::from(vec![42; 3_000_001])),

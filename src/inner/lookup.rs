@@ -1,3 +1,4 @@
+//! Exercise COPY and BASE through the receiver without the WAN transport.
 use super::*;
 use crate::upload::digest_body;
 #[tokio::test]
@@ -70,7 +71,7 @@ async fn receiver_streams_a_multi_chunk_copy_and_commits_the_verified_result() {
 }
 
 #[tokio::test]
-async fn stale_name_returns_scoped_base_then_miss_without_gpu() {
+async fn stale_name_returns_scoped_base_then_miss_without_upstream() {
     let target: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let body = vec![42; 90000];
     let mut open = Open {

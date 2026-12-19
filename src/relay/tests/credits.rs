@@ -1,0 +1,262 @@
+//! Test credit lifetimes and late frames through a scripted peer.
+use super::super::transfer::upload_body;
+use super::*;
+#[test]
+fn relays_share_credits_and_split_hints() {
+    for mib in [512, 1536, 5120] {
+        let memory = mib << 20;
+        let budget = Budget::for_node(memory, 2);
+        let a = Shared::new(None, budget.hints, &budget);
+        let b = Shared::new(None, budget.hints, &budget);
+        let total = a.metadata.available_permits()
+            + a.encoded.available_permits()
+            + a.responses.available_permits()
+            + 2 * budget.hints;
+        assert!(total <= memory / 8);
+        let upload = (memory / 32 * 3).min(100_000_000) + (1 << 20);
+        let _held = a.encoded.try_acquire_many(upload as u32).unwrap();
+        assert_eq!(b.encoded.available_permits(), a.encoded.available_permits());
+        assert!(Arc::ptr_eq(&a.responses, &b.responses));
+        assert!(Arc::ptr_eq(&a.metadata, &b.metadata));
+    }
+}
+
+#[tokio::test]
+async fn cancellation_between_literal_header_and_slice_preserves_frame() {
+    let mut raw = vec![0; 8192];
+    blake3::Hasher::new().finalize_xof().fill(&mut raw);
+    let data = Bytes::from(raw);
+    let (hash, points, _) = upload::scan(std::slice::from_ref(&data)).unwrap();
+    let open = Open {
+        method: http::Method::POST,
+        tenant: 1,
+        session: None,
+        target: "127.0.0.1:1".parse().unwrap(),
+        path: "/".parse().unwrap(),
+        headers: Default::default(),
+        hash,
+        size: data.len(),
+        base: Base::None,
+        points,
+    };
+    let upload = Upload::encode(
+        1,
+        &open,
+        std::slice::from_ref(&data),
+        Plan::literal(data.len()),
+    )
+    .unwrap();
+    assert_eq!(upload.body[1].bytes, data);
+    let token = CancellationToken::new();
+    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let stats = Stats::default();
+    let meter = StreamMeter {
+        meter: Meter::new(&stats, data.len(), None),
+        resend: false,
+    };
+    let mut body = upload_body(meter, 1, upload, permit, token.clone(), None).into_data_stream();
+    let mut frames = Frames::default();
+    for _ in 0..2 {
+        frames.push(&body.next().await.unwrap().unwrap());
+    }
+    assert_eq!(frames.next().unwrap().unwrap().0, OPEN);
+    assert!(frames.next().unwrap().is_none());
+    token.cancel();
+    while let Some(chunk) = body.next().await {
+        frames.push(&chunk.unwrap());
+    }
+    let Frame(BODY, 1, payload) = frames.next().unwrap().unwrap() else {
+        panic!()
+    };
+    assert!(payload[1..] == data[..]);
+    drop(body);
+    let t = stats.traffic();
+    assert_eq!(t.lit_bytes, Frame(BODY, 1, payload).len() as u64);
+    assert_eq!(t.raw_lit_bytes, data.len() as u64);
+    assert_eq!(frames.next().unwrap().unwrap().0, END);
+    assert!(frames.next().unwrap().is_none());
+}
+#[tokio::test]
+async fn cancellation_while_asking_still_sends_the_body_without_retry() {
+    let mut peer = Peer::new().await;
+    let task = peer.attempt(1, Arc::new(()));
+    let (id, _, _) = peer.next().await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        peer.control.recv().await.unwrap().0,
+        Frame::control(CANCEL, id, &[]).bytes()
+    );
+    peer.suggest(id);
+    let (id, _, frames) = peer.next().await;
+    assert_eq!(
+        frames.iter().map(|f| f.0).collect::<Vec<_>>(),
+        [CANCEL, BODY, END]
+    );
+    peer.reply(MISS, id, Bytes::new());
+    let _all = peer
+        .relay
+        .shared
+        .slots
+        .acquire_many(MAX_IN_FLIGHT as u32)
+        .await
+        .unwrap();
+    assert_eq!(peer.conn.next.load(Relaxed), 3);
+}
+
+#[tokio::test]
+async fn ready_releases_source_and_only_stored_adds_a_tenant_scoped_hint() {
+    let mut peer = Peer::new().await;
+    let hold = Arc::new(());
+    let task = peer.attempt(1, hold.clone());
+    let (id, _, _) = peer.next().await;
+    peer.reply(BASE, id, Bytes::new());
+    let (id, open, _) = peer.next().await;
+    peer.reply(READY, id, Bytes::new());
+    peer.reply(MISS, id, Bytes::new());
+    peer.headers(id);
+    let response = task.await.unwrap().unwrap();
+    assert_eq!(Arc::strong_count(&hold), 1);
+    assert!(peer.relay.shared.metadata.available_permits() < 64 << 20);
+    assert!(peer.relay.shared.hints.lock().unwrap().is_empty());
+    peer.reply(STORED, id, open.hash.to_vec());
+    peer.reply(CLOSE, id, vec![OK]);
+    bytes(response).await;
+    for tenant in [1, 2] {
+        let task = peer.attempt(tenant, hold.clone());
+        let (id, open, _) = peer.next().await;
+        assert_eq!(open.tenant, tenant);
+        assert_eq!(open.base == Base::Ask, tenant == 2);
+        peer.reply(REFUSED, id, vec![1]);
+        assert_eq!(task.await.unwrap().unwrap_err(), Error::Full);
+    }
+}
+
+#[tokio::test]
+async fn stored_releases_metadata_before_close() {
+    for order in [
+        &[READY, STORED, HEADERS][..],
+        &[HEADERS, STORED],
+        &[STORED, READY, HEADERS],
+        &[STORED, HEADERS],
+        &[HEADERS, READY, STORED],
+    ] {
+        for saved in [true, false] {
+            let mut peer = Peer::new().await;
+            let task = peer.attempt(1, Arc::new(()));
+            let (ask, _, _) = peer.next().await;
+            peer.reply(BASE, ask, Bytes::new());
+            let (id, open, _) = peer.next().await;
+            let pool = peer.relay.shared.metadata.clone();
+            let cost = (64 << 20) - pool.available_permits();
+            // Leave exactly one upload's metadata in the pool.
+            let _rest = pool
+                .try_acquire_many(pool.available_permits() as u32)
+                .unwrap();
+            for &tag in order {
+                match tag {
+                    HEADERS => peer.headers(id),
+                    STORED if saved => peer.reply(tag, id, open.hash.to_vec()),
+                    _ => peer.reply(tag, id, Bytes::new()),
+                }
+            }
+            peer.reply(MISS, id, Bytes::new());
+            peer.reply(EVENT, id, vec![0, 0, b'x']);
+            let mut response = task.await.unwrap().unwrap();
+            let frame = response.frame().await.unwrap().unwrap();
+            assert_eq!(frame.into_data().unwrap().as_ref(), b"x");
+            assert_eq!(pool.available_permits(), cost, "{order:?} saved={saved}");
+            assert_eq!(peer.relay.stats().misses.load(Relaxed), 0);
+            for tenant in [1, 2] {
+                let next = peer.attempt(tenant, Arc::new(()));
+                let (second, open, _) = peer.next().await;
+                assert_eq!(open.base == Base::Ask, !saved || tenant == 2);
+                peer.reply(REFUSED, second, vec![1]);
+                assert_eq!(next.await.unwrap().unwrap_err(), Error::Full);
+            }
+            peer.reply(CLOSE, id, vec![OK]);
+            bytes(response).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn stored_reports_only_hints_displaced_for_space() {
+    let mut peer = Peer::new().await;
+    // Room for just one of the peer's 100 kB requests.
+    *peer.relay.shared.hints.lock().unwrap() = Hints::new(1750);
+    for (tenant, expected) in [(1, 0), (2, 1), (3, 2)] {
+        let task = peer.attempt(tenant, Arc::new(()));
+        let (id, _, _) = peer.next().await;
+        peer.reply(BASE, id, Bytes::new());
+        let (id, open, _) = peer.next().await;
+        peer.reply(READY, id, Bytes::new());
+        peer.reply(STORED, id, open.hash.to_vec());
+        peer.headers(id);
+        peer.reply(CLOSE, id, vec![OK]);
+        bytes(task.await.unwrap().unwrap()).await;
+        assert_eq!(peer.relay.stats().hint_evictions.load(Relaxed), expected);
+    }
+}
+
+#[tokio::test]
+async fn stalled_reader_loses_only_its_own_stream_and_sequence_gaps_fail() {
+    let mut peer = Peer::new().await;
+    let task = peer.attempt(1, Arc::new(()));
+    let (id, _, _) = peer.next().await;
+    peer.reply(BASE, id, Bytes::new());
+    let (id, _, _) = peer.next().await;
+    peer.headers(id);
+    let slow = task.await.unwrap().unwrap();
+    for seq in 0..70 {
+        let mut data = vec![seq, 0];
+        data.resize(MAX_RECORD, 1);
+        peer.reply(EVENT, id, data);
+    }
+    assert_eq!(
+        peer.control.recv().await.unwrap().0,
+        Frame::control(CANCEL, id, &[]).bytes()
+    );
+    let task = peer.attempt(2, Arc::new(()));
+    let (second, _, _) = peer.next().await;
+    peer.reply(BASE, second, Bytes::new());
+    let (second, _, _) = peer.next().await;
+    peer.headers(second);
+    let mut fast = task.await.unwrap().unwrap();
+    peer.reply(EVENT, second, vec![0, 0, 1]);
+    let frame = fast.frame().await.unwrap().unwrap();
+    assert_eq!(frame.into_data().unwrap().as_ref(), [1]);
+    peer.reply(EVENT, second, vec![2, 0, 3]);
+    peer.reply(CLOSE, second, vec![OK]);
+    assert!(fast.frame().await.unwrap().is_err());
+    assert!(slow.collect().await.is_err());
+}
+
+#[tokio::test]
+async fn dropping_an_unread_response_releases_both_credits() {
+    let mut peer = Peer::new().await;
+    let task = peer.attempt(1, Arc::new(()));
+    let (id, _, _) = peer.next().await;
+    peer.reply(BASE, id, Bytes::new());
+    let (id, _, _) = peer.next().await;
+    let local = peer.conn.routes.lock().unwrap()[&id].credit.clone();
+    let global = peer.relay.shared.responses.clone();
+    peer.headers(id);
+    let response = task.await.unwrap().unwrap();
+    peer.reply(EVENT, id, vec![0, 0, b'x']);
+    peer.reply(CLOSE, id, vec![OK]);
+    // The attempt returns its slot after forwarding both frames.
+    let _slots = timeout(
+        Duration::from_secs(5),
+        peer.relay.shared.slots.acquire_many(MAX_IN_FLIGHT as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let cost = 2 * 128 + 6 + 4;
+    assert_eq!(local.available_permits(), (1 << 20) - cost);
+    assert_eq!(global.available_permits(), (64 << 20) - cost);
+    drop(response);
+    assert_eq!(local.available_permits(), 1 << 20);
+    assert_eq!(global.available_permits(), 64 << 20);
+}

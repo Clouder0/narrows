@@ -11,10 +11,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod recovery;
 const FILE_BYTES: u64 = 256 << 20;
 const MAX_CHECKPOINT: u64 = 104 << 20;
 const CLOCK_TOLERANCE: u64 = 5;
-const MAGIC: &[u8] = b"OL2I";
+const VOLUME_MAGIC: &[u8; 4] = b"NR1U";
+const MAGIC: &[u8] = b"NR1I";
 pub(super) type Ends = BTreeMap<u32, u32>;
 
 pub(super) struct Segment {
@@ -154,16 +156,11 @@ impl Log {
             let (group, expiry) = match stamp.as_bytes().first() {
                 Some(b'g' | b's') => (true, &stamp[1..]),
                 Some(b'h') => (false, &stamp[1..]),
-                _ => (false, stamp),
+                _ => return Err(invalid("invalid log segment kind")),
             };
-            let mut expires = expiry
+            let expires = expiry
                 .parse::<u64>()
                 .map_err(|_| invalid("invalid log expiry"))?;
-            if stamp == expiry {
-                expires = expires
-                    .checked_add(SEGMENT_LIFETIME_SECS)
-                    .ok_or_else(|| invalid("log expiry overflow"))?;
-            }
             let path = item.path();
             let file = OpenOptions::new().read(true).write(true).open(&path)?;
             if time.is_none() {
@@ -189,18 +186,16 @@ impl Log {
                 "duplicate log file id",
             )?;
         }
-        let mut volume = match fs::read(root.join("volume")) {
+        let mut volume: Volume = match fs::read(root.join("volume")) {
             Ok(bytes) => {
                 ensure(
-                    matches!(bytes.len(), 16 | 28),
-                    "invalid volume record length",
+                    bytes.len() == 32 && bytes.starts_with(VOLUME_MAGIC),
+                    "invalid volume record",
                 )?;
-                if bytes.len() == 28 {
-                    let mut fields = &bytes[16..];
-                    last = last.max(fields.get_u64_le());
-                    next = next.max(fields.get_u32_le());
-                }
-                *bytes.first_chunk::<16>().unwrap()
+                let mut fields = &bytes[20..];
+                last = last.max(fields.get_u64_le());
+                next = next.max(fields.get_u32_le());
+                bytes[4..20].try_into().unwrap()
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound && segments.is_empty() => rand::random(),
             Err(e) => return Err(e),
@@ -211,9 +206,8 @@ impl Log {
             segments.clear();
             invalidate(root, &dir)?;
             volume = rand::random();
-            // The only trace of a step back while stopped: the operator's alert
-            // (deploy/origin-link/README.md §6.1) matches this line.
-            link_log!(
+            // The only trace of a step back while stopped.
+            narrows_log!(
                 "error: clock went back while stopped, volume invalidated \
                  last_seen={last} now={current} old_volume={} new_volume={}",
                 uuid(&old),
@@ -254,7 +248,8 @@ impl Log {
     // Reserve an id durably before using it. Even a deleted highest-numbered
     // group may still be mentioned by a stale record during a full scan.
     fn persist(&self) -> io::Result<()> {
-        let mut bytes = self.volume.to_vec();
+        let mut bytes = VOLUME_MAGIC.to_vec();
+        bytes.extend_from_slice(&self.volume);
         bytes.put_u64_le(self.last);
         bytes.put_u32_le(self.next);
         replace(&self.root, &self.dir, "volume", &bytes)
@@ -280,218 +275,10 @@ impl Log {
             self.dir.unlock()?;
             self.invalidated = true;
             return Err(io::Error::other(
-                "origin-link clock reversed, volume invalidated",
+                "narrows clock reversed, volume invalidated",
             ));
         }
         ensure(!self.invalidated, "store volume invalidated")
-    }
-
-    pub fn recover(&mut self, volume: Volume) -> io::Result<u64> {
-        let mut candidates = vec![];
-        for slot in 0..2 {
-            let path = self.root.join(checkpoint_name(slot));
-            if let Ok(mut file) = File::open(&path) {
-                let mut prefix = [0; 28];
-                if file.read_exact(&mut prefix).is_ok()
-                    && &prefix[..4] == MAGIC
-                    && prefix[4..20] == volume
-                {
-                    candidates.push(((&prefix[20..]).get_u64_le(), path));
-                }
-            }
-        }
-        candidates.sort_unstable();
-        let mut sequence = 0;
-        for (seq, path) in candidates.into_iter().rev() {
-            if self.restore(&path).is_ok() {
-                sequence = seq;
-                break;
-            }
-        }
-        if !self.retiring.is_empty() {
-            self.unlink()?;
-        }
-        let time = self.now();
-        let mut torn = BTreeSet::new();
-        for group in [true, false] {
-            for i in self.ends.keys().copied().collect::<Vec<_>>() {
-                let s = &self.segments[&i];
-                if s.group != group {
-                    continue;
-                }
-                let expires = s.expires;
-                self.scan(i, &mut torn)?;
-                if group {
-                    if expires > time && !self.segments[&i].sealed {
-                        self.groups.insert(expires, i);
-                    }
-                } else {
-                    self.head = (expires > time + RETENTION_SECS).then_some(i);
-                }
-            }
-        }
-        // A later head can contain a surviving VERSION beyond the
-        // durable end of a group. Never let new DATA fill that address,
-        // even across another restart and loss of both checkpoints.
-        for id in torn {
-            let Some(s) = self.segments.get_mut(&id) else {
-                continue;
-            };
-            if s.group && !s.sealed {
-                let path = self.root.join(format!("{id:04}-s{}.log", s.expires));
-                fs::rename(&s.path, &path)?;
-                s.sealed = true;
-                s.path = path;
-                self.groups.retain(|_, i| *i != id);
-                self.dir.sync_all()?;
-            }
-        }
-        self.index.expire(time);
-        // Truncate every file we might append to before reusing a torn tail.
-        let mut writable = Vec::new();
-        for &i in self.groups.values().chain(self.head.iter()) {
-            let file = &self.segments[&i].file;
-            file.set_len(self.ends[&i] as u64)?;
-            if fallocate(file, FallocateFlags::empty(), 0, self.file_bytes).is_ok() {
-                writable.push(i);
-            }
-            file.sync_all()?;
-        }
-        self.head = self.head.filter(|i| writable.contains(i));
-        self.groups.retain(|_, i| writable.contains(i));
-        self.check_clock()?;
-        Ok(sequence)
-    }
-
-    fn restore(&mut self, path: &Path) -> io::Result<()> {
-        ensure(
-            path.metadata()?.len() <= MAX_CHECKPOINT,
-            "checkpoint exceeds size limit",
-        )?;
-        let data = fs::read(path)?;
-        ensure(data.len() >= 36, "truncated checkpoint header")?;
-        let (bytes, mut checksum) = data.split_at(data.len() - 4);
-        ensure(
-            CRC.checksum(bytes) == checksum.get_u32_le(),
-            "checkpoint checksum mismatch",
-        )?;
-        let mut buf = &bytes[28..];
-        let n = buf.get_u32_le() as usize;
-        ensure(buf.len() >= 8 * n, "truncated checkpoint file table")?;
-        let mut ends = self.ends.clone();
-        let mut missing = BTreeSet::new();
-        let mut retired = BTreeSet::new();
-        for _ in 0..n {
-            let i = buf.get_u32_le();
-            let end = buf.get_u32_le();
-            if end == u32::MAX {
-                if self.segments.contains_key(&i) {
-                    retired.insert(i);
-                }
-                continue;
-            }
-            if let Some(s) = self.segments.get(&i) {
-                ensure(
-                    end as u64 <= s.file.metadata()?.len() && end as u64 <= FILE_BYTES,
-                    "checkpoint offset outside log",
-                )?;
-                ends.insert(i, end);
-            } else {
-                missing.insert(i);
-            }
-        }
-        let mut index = Catalog::load(buf, &ends)?;
-        // An older checkpoint may predate an unlink. Filter exact references
-        // before replaying the relocation records in the surviving tail.
-        let mask = mask(&missing);
-        if mask != 0 {
-            let mut drop_keys = vec![];
-            for (&key, e) in &index.entries {
-                if e.files & mask != 0 {
-                    let v = Version::decode(&reader::load(
-                        &self.segments[&e.addr.file].file,
-                        e.addr,
-                        VERSION,
-                    )?)?;
-                    if v.spans.iter().any(|s| !s.addr.valid(&ends)) {
-                        drop_keys.push(key);
-                    }
-                }
-            }
-            for key in drop_keys {
-                index.remove(key);
-            }
-        }
-        self.index = index;
-        self.ends = ends;
-        self.retiring = retired;
-        Ok(())
-    }
-
-    fn scan(&mut self, i: u32, torn: &mut BTreeSet<u32>) -> io::Result<()> {
-        let s = &self.segments[&i];
-        let mut reader = BufReader::with_capacity(WINDOW, &*s.file);
-        reader.seek(SeekFrom::Start(self.ends[&i] as u64))?;
-        let mut buf = vec![];
-        loop {
-            buf.resize(HEADER, 0);
-            if !read_exact(&mut reader, &mut buf)? {
-                break;
-            }
-            let Ok((_, len, _)) = header(&buf) else { break };
-            buf.resize(HEADER + len, 0);
-            let addr = Address {
-                file: i,
-                offset: self.ends[&i],
-                bytes: buf.len() as u32,
-            };
-            if addr.end() > FILE_BYTES || !read_exact(&mut reader, &mut buf[HEADER..])? {
-                break;
-            }
-            let Ok((tag, _)) = check(&buf) else { break };
-            if s.group && tag != DATA {
-                break;
-            }
-            match tag {
-                VERSION => {
-                    let Ok(v) = Version::decode(&buf[HEADER..]) else {
-                        break;
-                    };
-                    if v.spans.iter().all(|s| s.addr.valid(&self.ends)) {
-                        self.last = self.last.max(v.time);
-                        if !self.index.room(&v) {
-                            self.index.expire(v.time);
-                        }
-                        if self.index.room(&v) {
-                            self.index.publish(addr, v);
-                        }
-                    } else {
-                        torn.extend(
-                            v.spans
-                                .iter()
-                                .filter(|s| !s.addr.valid(&self.ends))
-                                .map(|s| s.addr.file),
-                        );
-                    }
-                }
-                TOUCH => {
-                    let mut fields = &buf[HEADER..];
-                    let Ok((key, time)) = read_touch(&mut fields) else {
-                        break;
-                    };
-                    if !fields.is_empty() {
-                        break;
-                    }
-                    self.last = self.last.max(time);
-                    if let Some(e) = self.index.entries.get_mut(&key) {
-                        e.used = e.used.max(time);
-                    }
-                }
-                _ => {}
-            }
-            self.ends.insert(i, addr.end() as u32);
-        }
-        Ok(())
     }
 
     pub fn file(&self, addr: Address) -> io::Result<Arc<File>> {
@@ -629,14 +416,6 @@ impl Log {
 
 pub(super) fn mask(ids: &BTreeSet<u32>) -> u64 {
     ids.iter().fold(0, |m, i| m | 1 << (i % 64))
-}
-
-fn read_exact(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
-    match reader.read_exact(buf) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(e),
-    }
 }
 
 impl Store {

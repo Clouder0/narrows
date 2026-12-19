@@ -1,3 +1,4 @@
+//! Check upload cancellation at queue boundaries without a WAN connection.
 use super::*;
 #[tokio::test(start_paused = true)]
 async fn load_reports_actual_queue_and_readers_every_100ms() {
@@ -22,7 +23,7 @@ async fn load_reports_actual_queue_and_readers_every_100ms() {
     task.abort();
 }
 #[tokio::test(start_paused = true)]
-async fn gpu_failure_is_not_congestion() {
+async fn upstream_failure_is_not_congestion() {
     let (tx, rx) = mpsc::channel(1);
     handoff(&tx, Bytes::new()).await.unwrap();
     assert_eq!(handoff(&tx, Bytes::new()).await, Err(FULL));

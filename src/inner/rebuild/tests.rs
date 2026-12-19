@@ -1,3 +1,4 @@
+//! Test final-byte release directly, independent of connection timing.
 use super::*;
 fn gate() -> Gate {
     Gate {

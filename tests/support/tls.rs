@@ -1,3 +1,4 @@
+//! Create test-only loopback identities independently of TLS files.
 use super::Tls;
 use rustls::{RootCertStore, pki_types::PrivatePkcs8KeyDer};
 

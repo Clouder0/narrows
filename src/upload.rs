@@ -224,7 +224,7 @@ impl Upload {
                         buf.push(tag);
                         if tag == LIT_RAW && n >= 4096 {
                             // Share large incompressible literals with the
-                            // gateway retry buffer through the h2 write.
+                            // caller retry buffer through the h2 write.
                             block.flush(&mut buf, &mut body);
                             body.push(Block {
                                 bytes: part.slice(offset - start..offset - start + n),
@@ -251,7 +251,7 @@ impl Upload {
             block.flush(&mut buf, &mut body);
         }
         // Zero means OPEN-only (BASE). Until BASE returns, use the raw
-        // size for the tunnel's cancellation decision.
+        // size for the outer's cancellation decision.
         let size: u32 = body
             .iter()
             .map(|b| b.bytes.len())

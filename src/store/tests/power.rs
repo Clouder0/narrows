@@ -10,7 +10,7 @@ use std::{
 };
 
 fn image() -> Option<PathBuf> {
-    std::env::var_os("OL_POWER_CHILD").map(PathBuf::from)
+    std::env::var_os("NARROWS_POWER_CHILD").map(PathBuf::from)
 }
 
 pub(in crate::store) fn durable(path: &Path) {
@@ -31,7 +31,7 @@ pub(in crate::store) fn sync_removals(root: &Path) {
 }
 
 pub(in crate::store) fn cut(point: &str) {
-    if std::env::var("OL_POWER_AT").as_deref() != Ok(point) {
+    if std::env::var("NARROWS_POWER_AT").as_deref() != Ok(point) {
         return;
     }
     let root = image().unwrap();
@@ -158,8 +158,8 @@ async fn power_loss() {
         fs::create_dir(&image).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "store::tests::power::power_loss", "--nocapture"])
-            .env("OL_POWER_CHILD", &image)
-            .env("OL_POWER_AT", point)
+            .env("NARROWS_POWER_CHILD", &image)
+            .env("NARROWS_POWER_AT", point)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();

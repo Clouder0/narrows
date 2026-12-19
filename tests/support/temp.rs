@@ -1,3 +1,4 @@
+//! Isolate temporary test data and clean up only its directory.
 use std::path::Path;
 pub struct Temp(pub std::path::PathBuf);
 impl Temp {

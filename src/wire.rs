@@ -1,3 +1,4 @@
+//! Encode and validate frames, OPEN metadata and HTTP headers. Roles own stream transitions.
 use crate::dedup::{Base, MAX_BODY, MAX_PARTS, Points, point_count};
 use crate::target::Target;
 use crate::{ensure, invalid};
@@ -6,7 +7,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-// v7 limits. BASE has its own larger bound. A BODY includes its tag,
+// v1 limits. BASE has its own larger bound. A BODY includes its tag,
 // while a compressed literal may expand to a full MAX_LITERAL bytes.
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_BODY_FRAME: usize = 16 * 1024;
@@ -18,7 +19,7 @@ pub const DIRECT_UPLOAD: usize = 64 * 1024;
 
 const READ_BUFFER: usize = 16 * 1024;
 
-pub const VERSION: u8 = 7;
+pub const VERSION: u8 = 1;
 pub const HELLO: u8 = 1;
 pub const OPEN: u8 = 2;
 pub const BODY: u8 = 3;
@@ -27,7 +28,7 @@ pub const READY: u8 = 5;
 pub const MISS: u8 = 6;
 pub const BASE: u8 = 7;
 pub const STORED: u8 = 8;
-// Relay frame displayed as FULL by linkdump. Distinct from a WAN CLOSE code.
+// Relay frame displayed as FULL by narrows dump. Distinct from a WAN CLOSE code.
 pub const REFUSED: u8 = 9;
 pub const LOAD: u8 = 14;
 // Compact OPEN and grant on the relay hop only.

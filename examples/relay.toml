@@ -1,17 +1,19 @@
 # HTTP/1.1 and h2c (prior knowledge). Keep this listener on a trusted network.
 listen = "127.0.0.1:8080"
 outer = "127.0.0.1:7443" # host:port, also used to verify the server certificate
-ca = "ca.pem"
-cert = "relay.pem"
-key = "relay.key"
-memory_mib = 1024 # node budget, 1/4 for incoming bodies
+memory_bytes = 1073741824 # node budget, 1/4 for incoming bodies
 max_body_bytes = 67108864 # at most 256 MiB
 hints = "relay.hints" # optional, one file per relay, saved every minute and on exit
-retry_after = 5 # seconds for local 503 responses
+retry_after_seconds = 5 # seconds for local 503 responses
 allow_anonymous = false # true shares tenant 0 for unauthenticated requests
 # Multiple credentials are hashed together, including repeated values.
 # tenant_header = "x-tenant-key" # default accepts Authorization or x-api-key
 # session_header = "x-session-id"
+
+[tls]
+ca = "ca.pem"
+cert = "relay.pem"
+key = "relay.key"
 
 # First match wins. Specify host, prefix or both. Paths and queries stay intact.
 [[routes]]

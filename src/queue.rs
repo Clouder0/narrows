@@ -220,7 +220,7 @@ pub struct Queue {
     small: Class,
     large: Class,
     control: VecDeque<(usize, Frame)>,
-    // Hundredths of a byte owed to bulk while both classes are busy.
+    // Hundredths of a byte owed to large uploads while both classes are busy.
     debt: isize,
 }
 impl Queue {
@@ -367,7 +367,7 @@ impl Queue {
         cx: &mut Context<'_>,
         ready: [bool; 2],
         buf: &mut Vec<u8>,
-        bulk: [bool; 2],
+        large_ready: [bool; 2],
         percent: usize,
         tail: usize,
     ) -> Option<usize> {
@@ -377,7 +377,7 @@ impl Queue {
             return Some(lane);
         }
         // A continuously busy priority lane may never regain the entire
-        // send window. Give owed bulk the same credit threshold as small.
+        // send window. Give large uploads owed credit the same credit threshold as small.
         let share = percent as isize;
         let owed = self.debt >= share * QUANTUM as isize;
         if owed && let Some(lane) = self.large.emit(cx, ready, buf, tail) {
@@ -403,7 +403,7 @@ impl Queue {
             }
             return lane;
         }
-        let lane = self.large.emit(cx, bulk, buf, tail)?;
+        let lane = self.large.emit(cx, large_ready, buf, tail)?;
         self.debt = 0;
         Some(lane)
     }

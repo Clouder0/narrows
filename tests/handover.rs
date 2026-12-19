@@ -98,10 +98,7 @@ fn next(buf: &[u8]) -> Option<(u8, usize, Bytes, usize)> {
     Some((buf[0], id, Bytes::copy_from_slice(data), i + len))
 }
 
-async fn link(
-    wan: &TcpListener,
-    version: u8,
-) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<(u8, usize, Bytes)>) {
+async fn link(wan: &TcpListener) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<(u8, usize, Bytes)>) {
     let (socket, addr) = wan.accept().await.unwrap();
     let (mut client, connection) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(socket))
@@ -114,10 +111,10 @@ async fn link(
             yield Ok::<_,io::Error>(Bytes::from(bytes));
         }
     });
-    let request = http::Request::post(format!("http://{addr}/link/v{version}"))
+    let request = http::Request::post(format!("http://{addr}/narrows/v1"))
         .body(body)
         .unwrap();
-    tx.send(vec![1, 0, 2, version, 1]).await.unwrap();
+    tx.send(vec![1, 0, 2, 1, 1]).await.unwrap();
     let mut body = client.send_request(request).await.unwrap().into_body();
     let (send, mut replies) = mpsc::channel(512);
     tokio::spawn(async move {
@@ -154,24 +151,19 @@ async fn link(
         }
     });
     let (tag, id, hello) = replies.recv().await.unwrap();
-    assert_eq!((tag, id, &hello[..2]), (1, 0, &[version, 2][..]));
+    assert_eq!((tag, id, &hello[..2]), (1, 0, &[1, 2][..]));
     (tx, replies)
 }
 
-// Build origin-inner at the v5 revision and pass its absolute path in
-// ORIGIN_INNER_V5. This test deliberately runs two different binaries.
 #[tokio::test]
-#[ignore = "requires the v5 origin-inner binary"]
-async fn rollback_reads_v6_prefix_literals_by_copy_on_v5() {
-    let v5 = std::env::var("ORIGIN_INNER_V5").unwrap();
+async fn restart_reads_prefix_literals_by_copy() {
     let dir = support::Temp::create();
     let root = &dir.0;
-    let gpu = support::listener().await;
-    let target = gpu.local_addr().unwrap();
-    serve(
-        gpu,
-        |req| async move { Response::new(full(req.into_body())) },
-    );
+    let upstream = support::listener().await;
+    let target = upstream.local_addr().unwrap();
+    serve(upstream, |req| async move {
+        Response::new(full(req.into_body()))
+    });
     let mut prefix = [0; 1024];
     blake3::Hasher::new().finalize_xof().fill(&mut prefix);
     let body = prefix.repeat(2);
@@ -182,22 +174,23 @@ async fn rollback_reads_v6_prefix_literals_by_copy_on_v5() {
     assert!(len < 64);
     compressed.truncate(1 + len);
     let mut volume = None;
-    for (binary, version) in [(env!("CARGO_BIN_EXE_origin-inner").to_owned(), 7), (v5, 5)] {
+    for restart in [false, true] {
+        let binary = env!("CARGO_BIN_EXE_narrows");
         let wan = support::listener().await;
-        let mut child = support::start_inner(&binary, wan.local_addr().unwrap(), root, target);
+        let mut child = support::start_inner(binary, wan.local_addr().unwrap(), root, target);
         let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
         assert!(
             log.by_ref()
                 .map_while(Result::ok)
                 .any(|s| s.contains("ready"))
         );
-        let uuid = std::fs::read(root.join("volume")).unwrap()[..16].to_vec();
+        let uuid = std::fs::read(root.join("volume")).unwrap()[4..20].to_vec();
         assert_eq!(volume.get_or_insert(uuid.clone()), &uuid);
-        let (tx, mut rx) = link(&wan, version).await;
-        let mut bytes = upload(target, 1, &body, version == 5, "/", true);
-        if version == 7 {
+        let (tx, mut rx) = link(&wan).await;
+        let mut bytes = upload(target, 1, &body, restart, "/", true);
+        if !restart {
             // Keep OPEN, replace the literal with a raw prefix and a
-            // prefix-dependent frame. v5 must recover both from disk.
+            // prefix-dependent frame. Restart must recover both from disk.
             bytes.truncate(next(&bytes).unwrap().3);
             frame(3, 1, &[&[0], &prefix[..]].concat(), &mut bytes);
             frame(3, 1, &compressed, &mut bytes);
@@ -247,11 +240,11 @@ async fn steady() {
 async fn run(measure: bool) {
     let dir = support::Temp::create();
     let root = &dir.0;
-    let gpu = support::listener().await;
-    let target = gpu.local_addr().unwrap();
+    let upstream = support::listener().await;
+    let target = upstream.local_addr().unwrap();
     let release = tokio_util::sync::CancellationToken::new();
     let token = release.clone();
-    serve(gpu, move |request| {
+    serve(upstream, move |request| {
         let release = token.clone();
         async move {
             let (parts, body) = request.into_parts();
@@ -269,7 +262,7 @@ async fn run(measure: bool) {
     });
     let wan = support::listener().await;
     let mut child = support::start_inner(
-        env!("CARGO_BIN_EXE_origin-inner"),
+        env!("CARGO_BIN_EXE_narrows"),
         wan.local_addr().unwrap(),
         root,
         target,
@@ -286,8 +279,8 @@ async fn run(measure: bool) {
         }
     });
     assert!(log.recv().await.unwrap().contains("ready"));
-    let (tx, mut rx) = link(&wan, 7).await;
-    let _other = link(&wan, 7).await;
+    let (tx, mut rx) = link(&wan).await;
+    let _other = link(&wan).await;
     tx.send(upload(target, 1, b"old", false, "/hold", true))
         .await
         .unwrap();

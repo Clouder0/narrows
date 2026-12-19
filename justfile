@@ -17,5 +17,5 @@ vectors-update:
 
 [positional-arguments]
 bench scenario='quick' *options:
-    cargo build --locked --release --bins
+    cargo build --locked --release --bin narrows
     python3 -B bench/run.py "$@"

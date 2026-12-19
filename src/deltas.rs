@@ -1,5 +1,5 @@
 //! Pack the repeated SSE delta case only on the two ordered downlinks.
-//! The worker, tunnel router and relay still see ordinary numbered EVENTs.
+//! The worker, outer and relay still see ordinary numbered EVENTs.
 //! A run has three columns: stream gaps, value lengths, raw string interiors.
 //! Their different distributions compress poorly when interleaved.
 use crate::{

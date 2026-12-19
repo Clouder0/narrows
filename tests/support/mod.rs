@@ -30,12 +30,24 @@ pub fn spawn(command: &mut Command) -> Process {
 }
 
 pub fn start_inner(binary: &str, wan: SocketAddr, root: &Path, target: SocketAddr) -> Process {
+    let path = root.join("inner.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"outer = "{wan}"
+tunnel = true
+[worker]
+store = "{}"
+allowlist = ["{target}"]
+"#,
+            root.display()
+        ),
+    )
+    .unwrap();
     spawn(
         Command::new(binary)
-            .arg(wan.to_string())
-            .arg("--tunnel")
-            .arg(root)
-            .arg(target.to_string())
+            .arg("inner")
+            .arg(path)
             .stdout(Stdio::null()),
     )
 }

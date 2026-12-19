@@ -1,3 +1,4 @@
+//! Run the three library roles over loopback with both WAN security modes.
 pub mod support;
 use bytes::Bytes;
 use http::Response;
@@ -25,17 +26,17 @@ async fn roundtrip(mtls: bool) {
     let root = &dir.0;
     async {
         let tls = support::localhost_tls();
-        let gpu = listener().await;
-        let target = gpu.local_addr().unwrap();
+        let upstream = listener().await;
+        let target = upstream.local_addr().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
         let body_ready = release.clone();
-        serve(gpu, move |request| {
+        serve(upstream, move |request| {
             let tx = tx.clone();
             let body_ready = body_ready.clone();
             async move {
                 let (parts, data) = request.into_parts();
-                assert!(!parts.headers.contains_key("x-bj-link-tenant"));
+                assert!(!parts.headers.contains_key("x-narrows-tenant"));
                 assert!(parts.headers["authorization"] == "Bearer test");
                 assert!(parts.headers["x-api-key"] == "synthetic");
                 assert_eq!(parts.headers["anthropic-version"], "2023-06-01");
@@ -86,7 +87,7 @@ async fn roundtrip(mtls: bool) {
         });
         let wan = listener().await;
         let address = wan.local_addr().unwrap();
-        // Accept the inner dial before opening the Tokyo side of the forwarder.
+        // Accept the inner dial before opening the outer side of the forwarder.
         let proxy = listener().await;
         let endpoint = proxy.local_addr().unwrap();
         let relay = || async {
@@ -104,23 +105,26 @@ async fn roundtrip(mtls: bool) {
         };
         let outer = listener().await;
         let addr = outer.local_addr().unwrap();
-        tokio::spawn(serve_inner(
+        let worker = narrows::WorkerConfig::new(root.clone(), vec![target]);
+        let config = narrows::InnerConfig::new(
             endpoint,
-            vec![target],
             mtls.then(|| (tls(), "localhost".into())),
+            worker,
             Default::default(),
-            root.clone(),
-        ));
-        tokio::spawn(serve_outer(
-            outer,
+        )
+        .unwrap();
+        tokio::spawn(serve_inner(config, narrows::WorkerMode::Embedded));
+        let config = narrows::OuterConfig::new(
             tls(),
-            wan,
             mtls.then(&tls),
-            narrows::Settings {
-                big_percent: 1,
+            narrows::OuterLimits {
+                large_share_percent: 1,
                 ..Default::default()
             },
-        ));
+            narrows::Compression::for_relay(),
+        )
+        .unwrap();
+        tokio::spawn(serve_outer(outer, wan, config));
         let active = relay().await;
         let other = relay().await;
         let client =
@@ -128,7 +132,7 @@ async fn roundtrip(mtls: bool) {
         client.ready().await.unwrap();
         let send = |tenant, path: &str, data: Bytes| {
             let mut headers = http::HeaderMap::new();
-            headers.insert("x-bj-link-tenant", "spoof".parse().unwrap());
+            headers.insert("x-narrows-tenant", "spoof".parse().unwrap());
             headers.insert("authorization", "Bearer test".parse().unwrap());
             headers.insert("x-api-key", "synthetic".parse().unwrap());
             headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
@@ -189,7 +193,7 @@ async fn roundtrip(mtls: bool) {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 > 0
         );
-        // Consume the successful hit, then prove no rejected body reached the GPU.
+        // Consume the successful hit, then prove no rejected body reached the upstream.
         assert_eq!(rx.recv().await.unwrap(), ("/echo".into(), data.clone()));
         assert!(rx.try_recv().is_err());
         let (stream, error) = tokio::join!(

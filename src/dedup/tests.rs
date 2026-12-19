@@ -1,3 +1,4 @@
+//! Compare streaming and contiguous cuts, independent of the upload codec.
 use super::*;
 
 fn check_scan(data: &[u8]) -> (Points, Parts) {

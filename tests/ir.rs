@@ -1,3 +1,4 @@
+//! Exercise the public IR codec independently of the transport.
 use narrows::ir::{Decoder, Encoder};
 
 fn roundtrip(n: usize, sse: bool) {

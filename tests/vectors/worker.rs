@@ -4,7 +4,7 @@ use super::*;
 use crate::store::Store;
 use std::sync::atomic::Ordering::Release;
 
-async fn gpu(listener: &TcpListener, expected: &[u8]) {
+async fn upstream(listener: &TcpListener, expected: &[u8]) {
     let (socket, _) = listener.accept().await.unwrap();
     let mut socket = tokio::io::BufReader::new(socket);
     let mut head = Vec::new();
@@ -28,11 +28,11 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let new_inner = || Inner::for_vectors(listener.local_addr().unwrap(), Store::for_vectors());
     let (mut inner, mut budget) = new_inner();
-    let (tx, priority, queues) = generation::wan_queues();
+    let (tx, priority, queues) = crate::inner::bridge::wan_queues();
     let mut frames = Frames::default();
     frames.push(input);
     let hello = frames.next().unwrap().unwrap();
-    assert_eq!(&hello.bytes()[..], [1, 0, 2, 7, 1]);
+    assert_eq!(&hello.bytes()[..], [1, 0, 2, 1, 1]);
     while let Some(open) = frames.next().unwrap() {
         assert_eq!(open.0, OPEN);
         let id = open.1;
@@ -99,7 +99,7 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
             }
             // Hold the response until STORED so the order cannot depend on disk speed.
             if tag == STORED {
-                gpu(
+                upstream(
                     &listener,
                     if id == 3 {
                         &capture.first

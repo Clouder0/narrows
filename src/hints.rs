@@ -17,7 +17,7 @@ use std::{
 };
 
 pub const LIMIT: usize = 128 << 20;
-const MAGIC: &[u8] = b"BJH3";
+const MAGIC: &[u8] = b"NR1H";
 
 type Key = (i64, Name);
 

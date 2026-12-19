@@ -1,5 +1,5 @@
-//! One gateway attempt can span several upload streams. Sum only h2 body
-//! yields and received link frames, even if the caller has already gone.
+//! One relay attempt can span several upload streams. Sum only h2 body
+//! yields and received relay frames, even if the caller has already gone.
 use super::Stats;
 use crate::{upload::Block, wire::*};
 use std::sync::{Arc, Mutex};
@@ -10,37 +10,53 @@ use std::sync::{Arc, Mutex};
 /// and bytes sent before FULL are subsets of the upload.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct Traffic {
+    /// Attempts whose last producer has finished.
     pub attempts: u64,
+    /// Uncompressed bytes supplied by callers.
     pub request_bytes: u64,
+    /// Bytes represented by LIT operations before compression.
     pub raw_lit_bytes: u64,
+    /// Encoded LIT frame bytes.
     pub lit_bytes: u64,
+    /// Encoded COPY frame bytes.
     pub copy_bytes: u64,
+    /// OPEN bytes used to ask the inner for a base.
     pub ask_bytes: u64,
+    /// Other upload bytes, including reservation and cancellation frames.
     pub up_control_bytes: u64,
+    /// Bytes of BASE replies.
     pub base_bytes: u64,
+    /// HEADERS, EVENT and CLOSE bytes including apportioned DELTAS framing.
     pub response_bytes: u64,
+    /// Other received control bytes attributed to uploads.
     pub down_control_bytes: u64,
+    /// Uplink bytes sent on a whole-body resend.
     pub resend_bytes: u64,
+    /// Uplink bytes observed when a capacity failure was reported.
     pub before_full_bytes: u64,
 }
 
 /// One contribution per attempt, after its last upload/control producer.
 pub trait Uplink: Send + Sync {
+    /// Record the final relay-hop uplink byte count.
     fn add(&self, bytes: u64);
 }
 
 impl Traffic {
+    /// Total relay-hop upload bytes, counting each frame once.
     pub fn uplink_bytes(&self) -> u64 {
         self.ask_bytes + self.lit_bytes + self.copy_bytes + self.up_control_bytes
     }
 }
 
 impl Stats {
+    /// Snapshot the traffic of all completed attempts on this relay.
     pub fn traffic(&self) -> Traffic {
         *self.traffic.lock().unwrap()
     }
 }
 
+/// Called once when the last metered producer releases the attempt.
 pub type OnFinish = Box<dyn FnOnce(Traffic) + Send + Sync>;
 
 // The h2 body and the cancellation channel can outlive drive(). Publish

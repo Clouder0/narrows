@@ -13,9 +13,8 @@ from statistics import mean
 
 from wire import require
 
-LOCK = Path.home() / "GitRepos/badjack/tools/loadlock"
 HOST = "127.0.0.1"
-SCRATCH = Path("/var/tmp/badjack-narrows-bench" if LOCK.exists() else "/var/tmp")
+SCRATCH = Path(os.environ.get("NARROWS_TEST_DIR", "/var/tmp"))
 
 
 def cpus(spec):
@@ -28,8 +27,6 @@ def cpus(spec):
 
 def placement(options, count):
     allowed = os.sched_getaffinity(0)
-    if LOCK.exists():
-        allowed &= set(cpus(subprocess.check_output([LOCK, "cpus", "load"], text=True).strip()))
     physical = {}
     for cpu in sorted(allowed):
         siblings = cpus(
@@ -132,14 +129,14 @@ def journal(directory, n):
                     break
                 _, tag, length, raw = struct.unpack("<I4sII", header)
                 require(
-                    tag in (b"OL1D", b"OL1V", b"OL1T") and 0 < length <= raw <= 1 << 20,
+                    tag in (b"NR1D", b"NR1V", b"NR1T") and 0 < length <= raw <= 1 << 20,
                     "bad journal record",
                 )
-                if tag == b"OL1T":
+                if tag == b"NR1T":
                     touches += length + 16
                 else:
                     total += length + 16
-                versions += tag == b"OL1V"
+                versions += tag == b"NR1V"
                 f.seek(length, 1)
     require(versions == n, "missing journal versions")
     return total, touches

@@ -1,31 +1,7 @@
+//! Bounded lane delivery and route isolation without process handover.
 use super::*;
-#[tokio::test(start_paused = true)]
-async fn inner_redials_silent_peer_with_bounded_backoff() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bridge = Bridge {
-        volume: [1; 16],
-        routes: Default::default(),
-        budget: Arc::new(Semaphore::new(1 << 20)),
-    };
-    let task = tokio::spawn(dial(
-        listener.local_addr().unwrap(),
-        None,
-        Compression::default(),
-        bridge,
-        1,
-    ));
-    let mut peer = listener.accept().await.unwrap();
-    for ms in [100, 200, 400, 800, 1600, 2000, 2000] {
-        // The peer accepts TCP but never sends an h2 preface.
-        let start = Instant::now();
-        let next = listener.accept().await.unwrap();
-        assert_eq!(start.elapsed(), DEAD + Duration::from_millis(ms));
-        drop(peer);
-        peer = next;
-    }
-    task.abort();
-}
-
+use crate::transport::DEAD;
+use tokio::time::timeout;
 #[tokio::test]
 async fn cancel_at_bridge_capacity_still_terminates_both_routes() {
     let (worker, mut frames) = mpsc::unbounded_channel();
@@ -36,9 +12,9 @@ async fn cancel_at_bridge_capacity_still_terminates_both_routes() {
     };
     bridge.routes.lock().unwrap().current = Some(worker);
     let (tx, mut replies) = mpsc::channel(2);
-    let session = bridge.session(tx.clone(), tx);
-    session.receive(Frame::control(OPEN, 3, &[])).unwrap();
-    session.receive(Frame::control(CANCEL, 3, &[])).unwrap();
+    let binding = bridge.lane_routes(tx.clone(), tx);
+    binding.receive(Frame::control(OPEN, 3, &[])).unwrap();
+    binding.receive(Frame::control(CANCEL, 3, &[])).unwrap();
     for tag in [OPEN, CANCEL, END] {
         assert_eq!(frames.try_recv().unwrap().0.0, tag);
     }
@@ -47,7 +23,7 @@ async fn cancel_at_bridge_capacity_still_terminates_both_routes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_current_worker_load_reaches_both_wan_sessions() {
+async fn only_current_worker_load_reaches_both_lanes() {
     let (mut worker, socket) = UnixStream::pair().unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
     let routes = Arc::new(Mutex::new(Routes {
@@ -65,9 +41,9 @@ async fn only_current_worker_load_reaches_both_wan_sessions() {
     };
     let (a, mut a_rx) = mpsc::channel(2);
     let (b, mut b_rx) = mpsc::channel(2);
-    let _a = bridge.clone().session(a.clone(), a);
-    let _b = bridge.session(b.clone(), b);
-    let task = tokio::spawn(relay(socket, rx, routes.clone(), notice, tx.downgrade()));
+    let _a = bridge.clone().lane_routes(a.clone(), a);
+    let _b = bridge.lane_routes(b.clone(), b);
+    let task = tokio::spawn(pump(socket, rx, routes.clone(), notice, tx.downgrade()));
     send(&mut worker, Frame::control(LOAD, 0, &[1; 12]))
         .await
         .unwrap();
@@ -96,8 +72,8 @@ async fn small_event_burst_fits_the_lane_byte_budget() {
         routes: Default::default(),
         budget: Arc::new(Semaphore::new(1 << 20)),
     };
-    let session = bridge.session(data, control);
-    let lane = &session.lane;
+    let binding = bridge.lane_routes(data, control);
+    let lane = &binding.lane;
     // Hold the WAN consumer until the whole burst has arrived.
     for seq in 0..4096 {
         let mut payload = vec![];
@@ -143,17 +119,17 @@ async fn slow_lane(slots: usize) {
         routes: routes.clone(),
         budget: Arc::new(Semaphore::new(1 << 20)),
     };
-    let task = tokio::spawn(relay(socket, rx, routes.clone(), notice, tx.downgrade()));
+    let task = tokio::spawn(pump(socket, rx, routes.clone(), notice, tx.downgrade()));
     drop(tx);
     let (data, mut stalled) = mpsc::channel(slots);
     let (control, mut priority) = mpsc::channel(4);
-    let a = bridge.clone().session(data, control);
+    let a = bridge.clone().lane_routes(data, control);
     let (data, mut healthy) = mpsc::channel(4);
     let (control, mut load) = mpsc::channel(2);
-    let b = bridge.session(data, control);
+    let b = bridge.lane_routes(data, control);
     let mut frames = Frames::default();
-    for session in [&a, &b] {
-        session.receive(Frame::control(OPEN, 7, &[])).unwrap();
+    for binding in [&a, &b] {
+        binding.receive(Frame::control(OPEN, 7, &[])).unwrap();
     }
     let first = frames.read(&mut worker).await.unwrap().unwrap().1;
     let second = frames.read(&mut worker).await.unwrap().unwrap().1;
@@ -239,70 +215,4 @@ async fn slow_lane(slots: usize) {
     assert!(load.try_recv().is_err());
     let r = routes.lock().unwrap();
     assert!(r.by_local.is_empty() && r.by_remote.is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn drain_deadline_aborts_only_unfinished_uploads() {
-    let gpu = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let target = gpu.local_addr().unwrap();
-    let state = Arc::new(Inner::with_store(vec![target], Store::default()));
-    state
-        .ready
-        .store(true, std::sync::atomic::Ordering::Release);
-    let (mut receiver, mut data, mut control) = crate::test_support::receiver(state.clone(), 8);
-    let (mut client, mut socket) = tokio::io::duplex(4096);
-    let (drain, mut draining) = mpsc::channel(1);
-    let task = tokio::spawn({
-        let state = state.clone();
-        async move { dispatch(&mut receiver, &mut socket, &state, drain).await }
-    });
-    let open = Open {
-        target: target.into(),
-        ..crate::test_support::open(1, b"abc")
-    };
-    send(&mut client, Frame(OPEN, 1, open.encode().unwrap()))
-        .await
-        .unwrap();
-    send(&mut client, Frame::control(BODY, 1, b"\0abc"))
-        .await
-        .unwrap();
-    send(&mut client, Frame::control(HELLO, 0, &[]))
-        .await
-        .unwrap();
-    draining.recv().await.unwrap();
-    tokio::time::advance(Duration::from_millis(4999)).await;
-    assert!(control.try_recv().is_err());
-    assert_eq!(state.writes.len(), 1);
-    tokio::time::advance(Duration::from_millis(1)).await;
-    let Frame(tag, id, _) = control.recv().await.unwrap();
-    assert_eq!((tag, id), (MISS, 1));
-    send(&mut client, Frame::control(END, 1, &[]))
-        .await
-        .unwrap();
-    drop(client);
-    task.await.unwrap().unwrap();
-    assert!(state.writes.is_empty());
-    assert!(state.store.read(1, open.hash).is_none());
-    assert!(data.try_recv().is_err() && control.try_recv().is_err());
-}
-
-#[tokio::test(start_paused = true)]
-async fn maintenance_ticks_without_real_time() {
-    let state = Arc::new(Inner::with_store(vec![], Store::default()));
-    let (drain, mut draining) = mpsc::channel(1);
-    let task = tokio::spawn({
-        let state = state.clone();
-        async move { maintain(&state, &mut draining).await }
-    });
-    tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(59)).await;
-    assert_eq!(state.store.test_sequence(), 0);
-    tokio::time::advance(Duration::from_secs(2)).await;
-    while state.store.test_sequence() == 0 {
-        assert!(!task.is_finished());
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(state.store.test_sequence(), 1);
-    drain.send(()).await.unwrap();
-    task.await.unwrap().unwrap();
 }

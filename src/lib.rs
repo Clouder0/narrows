@@ -1,11 +1,11 @@
-//! Origin-link v7 transports one upstream attempt. Routing,
+//! Narrows v1 transports one upstream attempt. Routing,
 //! metering, identity rewriting and retries belong to the embedding application.
+#![warn(missing_docs)]
 #[macro_use]
 mod logging;
-mod carrier;
-pub mod cli;
 mod dedup;
 mod deltas;
+mod headers;
 mod hints;
 mod inner;
 pub mod ir;
@@ -15,11 +15,18 @@ mod rate;
 pub mod relay;
 mod store;
 mod target;
+mod transport;
 mod upload;
 mod wire;
-pub use carrier::{Compression, Tls, inner_worker, run_inner, serve_inner, serve_outer};
+pub use inner::generation::{InnerConfig, WorkerMode, serve_inner};
+pub use inner::worker::{WorkerConfig, inner_worker};
+pub use outer::server::{OuterConfig, serve_outer};
+pub use transport::{Compression, Tls};
+#[cfg(test)]
+#[path = "../tests/vectors/mod.rs"]
+mod vectors;
 pub use dedup::{Part, fingerprint};
-pub use outer::Settings;
+pub use outer::OuterLimits;
 pub use wire::dump;
 
 use bytes::Bytes;

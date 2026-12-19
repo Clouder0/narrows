@@ -1,5 +1,5 @@
-//! Segment original bytes only. Neither a checkpoint nor a segment match is
-//! proof of equality: the inner gate always checks the edge's whole digest.
+//! Segment request bytes only. Neither a checkpoint nor a segment match is
+//! proof of equality: the inner gate always checks the relay's whole digest.
 use crate::{ensure, invalid};
 use bytes::Buf;
 use std::{collections::HashMap, io, sync::Arc};
@@ -7,6 +7,7 @@ use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
 
 pub type Name = [u8; 32];
 pub type Points = Arc<[u64]>;
+/// Maximum uncompressed request size in bytes.
 pub const MAX_BODY: usize = 256 << 20;
 pub const MAX_LITERAL: usize = 16 * 1024;
 pub const MAX_PARTS: usize = 65536;
@@ -19,9 +20,13 @@ const TAIL_PIECE: usize = 64 * 1024;
 const ASK_THRESHOLD: usize = 64 * 1024;
 const PIECE: usize = 1 << 20;
 
+/// A contiguous request span. Equal fingerprints suggest a COPY candidate.
+/// Only the complete body digest establishes equality.
 #[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
 pub struct Part {
+    /// XXH3 fingerprint of the exact span bytes.
     pub hash: u64,
+    /// Length in bytes. Sum preceding lengths to get the offset.
     pub len: u32,
 }
 
@@ -48,7 +53,7 @@ pub fn point_count(size: usize) -> usize {
 }
 
 // The whole slice is available, so resolve a key's colon in place and
-// hash each completed part directly from the original bytes.
+// hash each completed part directly from the input bytes.
 #[derive(Default)]
 struct Scanner {
     parts: Vec<Part>,
@@ -373,7 +378,7 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub fn full(len: usize) -> Self {
+    pub fn literal(len: usize) -> Self {
         Self {
             base: Base::None,
             ops: vec![Op::Lit(0, len as u32)],
@@ -389,7 +394,7 @@ impl Plan {
     ) -> Self {
         let mut plan = match candidate {
             Some((old, base)) => Self::diff(name, parts, old, &base, selected),
-            None => Self::full(parts.iter().map(|p| p.len as usize).sum()),
+            None => Self::literal(parts.iter().map(|p| p.len as usize).sum()),
         };
         if !selected && plan.lit > ASK_THRESHOLD {
             plan = Self {

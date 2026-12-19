@@ -1,6 +1,8 @@
+//! Rebuild edited uploads against an in-memory base without disk or HTTP.
 use super::*;
 use crate::{dedup::Plan, upload::Upload};
 use proptest::prelude::*;
+use std::collections::HashMap;
 
 fn document(values: &[u8]) -> Bytes {
     let fields = values

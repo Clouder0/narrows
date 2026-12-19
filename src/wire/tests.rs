@@ -1,3 +1,4 @@
+//! Check frame fragmentation and metadata errors without running a transport.
 use super::*;
 #[test]
 fn empty_body_requires_its_digest_and_no_base() {

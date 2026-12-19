@@ -1,0 +1,374 @@
+//! Route each WAN stream to one worker generation. Process startup belongs to generation.
+use crate::{Volume, ensure, invalid, queue::MAX_IN_FLIGHT, transport::Downstream, wire::*};
+use futures_util::{StreamExt, stream::BoxStream};
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    io::AsyncWriteExt,
+    net::UnixStream,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+};
+use tokio_util::sync::CancellationToken;
+pub(super) type Up = mpsc::UnboundedSender<(Frame, Option<OwnedSemaphorePermit>)>;
+type Down = mpsc::Sender<Frame>;
+
+const LANE_BYTES: usize = 32 << 20;
+const FRAME_OVERHEAD: usize = 128;
+// Keep room for small controls even through a burst of large BASE replies.
+const CONTROL_RESERVE: usize = 1 << 20;
+
+pub(crate) fn wan_queues() -> (Down, Down, Downstream) {
+    // Each queued frame pays at least FRAME_OVERHEAD. Even a burst of
+    // tiny events must hit the byte budget before it runs out of slots.
+    let slots = LANE_BYTES / FRAME_OVERHEAD;
+    let (data_tx, data) = mpsc::channel(slots);
+    let (control_tx, control) = mpsc::channel(slots);
+    (data_tx, control_tx, Downstream { control, data })
+}
+
+struct Lane {
+    data: Down,
+    control: Down,
+    credit: Arc<Semaphore>,
+    stop: CancellationToken,
+}
+
+impl Lane {
+    // Never wait for WAN capacity on a worker's shared read loop. After
+    // losing a frame, nothing (especially CLOSE) may overtake that gap.
+    fn deliver(&self, tx: &Down, mut frame: Frame) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+        let cost = frame.len() + FRAME_OVERHEAD;
+        if let Ok(permit) = self.credit.clone().try_acquire_many_owned(cost as u32)
+            && (!matches!(frame.0, EVENT | HEADERS | BASE)
+                || self.credit.available_permits() >= CONTROL_RESERVE)
+        {
+            frame.2 = crate::held_bytes(frame.2, permit);
+            if tx.try_send(frame).is_ok() {
+                return;
+            }
+        }
+        self.stop.cancel();
+    }
+}
+
+struct Route {
+    peer: u64,
+    remote: u64,
+    worker: Up,
+    lane: Arc<Lane>,
+    ended: bool,
+}
+
+impl Route {
+    fn abort(&self, id: u64) {
+        let _ = self.worker.send((Frame::control(CANCEL, id, &[]), None));
+        if !self.ended {
+            // Unblock a waiting upload without providing a valid END.
+            let _ = self.worker.send((Frame::control(END, id, &[1]), None));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Routes {
+    peers: HashMap<u64, Arc<Lane>>,
+    current: Option<Up>,
+    next: u64,
+    by_remote: HashMap<(u64, u64), u64>,
+    by_local: HashMap<u64, Route>,
+}
+
+impl Routes {
+    fn remove(&mut self, id: u64) {
+        if let Some(r) = self.by_local.remove(&id) {
+            self.by_remote.remove(&(r.peer, r.remote));
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Bridge {
+    pub volume: Volume,
+    routes: Arc<Mutex<Routes>>,
+    budget: Arc<Semaphore>,
+}
+
+impl Bridge {
+    pub(super) fn new(volume: Volume) -> Self {
+        Self {
+            volume,
+            routes: Default::default(),
+            budget: Arc::new(Semaphore::new(32 << 20)),
+        }
+    }
+
+    pub(super) fn attach(
+        &self,
+        socket: UnixStream,
+        notice: mpsc::Sender<Notice>,
+        tasks: &mut tokio::task::JoinSet<io::Result<bool>>,
+    ) -> Up {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tasks.spawn(pump(
+            socket,
+            rx,
+            self.routes.clone(),
+            notice,
+            tx.downgrade(),
+        ));
+        tx
+    }
+
+    pub(super) fn activate(&self, worker: Up) {
+        self.routes.lock().unwrap().current = Some(worker);
+    }
+
+    pub(super) fn drain(&self) -> io::Result<Up> {
+        // Serial with OPEN. The marker follows every admitted header, but
+        // may precede its last BODY or END.
+        let mut routes = self.routes.lock().unwrap();
+        let old = routes
+            .current
+            .take()
+            .ok_or_else(|| invalid("no current worker for handover"))?;
+        old.send((Frame::control(HELLO, 0, &[]), None))
+            .map_err(|_| invalid("worker drain channel closed"))?;
+        Ok(old)
+    }
+
+    pub fn lane_routes(self, data: Down, control: Down) -> LaneRoutes {
+        let lane = Arc::new(Lane {
+            data,
+            control,
+            credit: Arc::new(Semaphore::new(LANE_BYTES)),
+            stop: CancellationToken::new(),
+        });
+        let peer = {
+            let mut r = self.routes.lock().unwrap();
+            r.next += 1;
+            let id = r.next;
+            r.peers.insert(id, lane.clone());
+            id
+        };
+        LaneRoutes {
+            peer,
+            bridge: self,
+            lane,
+        }
+    }
+}
+
+pub(super) struct LaneRoutes {
+    peer: u64,
+    bridge: Bridge,
+    lane: Arc<Lane>,
+}
+
+impl Drop for LaneRoutes {
+    fn drop(&mut self) {
+        let mut routes = self.bridge.routes.lock().unwrap();
+        routes.peers.remove(&self.peer);
+        routes.by_local.retain(|&id, r| {
+            if r.peer != self.peer {
+                return true;
+            }
+            r.abort(id);
+            false
+        });
+        routes.by_remote.retain(|&(peer, _), _| peer != self.peer);
+    }
+}
+
+impl LaneRoutes {
+    pub async fn run(self, mut input: BoxStream<'static, io::Result<Frame>>) -> io::Result<()> {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                _ = self.lane.stop.cancelled() => return Err(invalid("WAN lane stopped")),
+                frame = input.next() => frame,
+            };
+            let Some(frame) = frame else { return Ok(()) };
+            let frame = frame?;
+            ensure(
+                frame.1 != 0 && frame.0 != HELLO,
+                "unexpected WAN stream zero or HELLO",
+            )?;
+            self.receive(frame)?;
+        }
+    }
+
+    fn receive(&self, frame: Frame) -> io::Result<()> {
+        let id = frame.1;
+        if let Some(code) = self.route(frame)? {
+            self.lane
+                .deliver(&self.lane.control, Frame(CLOSE, id, vec![code].into()));
+        }
+        Ok(())
+    }
+
+    fn route(&self, Frame(tag, remote, bytes): Frame) -> io::Result<Option<u8>> {
+        if tag == HELLO {
+            return Ok(None);
+        }
+        ensure(
+            matches!(tag, OPEN | BODY | END | CANCEL),
+            "unexpected worker upload tag",
+        )?;
+        let key = (self.peer, remote);
+        let mut routes = self.bridge.routes.lock().unwrap();
+        let id = if tag == OPEN {
+            ensure(
+                !routes.by_remote.contains_key(&key),
+                "duplicate WAN OPEN stream id",
+            )?;
+            if routes.by_local.len() >= MAX_IN_FLIGHT {
+                return Ok(Some(FULL));
+            }
+            routes.next += 1;
+            let id = routes.next;
+            let Some(worker) = routes.current.clone() else {
+                return Ok(Some(RECOVERING));
+            };
+            routes.by_remote.insert(key, id);
+            routes.by_local.insert(
+                id,
+                Route {
+                    peer: self.peer,
+                    remote,
+                    worker,
+                    lane: self.lane.clone(),
+                    ended: false,
+                },
+            );
+            id
+        } else if let Some(&id) = routes.by_remote.get(&key) {
+            id
+        } else {
+            return Ok(None);
+        };
+        // Charge payloads through the socket write, including the frame header.
+        let route = routes.by_local.get_mut(&id).unwrap();
+        let size = if tag == BODY {
+            crate::upload::charge(&bytes)
+        } else {
+            bytes.len()
+        };
+        let Ok(permit) = self
+            .bridge
+            .budget
+            .clone()
+            .try_acquire_many_owned((128 + size) as u32)
+        else {
+            if tag == CANCEL {
+                route.abort(id);
+                routes.remove(id);
+                // The worker's terminal reply can no longer reach outer.
+                return Ok(Some(FAILED));
+            }
+            if tag != OPEN {
+                route.abort(id);
+            }
+            routes.remove(id);
+            return Ok(Some(FULL));
+        };
+        if tag == END {
+            route.ended = true;
+        }
+        route
+            .worker
+            .send((Frame(tag, id, bytes), Some(permit)))
+            .map_err(|_| invalid("worker upload channel closed"))?;
+        Ok(None)
+    }
+}
+
+pub(super) async fn send(
+    socket: &mut (impl tokio::io::AsyncWrite + Unpin),
+    frame: Frame,
+) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(frame.2.len() + 20);
+    frame.write(&mut buf);
+    socket.write_all(&buf).await
+}
+
+pub(super) enum Notice {
+    Aborted,
+    Ready,
+    Released,
+}
+
+async fn pump(
+    socket: UnixStream,
+    mut rx: mpsc::UnboundedReceiver<(Frame, Option<OwnedSemaphorePermit>)>,
+    routes: Arc<Mutex<Routes>>,
+    notice: mpsc::Sender<Notice>,
+    source: mpsc::WeakUnboundedSender<(Frame, Option<OwnedSemaphorePermit>)>,
+) -> io::Result<bool> {
+    let (mut read, mut write) = socket.into_split();
+    let outgoing = async {
+        while let Some((frame, _budget)) = rx.recv().await {
+            send(&mut write, frame).await?;
+        }
+        write.shutdown().await?;
+        Ok(false)
+    };
+    let incoming = async {
+        let mut input = Frames::default();
+        while let Some(Frame(tag, id, bytes)) = input.read(&mut read).await? {
+            if id == 0 {
+                let event = match tag {
+                    LOAD => {
+                        let routes = routes.lock().unwrap();
+                        // Ignore the draining generation. Its final stats
+                        // must never overwrite the new writer's LOAD.
+                        if let Some(worker) = source.upgrade()
+                            && routes
+                                .current
+                                .as_ref()
+                                .is_some_and(|up| up.same_channel(&worker))
+                        {
+                            for peer in routes.peers.values() {
+                                peer.deliver(&peer.control, Frame(LOAD, 0, bytes.clone()));
+                            }
+                        }
+                        continue;
+                    }
+                    HELLO => Notice::Aborted,
+                    MISS => return Ok(true),
+                    READY => Notice::Ready,
+                    CLOSE => Notice::Released,
+                    _ => return Err(invalid("unknown worker notice tag")),
+                };
+                notice
+                    .send(event)
+                    .await
+                    .map_err(|_| invalid("worker notice channel closed"))?;
+                continue;
+            }
+            let mut routes = routes.lock().unwrap();
+            let Some(r) = routes.by_local.get(&id) else {
+                continue;
+            };
+            let tx = if matches!(tag, BASE | MISS | READY | STORED) {
+                &r.lane.control
+            } else {
+                &r.lane.data
+            };
+            r.lane.deliver(tx, Frame(tag, r.remote, bytes));
+            if matches!(tag, BASE | MISS | CLOSE) {
+                routes.remove(id);
+            }
+        }
+        Err(invalid("worker socket closed"))
+    };
+    tokio::select! {biased;r=outgoing=>r,r=incoming=>r}
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,3 +1,4 @@
+//! Check packed EVENT order and encoding before downlink compression.
 use super::*;
 use std::collections::BTreeMap;
 
@@ -6,7 +7,7 @@ fn delta(id: u64, mut seq: u64, value: &[u8]) -> Frame {
 }
 
 #[test]
-fn v7_slot_vectors() {
+fn v1_slot_vectors() {
     // Flush each record separately to preserve order. 8193 advances
     // slot 1, forcing the next 1 to be explicit. 4097 must not alias.
     let wire = [
