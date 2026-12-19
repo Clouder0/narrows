@@ -1,12 +1,13 @@
 //! Keep a single WAN POST alive through exec of the next worker. Drive
 //! actual COPY frames so BASE, MISS, FULL, and silent literal fallbacks
 //! cannot be mistaken for successful hits.
-use axum::{
-    Router,
-    body::{Body, Bytes},
-};
+#[path = "support/server.rs"]
+pub mod test_server;
+use bytes::Bytes;
+use http::Response;
 use http_body_util::BodyExt;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use narrows::Body;
 use rustix::process::{Pid, Signal, kill_process};
 use std::{
     collections::HashMap,
@@ -15,6 +16,7 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
+use test_server::{full, serve, stream};
 use tokio::{net::TcpListener, sync::mpsc};
 use zstd::stream::raw::{Decoder, Operation};
 
@@ -103,14 +105,14 @@ async fn link(
     wan: &TcpListener,
     version: u8,
 ) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<(u8, usize, Bytes)>) {
-    let (stream, addr) = wan.accept().await.unwrap();
+    let (socket, addr) = wan.accept().await.unwrap();
     let (mut client, connection) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(socket))
             .await
             .unwrap();
     tokio::spawn(connection);
     let (tx, mut requests) = mpsc::channel::<Vec<u8>>(64);
-    let body = Body::from_stream(async_stream::stream! {
+    let body = stream(async_stream::stream! {
         while let Some(bytes)=requests.recv().await {
             yield Ok::<_,io::Error>(Bytes::from(bytes));
         }
@@ -171,8 +173,10 @@ async fn rollback_reads_v6_prefix_literals_by_copy_on_v5() {
     let _cleanup = scopeguard::guard(&root, |p| std::fs::remove_dir_all(p).unwrap());
     let gpu = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = gpu.local_addr().unwrap();
-    let app = Router::new().fallback(|body: Bytes| async move { body });
-    tokio::spawn(axum::serve(gpu, app).into_future());
+    serve(
+        gpu,
+        |req| async move { Response::new(full(req.into_body())) },
+    );
     let mut prefix = [0; 1024];
     blake3::Hasher::new().finalize_xof().fill(&mut prefix);
     let body = prefix.repeat(2);
@@ -269,22 +273,22 @@ async fn run(measure: bool) {
     let target = gpu.local_addr().unwrap();
     let release = tokio_util::sync::CancellationToken::new();
     let token = release.clone();
-    let app = Router::new().fallback(move |uri: http::Uri, body: Bytes| {
+    serve(gpu, move |request| {
         let release = token.clone();
         async move {
-            if uri.path() == "/hold" {
+            let (parts, body) = request.into_parts();
+            Response::new(if parts.uri.path() == "/hold" {
                 assert_eq!(&body[..], b"old");
-                Body::from_stream(async_stream::stream! {
+                stream(async_stream::stream! {
                     yield Ok::<_,io::Error>(Bytes::from_static(b"first"));
                     release.cancelled().await;
                     yield Ok::<_,io::Error>(Bytes::from_static(b"last"));
                 })
             } else {
-                Body::from(body)
-            }
+                full(body)
+            })
         }
     });
-    tokio::spawn(axum::serve(gpu, app).into_future());
     let mut launch = if measure {
         let mut cmd = Command::new("taskset");
         cmd.args(["-c", "12,14", env!("CARGO_BIN_EXE_origin-inner")]);

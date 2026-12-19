@@ -1,12 +1,11 @@
-use axum::{
-    Router,
-    body::{Body, Bytes},
-    extract::Request,
-    response::Response,
-};
+#[path = "support/server.rs"]
+pub mod test_server;
+use bytes::Bytes;
+use http::Response;
 use http_body_util::BodyExt;
-use narrows::{Tls, relay, serve_inner, serve_outer};
+use narrows::{Body, Tls, relay, serve_inner, serve_outer};
 use rustls::{RootCertStore, pki_types::PrivatePkcs8KeyDer};
+use test_server::{bytes, full, serve, stream};
 use tokio::net::{TcpListener, TcpStream};
 
 const SSE: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n\
@@ -50,19 +49,15 @@ async fn roundtrip(mtls: bool) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
         let body_ready = release.clone();
-        let app = Router::new().fallback(move |request: Request| {
+        serve(gpu, move |request| {
             let tx = tx.clone();
             let body_ready = body_ready.clone();
             async move {
-                let (parts, body) = request.into_parts();
+                let (parts, data) = request.into_parts();
                 assert!(!parts.headers.contains_key("x-bj-link-tenant"));
                 assert!(parts.headers["authorization"] == "Bearer test");
                 assert!(parts.headers["x-api-key"] == "synthetic");
                 assert_eq!(parts.headers["anthropic-version"], "2023-06-01");
-                let Ok(collected) = body.collect().await else {
-                    return Response::new(Body::empty());
-                };
-                let data = collected.to_bytes();
                 tx.send((parts.uri.to_string(), data.clone())).unwrap();
                 if parts.uri.path() == "/hang" {
                     let data = async_stream::stream! {
@@ -71,17 +66,17 @@ async fn roundtrip(mtls: bool) {
                     };
                     Response::builder()
                         .header("content-type", "text/event-stream")
-                        .body(Body::from_stream(data))
+                        .body(stream(data))
                         .unwrap()
                 } else if parts.uri.path() == "/sse" {
                     Response::builder()
                         .header("content-type", "text/event-stream")
-                        .body(Body::from(data))
+                        .body(full(data))
                         .unwrap()
                 } else if parts.uri.path() == "/stream" {
                     Response::builder()
                         .header("content-type", "text/event-stream; charset=utf-8")
-                        .body(Body::from(SSE))
+                        .body(full(SSE))
                         .unwrap()
                 } else if parts.uri.path() == "/busy" {
                     let body = async_stream::stream! {
@@ -92,7 +87,7 @@ async fn roundtrip(mtls: bool) {
                         .status(503)
                         .header("retry-after", "13")
                         .header("content-type", "application/json")
-                        .body(Body::from_stream(body))
+                        .body(stream(body))
                         .unwrap()
                 } else if parts.uri.path() == "/error" {
                     Response::builder()
@@ -101,14 +96,13 @@ async fn roundtrip(mtls: bool) {
                         .header("content-type", "application/json")
                         .header("x-ratelimit-remaining-requests", "0")
                         .header("request-id", "upstream-id")
-                        .body(Body::from("error"))
+                        .body(full("error"))
                         .unwrap()
                 } else {
-                    Response::new(Body::from(data))
+                    Response::new(full(data))
                 }
             }
         });
-        tokio::spawn(axum::serve(gpu, app).into_future());
         let wan = listener().await;
         let address = wan.local_addr().unwrap();
         // Accept the inner dial before opening the Tokyo side of the forwarder.
@@ -170,7 +164,7 @@ async fn roundtrip(mtls: bool) {
         for id in [12, 13] {
             loop {
                 if let Ok(r) = send(id, "probe", "p".into()).await {
-                    assert_eq!(r.bytes().await.unwrap(), "p");
+                    assert_eq!(bytes(r).await, "p");
                     rx.recv().await.unwrap();
                     break;
                 }
@@ -182,13 +176,13 @@ async fn roundtrip(mtls: bool) {
         let data = Bytes::from(data);
         let r = send(12, "echo?exact=yes", data.clone()).await.unwrap();
         assert_eq!(r.status(), 200);
-        assert_eq!(r.bytes().await.unwrap(), data);
+        assert_eq!(bytes(r).await, data);
         assert_eq!(
             rx.recv().await.unwrap(),
             ("/echo?exact=yes".into(), data.clone())
         );
         let r = send(12, "echo", data.clone()).await.unwrap();
-        assert_eq!(r.bytes().await.unwrap(), data);
+        assert_eq!(bytes(r).await, data);
         assert_eq!(
             client
                 .stats()
@@ -227,12 +221,12 @@ async fn roundtrip(mtls: bool) {
         assert_eq!(error.headers()["content-type"], "application/json");
         assert_eq!(error.headers()["x-ratelimit-remaining-requests"], "0");
         assert_eq!(error.headers()["request-id"], "upstream-id");
-        assert_eq!(error.bytes().await.unwrap(), "error");
-        assert_eq!(stream.unwrap().bytes().await.unwrap(), SSE);
+        assert_eq!(bytes(error).await, "error");
+        assert_eq!(bytes(stream.unwrap()).await, SSE);
         if !mtls {
             for input in stream_corpus() {
                 let response = send(12, "sse", input.clone()).await.unwrap();
-                assert_eq!(response.bytes().await.unwrap(), input);
+                assert_eq!(bytes(response).await, input);
                 rx.recv().await.unwrap();
             }
         }
@@ -242,7 +236,7 @@ async fn roundtrip(mtls: bool) {
         assert_eq!(busy.status(), 503);
         assert_eq!(busy.headers()["retry-after"], "13");
         release.notify_one();
-        assert_eq!(busy.bytes().await.unwrap(), r#"{"error":"busy"}"#);
+        assert_eq!(bytes(busy).await, r#"{"error":"busy"}"#);
         // Drain the two concurrent responses and the busy response.
         for _ in 0..3 {
             rx.recv().await.unwrap();
@@ -258,17 +252,18 @@ async fn roundtrip(mtls: bool) {
         let mut first = send(12, "hang", "a".into()).await.unwrap();
         let mut second = send(opposite, "hang", "b".into()).await.unwrap();
         for response in [&mut first, &mut second] {
-            assert_eq!(response.chunk().await.unwrap().unwrap(), ": first\n\n");
+            let frame = response.frame().await.unwrap().unwrap();
+            assert_eq!(frame.into_data().unwrap(), ": first\n\n");
         }
         assert_eq!(rx.recv().await.unwrap().1, "a");
         assert_eq!(rx.recv().await.unwrap().1, "b");
         active.abort();
         tokio::select! {
-            r=first.chunk()=>assert!(r.is_err()),
-            r=second.chunk()=>assert!(r.is_err())
+            r=first.frame()=>assert!(r.unwrap().is_err()),
+            r=second.frame()=>assert!(r.unwrap().is_err())
         }
         let next = send(12, "echo", "live".into()).await.unwrap();
-        assert_eq!(next.bytes().await.unwrap(), "live");
+        assert_eq!(bytes(next).await, "live");
         // The surviving lane is usable. Neither released request was replayed.
         assert_eq!(rx.recv().await.unwrap().1, "live");
         assert!(rx.try_recv().is_err());

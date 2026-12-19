@@ -1,7 +1,7 @@
 //! In-process gateway relay. Only the final scatter/gather bytes participate
 //! in dedup. One mTLS connection per tunnel, across all gateway runtimes.
 use crate::{
-    Tls,
+    Body, Tls,
     carrier::{self, PATH, RESPONSE_BATCH, UPLOAD},
     dedup::{Base, Name, Parts, Plan, Points, read_parts},
     ensure,
@@ -9,10 +9,10 @@ use crate::{
     index::{Volume, now},
     invalid, ir,
     queue::{MAX_IN_FLIGHT, UPLOAD_BLOCK},
+    stream_body,
     upload::{self, Upload},
     wire::*,
 };
-use axum::body::Body;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{HeaderMap, Request};
@@ -179,7 +179,7 @@ impl UploadState {
     }
 }
 
-type Reply = Result<reqwest::Response, Error>;
+type Reply = Result<http::Response<Body>, Error>;
 type Head = Result<http::Response<mpsc::UnboundedReceiver<Delivery>>, Error>;
 struct Delivery(Frame, OwnedSemaphorePermit, OwnedSemaphorePermit);
 struct Route {
@@ -349,14 +349,14 @@ impl Shared {
                 .map_err(|_| invalid())?;
             let driver = scopeguard::guard(tokio::spawn(driver), |d| d.abort());
             let (control, mut rx) = mpsc::channel::<(Bytes, StreamMeter)>(MAX_IN_FLIGHT);
-            let body = Body::from_stream(crate::io_stream(async_stream::try_stream! {
+            let body = stream_body(async_stream::try_stream! {
                 yield Frame::control(HELLO,0,RELAY).bytes();
                 while let Some((bytes,meter))=rx.recv().await{
                     meter.control(bytes.len(),false);
                     drop(meter);
                     yield bytes
                 }
-            }));
+            });
             let request = Request::post(format!("https://{addr}{PATH}"))
                 .body(body)
                 .map_err(|_| invalid())?;
@@ -572,7 +572,7 @@ impl Relay {
             }
         });
         let response = rx.await.map_err(|_| Error::Disconnected)??;
-        Ok(response.map(|rx| restore(rx, guard)).into())
+        Ok(response.map(|rx| restore(rx, guard)))
     }
 }
 
@@ -717,7 +717,7 @@ fn reserve_body(
     cancel: CancellationToken,
     stop: CancellationToken,
 ) -> Body {
-    Body::from_stream(crate::io_stream(async_stream::try_stream! {
+    stream_body(async_stream::try_stream! {
         let id = reserve.1;
         meter.control(reserve.len(),false);
         yield reserve.bytes();
@@ -728,9 +728,9 @@ fn reserve_body(
         }).await.map_err(|_| invalid())?;
         let mut body = upload_body(meter, id, result?, permit, cancel, Some(stop)).into_data_stream();
         while let Some(bytes) = body.next().await {
-            yield bytes.map_err(|_|invalid())?;
+            yield bytes?;
         }
-    }))
+    })
 }
 
 fn upload_body(
@@ -741,7 +741,7 @@ fn upload_body(
     token: CancellationToken,
     stop: Option<CancellationToken>,
 ) -> Body {
-    Body::from_stream(crate::io_stream(async_stream::try_stream! {
+    stream_body(async_stream::try_stream! {
         let _permit=permit;
         let stopped = || stop.as_ref().is_some_and(CancellationToken::is_cancelled);
         if stopped() {return}
@@ -769,7 +769,7 @@ fn upload_body(
             meter.block(&block);
             yield block.bytes
         }
-    }))
+    })
 }
 
 async fn drive(
@@ -954,11 +954,8 @@ async fn drive(
     }
 }
 
-fn restore(
-    mut rx: mpsc::UnboundedReceiver<Delivery>,
-    guard: tokio_util::sync::DropGuard,
-) -> reqwest::Body {
-    let stream = async_stream::try_stream! {
+fn restore(mut rx: mpsc::UnboundedReceiver<Delivery>, guard: tokio_util::sync::DropGuard) -> Body {
+    stream_body(async_stream::try_stream! {
         let _cancel=guard;
         let mut decoder=ir::Decoder::default();
         let mut buf=vec![];
@@ -976,14 +973,13 @@ fn restore(
             decoder.decode(&payload,&mut buf)?;
             if buf.len()>=RESPONSE_BATCH||rx.is_empty(){yield Bytes::from(std::mem::take(&mut buf));}
         }
-    };
-    reqwest::Body::wrap_stream(crate::io_stream(stream))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dedup::write_parts;
+    use crate::{dedup::write_parts, test_server::bytes};
     use bytes::Buf;
     use http::Response;
     use hyper::service::service_fn;
@@ -1034,7 +1030,7 @@ mod tests {
                             }
                         }
                         let _ = tx.send(received).await;
-                        Ok::<_, Infallible>(Response::new(Body::empty()))
+                        Ok::<_, Infallible>(Response::new(Body::default()))
                     }
                 });
                 let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -1146,11 +1142,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = listener.local_addr().unwrap();
         let (seen, mut requests) = mpsc::unbounded_channel();
-        let app = axum::Router::new().fallback(move |body: Bytes| async move {
-            seen.send(body).unwrap();
-            "ok"
+        crate::test_server::serve(listener, move |request| async move {
+            seen.send(request.into_body()).unwrap();
+            http::Response::new(crate::test_server::full("ok"))
         });
-        tokio::spawn(axum::serve(listener, app).into_future());
         let (tx, mut replies) = mpsc::channel(16);
         let mut inner = Receiver::new(Arc::new(Inner::new(vec![target])), tx.clone(), tx);
         let mut peer = Peer::new().await;
@@ -1209,7 +1204,7 @@ mod tests {
                 missed = true;
             }
             assert_eq!(missed, turn == 1);
-            assert_eq!(task.await.unwrap().unwrap().bytes().await.unwrap(), "ok");
+            assert_eq!(bytes(task.await.unwrap().unwrap()).await, "ok");
             assert_eq!(requests.recv().await.unwrap(), peer.data);
             assert!(requests.try_recv().is_err());
             let after = peer.relay.stats().traffic();
@@ -1438,7 +1433,7 @@ mod tests {
         assert_eq!(large.await.unwrap().unwrap_err(), Error::Full);
         peer.headers(id);
         peer.reply(CLOSE, id, vec![OK]);
-        small.await.unwrap().unwrap().bytes().await.unwrap();
+        bytes(small.await.unwrap().unwrap()).await;
 
         let t = peer.relay.stats().traffic();
         assert_eq!(t.attempts, 2);
@@ -1519,7 +1514,7 @@ mod tests {
             assert_eq!(reply.status(), code);
             peer.reply(EVENT, id, vec![0, 0, b'x']);
             peer.reply(CLOSE, id, vec![OK]);
-            assert_eq!(reply.bytes().await.unwrap(), "x");
+            assert_eq!(bytes(reply).await, "x");
             let t = peer.relay.stats().traffic();
             assert_eq!(t.attempts, i as u64 + 1);
             assert_eq!(t.response_bytes, t.attempts * (5 + 6 + 4));
@@ -1639,7 +1634,7 @@ mod tests {
         );
         peer.reply(STORED, id, open.hash.to_vec());
         peer.reply(CLOSE, id, vec![OK]);
-        response.bytes().await.unwrap();
+        bytes(response).await;
         for tenant in [1, 2] {
             let task = peer.attempt(tenant, hold.clone());
             let (id, open, _) = peer.next().await;
@@ -1681,7 +1676,8 @@ mod tests {
                 peer.reply(MISS, id, Bytes::new());
                 peer.reply(EVENT, id, vec![0, 0, b'x']);
                 let mut response = task.await.unwrap().unwrap();
-                assert_eq!(response.chunk().await.unwrap().unwrap().as_ref(), b"x");
+                let frame = response.frame().await.unwrap().unwrap();
+                assert_eq!(frame.into_data().unwrap().as_ref(), b"x");
                 assert_eq!(pool.available_permits(), cost, "{order:?} saved={saved}");
                 assert_eq!(peer.relay.stats().misses.load(Relaxed), 0);
                 for tenant in [1, 2] {
@@ -1692,7 +1688,7 @@ mod tests {
                     assert_eq!(next.await.unwrap().unwrap_err(), Error::Full);
                 }
                 peer.reply(CLOSE, id, vec![OK]);
-                response.bytes().await.unwrap();
+                bytes(response).await;
             }
         }
     }
@@ -1711,7 +1707,7 @@ mod tests {
             peer.reply(STORED, id, open.hash.to_vec());
             peer.headers(id);
             peer.reply(CLOSE, id, vec![OK]);
-            task.await.unwrap().unwrap().bytes().await.unwrap();
+            bytes(task.await.unwrap().unwrap()).await;
             assert_eq!(peer.relay.stats().hint_evictions.load(Relaxed), expected);
         }
     }
@@ -1741,10 +1737,11 @@ mod tests {
         peer.headers(second);
         let mut fast = task.await.unwrap().unwrap();
         peer.reply(EVENT, second, vec![0, 0, 1]);
-        assert_eq!(fast.chunk().await.unwrap().unwrap().as_ref(), [1]);
+        let frame = fast.frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap().as_ref(), [1]);
         peer.reply(EVENT, second, vec![2, 0, 3]);
         peer.reply(CLOSE, second, vec![OK]);
-        assert!(fast.chunk().await.is_err());
-        assert!(slow.bytes().await.is_err());
+        assert!(fast.frame().await.unwrap().is_err());
+        assert!(slow.collect().await.is_err());
     }
 }

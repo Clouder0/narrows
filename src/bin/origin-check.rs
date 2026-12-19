@@ -4,7 +4,16 @@
 //! in for a gateway: it sends one synthetic conversation that grows every
 //! turn, so turns after the first go out as COPY, and compares each answer
 //! with what it sent. Synthetic bytes only, on a tenant id no customer has.
-use axum::{Router, body::Bytes, extract::Request};
+#[path = "common/listener.rs"]
+mod listener;
+use bytes::Bytes;
+use http::{Request, Response};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder,
+};
 use narrows::{Tls, cli, relay};
 use std::{
     sync::{Arc, atomic::Ordering::Relaxed},
@@ -43,14 +52,23 @@ fn digest(body: &[u8]) -> String {
 async fn gpu(listen: &str) -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     println!("{}", listener.local_addr()?);
-    let answer = |req: Request| async move {
-        match axum::body::to_bytes(req.into_body(), 256 << 20).await {
-            Ok(body) => digest(&body),
-            Err(_) => "incomplete".into(),
-        }
-    };
-    axum::serve(listener, Router::new().fallback(answer)).await?;
-    Ok(())
+    loop {
+        let socket = listener::accept(&listener).await;
+        tokio::spawn(async move {
+            let answer = service_fn(|req: Request<Incoming>| async move {
+                let text = match Limited::new(req.into_body(), 256 << 20).collect().await {
+                    Ok(body) => digest(&body.to_bytes()),
+                    Err(_) => "incomplete".into(),
+                };
+                Response::builder()
+                    .header("content-type", "text/plain; charset=utf-8")
+                    .body(Full::new(Bytes::from(text)))
+            });
+            let _ = Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(socket), answer)
+                .await;
+        });
+    }
 }
 
 async fn relay(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
@@ -104,7 +122,7 @@ async fn relay(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
         let outcome = match relay.send(attempt, Arc::new(())).await {
             Ok(response) => {
                 let status = response.status();
-                match response.bytes().await {
+                match response.collect().await.map(|body| body.to_bytes()) {
                     Ok(answer) if status == 200 && answer == digest(&body).as_bytes() => {
                         answered += 1;
                         let now = Instant::now();

@@ -1,14 +1,14 @@
 mod generation;
 use crate::{
-    FLUSH, ensure,
+    Body, FLUSH, ensure,
     index::Volume,
     inner::{Inner, Receiver},
-    invalid, io_stream,
+    invalid,
     outer::{Outer, Session, Settings},
     queue::{MAX_IN_FLIGHT, TEST_SMALL_QUEUES},
+    stream_body,
     wire::*,
 };
-use axum::body::Body;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
 pub use generation::{inner_worker, run_inner};
@@ -233,7 +233,7 @@ impl Downstream {
 }
 
 fn downstream(mut rx: Downstream, config: Compression, volume: Option<Volume>) -> Body {
-    Body::from_stream(io_stream(async_stream::try_stream! {
+    stream_body(async_stream::try_stream! {
         let mut z=config.encoder()?;
         let mut pack=crate::deltas::Pack::default();
         let mut batch=Vec::new();
@@ -258,7 +258,7 @@ fn downstream(mut rx: Downstream, config: Compression, volume: Option<Volume>) -
             batch.clear();
             yield z.compress(&buf)?;
         }
-    }))
+    })
 }
 
 trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -573,7 +573,7 @@ async fn request(
         }
         UPLOAD => {
             outer.upload(&session, upstream(req.into_body())).await?;
-            Ok(Response::new(Body::empty()))
+            Ok(Response::new(Body::default()))
         }
         _ => Err(invalid()),
     }
@@ -828,7 +828,7 @@ mod tests {
                         // FULL is the barrier following the connection-wide alert.
                         tx.send(Frame::control(STALL, 0, &[])).await.unwrap();
                         tx.send(Frame::full(id)).await.unwrap();
-                        Body::empty()
+                        Body::default()
                     };
                     Ok::<_, io::Error>(Response::new(body))
                 }
@@ -872,12 +872,12 @@ mod tests {
                 let service = service_fn(|req: Request<Incoming>| async move {
                     if req.uri().path() == "/hold" {
                         let stream = futures_util::stream::pending::<io::Result<Bytes>>();
-                        Ok::<_, std::convert::Infallible>(Response::new(Body::from_stream(stream)))
+                        Ok::<_, std::convert::Infallible>(Response::new(stream_body(stream)))
                     } else {
                         Ok(Response::builder()
                             .status(503)
                             .header("retry-after", "1")
-                            .body(Body::empty())
+                            .body(Body::default())
                             .unwrap())
                     }
                 });
@@ -894,14 +894,14 @@ mod tests {
             let mut held = vec![];
             for _ in 0..1100 {
                 let request = Request::post("http://edge/hold")
-                    .body(Body::empty())
+                    .body(Body::default())
                     .unwrap();
                 let response = tx.send_request(request).await.unwrap();
                 assert_eq!(response.status(), 200);
                 held.push(response);
             }
             let request = Request::post("http://edge/full")
-                .body(Body::empty())
+                .body(Body::default())
                 .unwrap();
             let reply = tx.send_request(request).await.unwrap();
             assert_eq!(reply.status(), 503);

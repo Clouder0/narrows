@@ -1,13 +1,16 @@
 //! Exercise the published CLI and its per-request traffic counters over real
 //! sockets. All upstream data, keys and TLS identities are local fixtures.
-use axum::{
-    Router,
-    body::{Body, Bytes},
-    extract::Request,
-    response::Response,
+#[path = "support/server.rs"]
+pub mod test_server;
+use bytes::Bytes;
+use http::{Request, Response, Version, request::Builder};
+use http_body_util::BodyExt;
+use hyper::{
+    body::Incoming,
+    client::conn::{http1, http2},
 };
-use narrows::{Settings, Tls, serve_inner, serve_outer};
-use reqwest::{Client, Version};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use narrows::{Body, Settings, Tls, serve_inner, serve_outer};
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -17,8 +20,9 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use test_server::{bytes, full, serve, stream};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{Notify, mpsc},
     time::timeout,
 };
@@ -55,11 +59,10 @@ impl Fixture {
         let target = http.local_addr().unwrap();
         let cancelled = Arc::new(Notify::new());
         let stopped = cancelled.clone();
-        let app = Router::new().fallback(move |request: Request| {
+        serve(http, move |request| {
             let stopped = stopped.clone();
             async move {
-                let (parts, body) = request.into_parts();
-                let data = axum::body::to_bytes(body, 8 << 20).await.unwrap();
+                let (parts, data) = request.into_parts();
                 assert_eq!(parts.headers["host"], target.to_string());
                 assert!(!parts.headers.contains_key("x-remove"));
                 assert!(!parts.headers.contains_key("x-also-remove"));
@@ -74,14 +77,14 @@ impl Fixture {
                     "/v1/messages" => MESSAGES,
                     "/v1/responses" => RESPONSES,
                     "/v1/hang" => {
-                        let stream = async_stream::stream! {
+                        let chunks = async_stream::stream! {
                             let _guard = scopeguard::guard(stopped, |n| n.notify_one());
                             yield Ok::<_,std::io::Error>(Bytes::from_static(b": first\n\n"));
                             std::future::pending::<()>().await;
                         };
                         return reply
                             .header("content-type", "text/event-stream")
-                            .body(Body::from_stream(stream))
+                            .body(stream(chunks))
                             .unwrap();
                     }
                     "/v1/error" => {
@@ -96,7 +99,7 @@ impl Fixture {
                         assert_eq!(parts.headers["x-api-key"], "another-private-fixture");
                         assert_eq!(parts.headers["x-bj-link-test"], "end-to-end");
                         return reply
-                            .body(Body::from(format!(
+                            .body(full(format!(
                                 "{} {} {}",
                                 parts.method,
                                 parts.uri,
@@ -104,7 +107,7 @@ impl Fixture {
                             )))
                             .unwrap();
                     }
-                    _ => return reply.body(Body::from(data)).unwrap(),
+                    _ => return reply.body(full(data)).unwrap(),
                 };
                 let mime = if matches!(path, "/v1/json" | "/v1/error") {
                     "application/json"
@@ -113,11 +116,10 @@ impl Fixture {
                 };
                 reply
                     .header("content-type", mime)
-                    .body(Body::from(content))
+                    .body(full(content))
                     .unwrap()
             }
         });
-        tokio::spawn(axum::serve(http, app).into_future());
         let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let pem = dir.join("cert.pem");
         let key = dir.join("key.pem");
@@ -235,17 +237,13 @@ impl RelayProcess {
         line
     }
 
-    async fn ready(&mut self, client: &Client) {
+    async fn ready(&mut self) {
         loop {
-            let response = client
-                .post(format!("{}/v1/echo", self.url))
-                .bearer_auth("probe")
-                .body("probe")
-                .send()
-                .await
-                .unwrap();
+            let request = Request::post(format!("{}/v1/echo", self.url))
+                .header("authorization", "Bearer probe");
+            let response = send(request, full("probe")).await;
             let status = response.status();
-            let data = response.bytes().await.unwrap();
+            let data = bytes(response).await;
             self.log().await;
             if status == 200 {
                 assert_eq!(data, "probe");
@@ -256,16 +254,11 @@ impl RelayProcess {
         }
     }
 
-    async fn echo(&mut self, client: &Client, body: &str, key: &str) -> String {
-        let reply = client
-            .post(format!("{}/v1/echo", self.url))
-            .header("x-api-key", key)
-            .body(body.to_owned())
-            .send()
-            .await
-            .unwrap();
+    async fn echo(&mut self, body: &str, key: &str) -> String {
+        let request = Request::post(format!("{}/v1/echo", self.url)).header("x-api-key", key);
+        let reply = send(request, full(body.to_owned())).await;
         assert_eq!(reply.status(), 200);
-        assert_eq!(reply.bytes().await.unwrap(), body);
+        assert_eq!(bytes(reply).await, body);
         self.log().await
     }
 }
@@ -278,8 +271,24 @@ fn counter(log: &str, name: &str) -> u64 {
         .unwrap()
 }
 
-fn client() -> Client {
-    Client::builder().no_proxy().build().unwrap()
+async fn send(request: Builder, body: Body) -> Response<Incoming> {
+    let mut request = request.body(body).unwrap();
+    let authority = request.uri().authority().unwrap().clone();
+    let io = TokioIo::new(TcpStream::connect(authority.as_str()).await.unwrap());
+    if request.version() == Version::HTTP_2 {
+        let (mut client, connection) = http2::handshake(TokioExecutor::new(), io).await.unwrap();
+        tokio::spawn(connection);
+        client.send_request(request).await.unwrap()
+    } else {
+        request
+            .headers_mut()
+            .entry("host")
+            .or_insert_with(|| authority.as_str().parse().unwrap());
+        *request.uri_mut() = request.uri().path_and_query().unwrap().clone().into();
+        let (mut client, connection) = http1::handshake(io).await.unwrap();
+        tokio::spawn(connection);
+        client.send_request(request).await.unwrap()
+    }
 }
 
 #[tokio::test]
@@ -287,49 +296,40 @@ async fn transparent_http_and_disconnect() {
     timeout(Duration::from_secs(20), async {
         let f = Fixture::start().await;
         let mut relay = f.relay("one", f.outer, "");
-        let client = client();
-        relay.ready(&client).await;
-        for path in ["chat/completions", "messages", "responses", "json", "error"] {
-            let request = |base: &str| {
-                client
-                    .post(format!("{base}/v1/{path}"))
-                    .bearer_auth("private-fixture")
-                    .body("private-fixture")
-                    .send()
-            };
-            let direct = request(&format!("http://{}", f.target)).await.unwrap();
-            let through = request(&relay.url).await.unwrap();
-            assert_eq!(through.status(), direct.status());
-            for name in [
-                "content-type",
-                "retry-after",
-                "set-cookie",
-                "content-length",
-            ] {
-                assert!(
-                    through
-                        .headers()
-                        .get_all(name)
-                        .iter()
-                        .eq(direct.headers().get_all(name))
-                );
+        relay.ready().await;
+        for version in [Version::HTTP_11, Version::HTTP_2] {
+            for path in ["chat/completions", "messages", "responses", "json", "error"] {
+                let request = |base: &str, version| {
+                    let post = Request::post(format!("{base}/v1/{path}"))
+                        .version(version)
+                        .header("authorization", "Bearer private-fixture");
+                    send(post, full("private-fixture"))
+                };
+                let direct = request(&format!("http://{}", f.target), Version::HTTP_11).await;
+                let through = request(&relay.url, version).await;
+                assert_eq!(through.version(), version);
+                assert_eq!(through.status(), direct.status());
+                for name in [
+                    "content-type",
+                    "retry-after",
+                    "set-cookie",
+                    "content-length",
+                ] {
+                    assert!(
+                        through
+                            .headers()
+                            .get_all(name)
+                            .iter()
+                            .eq(direct.headers().get_all(name))
+                    );
+                }
+                assert!(!through.headers().contains_key("x-local"));
+                assert_eq!(bytes(through).await, bytes(direct).await);
+                assert!(relay.log().await.contains("outcome=LIT"));
             }
-            assert!(!through.headers().contains_key("x-local"));
-            assert_eq!(
-                through.bytes().await.unwrap(),
-                direct.bytes().await.unwrap()
-            );
-            assert!(relay.log().await.contains("outcome=LIT"));
-        }
-        let h2 = Client::builder()
-            .no_proxy()
-            .http2_prior_knowledge()
-            .build()
-            .unwrap();
-        for (c, version) in [(&client, Version::HTTP_11), (&h2, Version::HTTP_2)] {
-            let mut request = c
-                .get(format!("{}/v1/inspect?a=%2F+b&b=2", relay.url))
-                .bearer_auth("private-fixture")
+            let mut request = Request::get(format!("{}/v1/inspect?a=%2F+b&b=2", relay.url))
+                .version(version)
+                .header("authorization", "Bearer private-fixture")
                 .header("x-api-key", "another-private-fixture")
                 .header("x-bj-link-test", "end-to-end");
             if version == Version::HTTP_11 {
@@ -339,22 +339,16 @@ async fn transparent_http_and_disconnect() {
                     .header("x-remove", "private-fixture")
                     .header("x-also-remove", "private-fixture");
             }
-            let response = request.send().await.unwrap();
+            let response = send(request, Body::default()).await;
             assert_eq!(response.version(), version);
-            assert_eq!(
-                response.bytes().await.unwrap(),
-                "GET /v1/inspect?a=%2F+b&b=2 0"
-            );
+            assert_eq!(bytes(response).await, "GET /v1/inspect?a=%2F+b&b=2 0");
             relay.log().await;
         }
-        let mut reply = client
-            .post(format!("{}/v1/hang", relay.url))
-            .bearer_auth("private-fixture")
-            .body("x")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(reply.chunk().await.unwrap().unwrap(), ": first\n\n");
+        let request = Request::post(format!("{}/v1/hang", relay.url))
+            .header("authorization", "Bearer private-fixture");
+        let mut reply = send(request, full("x")).await;
+        let first = reply.frame().await.unwrap().unwrap();
+        assert_eq!(first.into_data().unwrap(), ": first\n\n");
         drop(reply);
         f.cancelled.notified().await;
         relay.log().await;
@@ -368,36 +362,31 @@ async fn growing_conversation_across_relays_and_tenants() {
     timeout(Duration::from_secs(20), async {
         let f = Fixture::start().await;
         let mut a = f.relay("a", f.outer, "");
-        let c = client();
-        a.ready(&c).await;
+        a.ready().await;
         let mut text = vec![0; 200_000];
         blake3::Hasher::new().finalize_xof().fill(&mut text);
         let text: String = text.iter().map(|b| (b'a' + b % 26) as char).collect();
         let first = format!(r#"{{"messages":["{text}"]}}"#);
         let second = format!(r#"{{"messages":["{text}","another"]}}"#);
         let third = format!(r#"{{"messages":["{text}","another","third"]}}"#);
-        let initial = a.echo(&c, &first, "private-fixture").await;
-        let full = counter(&initial, "up=");
-        assert!(full > 100_000 && counter(&initial, "copy=") == 0);
-        let next = a.echo(&c, &second, "private-fixture").await;
+        let initial = a.echo(&first, "private-fixture").await;
+        let initial_up = counter(&initial, "up=");
+        assert!(initial_up > 100_000 && counter(&initial, "copy=") == 0);
+        let next = a.echo(&second, "private-fixture").await;
         assert!(
             next.contains("outcome=COPY")
                 && counter(&next, "copy=") > 0
-                && counter(&next, "up=") < full / 20
+                && counter(&next, "up=") < initial_up / 20
         );
         let mut b = f.relay("b", f.outer, "");
         // Wait only for the mTLS connection. The very first admitted request
         // on B must ask the inner for a base that was stored through A.
         let remote = loop {
-            let response = c
-                .post(format!("{}/v1/echo", b.url))
-                .header("x-api-key", "private-fixture")
-                .body(third.clone())
-                .send()
-                .await
-                .unwrap();
+            let request =
+                Request::post(format!("{}/v1/echo", b.url)).header("x-api-key", "private-fixture");
+            let response = send(request, full(third.clone())).await;
             let status = response.status();
-            let data = response.bytes().await.unwrap();
+            let data = bytes(response).await;
             let log = b.log().await;
             if status == 200 {
                 assert_eq!(data, third);
@@ -408,9 +397,9 @@ async fn growing_conversation_across_relays_and_tenants() {
         assert!(
             remote.contains("outcome=BASE")
                 && counter(&remote, "copy=") > 0
-                && counter(&remote, "up=") < full / 20
+                && counter(&remote, "up=") < initial_up / 20
         );
-        let isolated = b.echo(&c, &third, "second-private-fixture").await;
+        let isolated = b.echo(&third, "second-private-fixture").await;
         assert_eq!(counter(&isolated, "copy="), 0);
         assert!(counter(&isolated, "lit=") > 100_000);
     })
@@ -423,51 +412,42 @@ async fn local_errors_and_outer_refusal() {
     timeout(Duration::from_secs(20), async {
         let f = Fixture::start().await;
         let mut relay = f.relay("full", f.outer, "retry_after = 17");
-        let client = client();
-        relay.ready(&client).await;
+        relay.ready().await;
         let url = format!("{}/v1/echo", relay.url);
-        let post = || client.post(&url).bearer_auth("private-fixture");
+        let post = || Request::post(&url).header("authorization", "Bearer private-fixture");
         // At the configured 1% large upload share the 120 second deadline
         // cannot accommodate 5 MB, even though it would compress easily.
-        let full = post().body(vec![42; 5_000_000]).send().await.unwrap();
-        assert_eq!(full.status(), 503);
-        assert_eq!(full.headers()["retry-after"], "17");
+        let refused = send(post(), full(vec![42; 5_000_000])).await;
+        assert_eq!(refused.status(), 503);
+        assert_eq!(refused.headers()["retry-after"], "17");
         let log = relay.log().await;
         assert!(log.contains("outcome=FULL") && counter(&log, "up=") > 0);
-        let large = reqwest::Body::wrap_stream(futures_util::stream::iter([
+        let large = stream(futures_util::stream::iter([
             Ok::<_, std::io::Error>(Bytes::from(vec![42; 3_000_000])),
             Ok(Bytes::from(vec![42; 3_000_001])),
         ]));
-        assert_eq!(post().body(large).send().await.unwrap().status(), 413);
-        assert_eq!(client.post(&url).send().await.unwrap().status(), 401);
+        assert_eq!(send(post(), large).await.status(), 413);
         assert_eq!(
-            client
-                .get(&url)
-                .header("connection", "upgrade")
-                .header("upgrade", "WebSocket")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            426
+            send(Request::post(&url), Body::default()).await.status(),
+            401
         );
+        let upgrade = Request::get(&url)
+            .header("connection", "upgrade")
+            .header("upgrade", "WebSocket");
+        assert_eq!(send(upgrade, Body::default()).await.status(), 426);
         assert_eq!(
-            post()
-                .header("host", "other.invalid")
-                .send()
+            send(post().header("host", "other.invalid"), Body::default())
                 .await
-                .unwrap()
                 .status(),
             404
         );
         let down = listener().await;
         let mut offline = f.relay("down", down.local_addr().unwrap(), "allow_anonymous = true");
-        let r = client
-            .post(format!("{}/v1/echo", offline.url))
-            .body("private-fixture")
-            .send()
-            .await
-            .unwrap();
+        let r = send(
+            Request::post(format!("{}/v1/echo", offline.url)),
+            full("private-fixture"),
+        )
+        .await;
         assert_eq!(r.status(), 503);
         assert_eq!(r.headers()["retry-after"], "5");
         assert!(offline.log().await.contains("outcome=DOWN"));

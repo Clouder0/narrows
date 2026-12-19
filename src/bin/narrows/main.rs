@@ -1,6 +1,7 @@
 //! Standalone HTTP entry point. One route, one link attempt, no direct dial.
 mod config;
-use axum::body::Body;
+#[path = "../common/listener.rs"]
+mod listener;
 use bytes::Bytes;
 use config::Config;
 use futures_util::StreamExt;
@@ -18,7 +19,7 @@ use hyper_util::{
     server::conn::auto::Builder,
 };
 use narrows::{
-    Tls,
+    Body, Tls,
     relay::{self, Attempt, Budget, Relay, Traffic},
 };
 use std::{
@@ -88,12 +89,12 @@ impl Proxy {
         }))
     }
 
-    async fn serve(self: &Arc<Self>, mut listener: TcpListener) {
+    async fn serve(self: &Arc<Self>, listener: TcpListener) {
         // Bound live sockets as well as the bodies retained across uploads.
         let sockets = Arc::new(Semaphore::new(self.config.memory_mib * 4));
         loop {
             let slot = sockets.clone().acquire_owned().await.unwrap();
-            let (socket, _) = axum::serve::Listener::accept(&mut listener).await;
+            let socket = listener::accept(&listener).await;
             let proxy = self.clone();
             tokio::spawn(async move {
                 let _slot = slot;
@@ -174,20 +175,16 @@ impl Proxy {
             _ => return log.lock().unwrap().busy("DOWN", config.retry_after),
         };
         log.lock().unwrap().head(reply.status(), None);
-        let mut response = Response::new(Body::empty());
-        *response.status_mut() = reply.status();
-        *response.headers_mut() = reply.headers().clone();
-        let mut stream = reply.bytes_stream();
-        *response.body_mut() = Body::from_stream(async_stream::stream! {
-            while let Some(item) = stream.next().await {
+        reply.map(|body| {
+            let stream = body.into_data_stream().map(move |item| {
                 match &item {
                     Ok(bytes) => log.lock().unwrap().output += bytes.len(),
                     Err(_) => log.lock().unwrap().outcome = Some("DOWN"),
                 }
-                yield item;
-            }
-        });
-        response
+                item.map(hyper::body::Frame::data)
+            });
+            Body::new(http_body_util::StreamBody::new(stream))
+        })
     }
 
     async fn read(
@@ -273,7 +270,7 @@ impl Access {
         self.head(status, Some("REJECT"));
         Response::builder()
             .status(status)
-            .body(Body::empty())
+            .body(Body::default())
             .unwrap()
     }
     fn busy(&mut self, outcome: &'static str, retry: u32) -> Response<Body> {
@@ -281,7 +278,7 @@ impl Access {
         Response::builder()
             .status(self.status)
             .header(RETRY_AFTER, retry)
-            .body(Body::empty())
+            .body(Body::default())
             .unwrap()
     }
 }

@@ -111,14 +111,10 @@ async fn verify(root: &Path, seq: u64) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = listener.local_addr().unwrap();
     let (seen, mut requests) = mpsc::channel(2);
-    let app = axum::Router::new().fallback(move |input: Bytes| {
-        let seen = seen.clone();
-        async move {
-            seen.send(input).await.unwrap();
-            "ok"
-        }
+    let server = crate::test_server::serve(listener, move |request| async move {
+        seen.send(request.into_body()).await.unwrap();
+        http::Response::new(crate::test_server::full("ok"))
     });
-    let server = tokio::spawn(axum::serve(listener, app).into_future());
     let inner = Arc::new(Inner::with_store(vec![target], store));
     inner
         .ready

@@ -1,9 +1,10 @@
 use crate::{
+    Body,
     dedup::{Base, MAX_LITERAL, Op},
     store::Store,
+    stream_body,
 };
-use crate::{ensure, invalid, io_stream, ir, queue::MAX_IN_FLIGHT, relay, wire::*};
-use axum::body::Body;
+use crate::{ensure, invalid, ir, queue::MAX_IN_FLIGHT, relay, wire::*};
 use bytes::Bytes;
 use http::Request;
 use http_body_util::BodyExt;
@@ -688,16 +689,16 @@ async fn http1(
         .await
         .map_err(|_| invalid())?;
     let body = if open.size == 0 {
-        Body::empty()
+        Body::default()
     } else {
-        Body::from_stream(io_stream(async_stream::try_stream! {
+        stream_body(async_stream::try_stream! {
             let mut left=open.size;
             while let Some(bytes)=rx.recv().await{
                 left-=bytes.len();
                 yield bytes;
             }
             ensure(left==0)?;
-        }))
+        })
     };
     let mut request = Request::builder()
         .method(open.method)
@@ -1114,19 +1115,16 @@ mod lookup {
     use crate::upload::digest_body;
     #[tokio::test]
     async fn receiver_streams_a_multi_chunk_copy_and_commits_the_verified_result() {
-        use axum::{Router, routing::post};
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = listener.local_addr().unwrap();
         let (seen, mut requests) = mpsc::channel(1);
-        let app = Router::new().route(
-            "/",
-            post(move |body: Bytes| async move {
-                seen.send(body).await.unwrap();
-                "ok"
-            }),
-        );
-        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let server = crate::test_server::serve(listener, move |request| async move {
+            assert_eq!(request.method(), http::Method::POST);
+            assert_eq!(request.uri().path(), "/");
+            seen.send(request.into_body()).await.unwrap();
+            http::Response::new(crate::test_server::full("ok"))
+        });
         let mut body = vec![0; 90000];
         blake3::Hasher::new().finalize_xof().fill(&mut body);
         let (hash, points) = digest_body(&body);

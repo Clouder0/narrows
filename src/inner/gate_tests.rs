@@ -9,19 +9,17 @@ use tokio::{
     sync::oneshot,
 };
 
-// The extractor must receive the entire Content-Length before the handler runs.
+// The server must receive the entire Content-Length before the handler runs.
 async fn upstream() -> (SocketAddr, mpsc::UnboundedReceiver<Bytes>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
-    let app = axum::Router::new().route(
-        "/v1/messages",
-        axum::routing::post(move |body: Bytes| async move {
-            tx.send(body).unwrap();
-            "ok"
-        }),
-    );
-    tokio::spawn(axum::serve(listener, app).into_future());
+    crate::test_server::serve(listener, move |request| async move {
+        assert_eq!(request.method(), http::Method::POST);
+        assert_eq!(request.uri().path(), "/v1/messages");
+        tx.send(request.into_body()).unwrap();
+        http::Response::new(crate::test_server::full("ok"))
+    });
     (addr, rx)
 }
 

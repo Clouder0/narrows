@@ -93,9 +93,9 @@ pub(super) async fn capture() -> Capture {
     read(&mut control, &mut commands, 5).await;
     assert_eq!(commands, [1, 0, 2, 7, 3]);
     let (tx, mut rx) = mpsc::channel::<Bytes>(8);
-    ack.send(Body::from_stream(io_stream(async_stream::try_stream! {
+    ack.send(crate::test_server::stream(async_stream::try_stream! {
         while let Some(bytes) = rx.recv().await {yield bytes;}
-    })))
+    }))
     .unwrap();
     let mut z = zstd::stream::write::Encoder::new(vec![], 3).unwrap();
     let mut send = |bytes: &[u8]| {
@@ -140,7 +140,7 @@ pub(super) async fn capture() -> Capture {
             let ask = req.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(ask[..2], [2, id - 1]);
             uploads.push(ask.to_vec());
-            ack.send(Body::empty()).unwrap();
+            ack.send(Body::default()).unwrap();
             if id == 2 {
                 send(&[7, 1, 0]); // Empty store.
             } else {
@@ -181,9 +181,10 @@ pub(super) async fn capture() -> Capture {
         } else {
             reply.extend_from_slice(&[11, id, 1, 0]);
             send(&reply);
-            assert!(task.await.unwrap().bytes().await.unwrap().is_empty());
+            let body = task.await.unwrap().collect().await.unwrap();
+            assert!(body.to_bytes().is_empty());
         }
-        ack.send(Body::empty()).unwrap();
+        ack.send(Body::default()).unwrap();
     }
     server.abort();
     golden("relay-control", &commands);
