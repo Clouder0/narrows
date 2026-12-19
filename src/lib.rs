@@ -1,11 +1,12 @@
 //! Origin-link v7 transports one upstream attempt. Routing,
 //! metering, identity rewriting and retries belong to the embedding application.
+#[macro_use]
+mod logging;
 mod carrier;
 pub mod cli;
 mod dedup;
 mod deltas;
 mod hints;
-mod index;
 mod inner;
 pub mod ir;
 mod outer;
@@ -29,11 +30,48 @@ use std::time::Duration;
 const FLUSH: Duration = Duration::from_millis(2);
 const RATE: usize = 30_000_000 / 8;
 
-fn invalid() -> io::Error {
-    io::ErrorKind::InvalidData.into()
+const MAX_UPLOAD_TIME: Duration = Duration::from_secs(120);
+const RETENTION_SECS: u64 = 3600;
+
+fn is_fresh(used: u64, time: u64) -> bool {
+    time.saturating_sub(used) < RETENTION_SECS
 }
-fn ensure(ok: bool) -> io::Result<()> {
-    if ok { Ok(()) } else { Err(invalid()) }
+
+type Volume = [u8; 16];
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+// Never interpolate peer input into errors that may reach stderr.
+fn invalid(context: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, context)
+}
+fn ensure(ok: bool, context: &'static str) -> io::Result<()> {
+    if ok { Ok(()) } else { Err(invalid(context)) }
+}
+
+// Keep the charge until the last clone or slice releases the backing data.
+// The caller decides what to charge and when to take the permit.
+fn held_bytes<D: AsRef<[u8]> + Send + 'static, G: Send + 'static>(data: D, guard: G) -> Bytes {
+    struct Held<D, G> {
+        data: D,
+        _guard: G,
+    }
+
+    impl<D: AsRef<[u8]>, G> AsRef<[u8]> for Held<D, G> {
+        fn as_ref(&self) -> &[u8] {
+            self.data.as_ref()
+        }
+    }
+
+    Bytes::from_owner(Held {
+        data,
+        _guard: guard,
+    })
 }
 
 /// Streaming relay response. Dropping the body cancels an unfinished attempt.
@@ -44,8 +82,5 @@ fn stream_body(stream: impl Stream<Item = io::Result<Bytes>> + Send + Sync + 'st
 }
 
 #[cfg(test)]
-#[path = "../tests/support/server.rs"]
-mod test_server;
-
-#[cfg(test)]
-mod replay;
+#[path = "../tests/support/unit.rs"]
+mod test_support;

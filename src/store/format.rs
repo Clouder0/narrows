@@ -13,7 +13,10 @@ pub(super) const TOUCH: u32 = u32::from_le_bytes(*b"OL1T");
 pub(super) const CRC: Crc<u32, crc::Table<16>> = Crc::<u32, crc::Table<16>>::new(&CRC_32_ISCSI);
 
 pub(super) fn frame(tag: u32, raw: &[u8]) -> io::Result<Vec<u8>> {
-    ensure(!raw.is_empty() && raw.len() <= WINDOW)?;
+    ensure(
+        !raw.is_empty() && raw.len() <= WINDOW,
+        "invalid log payload size",
+    )?;
     let mut out = vec![0; HEADER];
     let packed = if tag == DATA {
         out.resize(HEADER + zstd::zstd_safe::compress_bound(raw.len()), 0);
@@ -38,7 +41,7 @@ pub(super) fn frame(tag: u32, raw: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn header(mut data: &[u8]) -> io::Result<(u32, usize, usize)> {
-    ensure(data.len() >= HEADER)?;
+    ensure(data.len() >= HEADER, "truncated log header")?;
     data.advance(4);
     let tag = data.get_u32_le();
     let len = data.get_u32_le() as usize;
@@ -49,13 +52,17 @@ pub(super) fn header(mut data: &[u8]) -> io::Result<(u32, usize, usize)> {
             && len <= raw
             && raw <= WINDOW
             && (len == raw || tag == DATA),
+        "invalid log frame tag or lengths",
     )?;
     Ok((tag, len, raw))
 }
 
 pub(super) fn check(data: &[u8]) -> io::Result<(u32, usize)> {
     let (tag, len, raw) = header(data)?;
-    ensure(len + HEADER == data.len() && CRC.checksum(&data[4..]) == (&data[..4]).get_u32_le())?;
+    ensure(
+        len + HEADER == data.len() && CRC.checksum(&data[4..]) == (&data[..4]).get_u32_le(),
+        "log frame length or checksum mismatch",
+    )?;
     Ok((tag, raw))
 }
 
@@ -133,7 +140,7 @@ pub(super) fn touch((tenant, name): Key, time: u64) -> Vec<u8> {
     buf
 }
 pub(super) fn read_touch(data: &mut &[u8]) -> io::Result<(Key, u64)> {
-    ensure(data.len() >= 48)?;
+    ensure(data.len() >= 48, "truncated log key or timestamp")?;
     let tenant = data.get_i64_le();
     let mut name = [0; 32];
     data.copy_to_slice(&mut name);
@@ -149,7 +156,7 @@ impl Version {
                 buf.extend_from_slice(&name);
             }
             Base::None => buf.push(0),
-            Base::Ask => return Err(invalid()),
+            Base::Ask => return Err(invalid("unresolved base in VERSION")),
         }
         if let Some(m) = self.moved {
             buf[52] |= if m.retired { 0xc0 } else { 0x80 };
@@ -169,9 +176,9 @@ impl Version {
 
     pub fn decode(mut data: &[u8]) -> io::Result<Self> {
         let (key, time) = read_touch(&mut data)?;
-        ensure(data.len() >= 5)?;
+        ensure(data.len() >= 5, "truncated VERSION size or flags")?;
         let size = data.get_u32_le() as usize;
-        ensure((1..=MAX_BODY).contains(&size))?;
+        ensure((1..=MAX_BODY).contains(&size), "invalid VERSION size")?;
         let flags = data.get_u8();
         let base = match flags & 0x3f {
             0 => Base::None,
@@ -184,7 +191,7 @@ impl Version {
                     selected: false,
                 }
             }
-            _ => return Err(invalid()),
+            _ => return Err(invalid("invalid VERSION base")),
         };
         let moved = match flags >> 6 {
             0 => None,
@@ -192,12 +199,15 @@ impl Version {
                 order: data.get_u64_le(),
                 retired: flags & 0x40 != 0,
             }),
-            _ => return Err(invalid()),
+            _ => return Err(invalid("invalid VERSION relocation")),
         };
         let n = point_count(size);
-        ensure(data.len() >= 8 * n)?;
+        ensure(data.len() >= 8 * n, "truncated VERSION checkpoints")?;
         let points = (0..n).map(|_| data.get_u64_le()).collect();
-        ensure(data.len().is_multiple_of(24) && data.len() / 24 <= MAX_SPANS)?;
+        ensure(
+            data.len().is_multiple_of(24) && data.len() / 24 <= MAX_SPANS,
+            "invalid VERSION span table length",
+        )?;
         let mut spans = Vec::with_capacity(data.len() / 24);
         let mut total = 0usize;
         while !data.is_empty() {
@@ -205,7 +215,10 @@ impl Version {
             let raw = data.get_u32_le();
             let start = data.get_u32_le();
             let len = data.get_u32_le();
-            ensure(raw as usize <= WINDOW && len != 0 && start as u64 + len as u64 <= raw as u64)?;
+            ensure(
+                raw as usize <= WINDOW && len != 0 && start as u64 + len as u64 <= raw as u64,
+                "invalid VERSION span range",
+            )?;
             spans.push(Span {
                 addr,
                 raw,
@@ -214,7 +227,7 @@ impl Version {
             });
             total += len as usize;
         }
-        ensure(total == size)?;
+        ensure(total == size, "VERSION spans disagree with size")?;
         Ok(Self {
             moved,
             key,

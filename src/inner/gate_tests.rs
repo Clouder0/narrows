@@ -2,7 +2,7 @@
 //! Synchronize at N-2 on the wire, then try to release the final bytes.
 //! Drain each socket to EOF so an erroneous late write cannot pass by luck.
 use super::*;
-use crate::upload::digest_body;
+
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -14,11 +14,11 @@ async fn upstream() -> (SocketAddr, mpsc::UnboundedReceiver<Bytes>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
-    crate::test_server::serve(listener, move |request| async move {
+    crate::test_support::server::serve(listener, move |request| async move {
         assert_eq!(request.method(), http::Method::POST);
         assert_eq!(request.uri().path(), "/v1/messages");
         tx.send(request.into_body()).unwrap();
-        http::Response::new(crate::test_server::full("ok"))
+        http::Response::new(crate::test_support::server::full("ok"))
     });
     (addr, rx)
 }
@@ -195,22 +195,12 @@ async fn wrong_name_or_untrusted_ca_fails_before_http() {
             inner.upstream.tls = tls;
         }
         let mut open = Open {
-            method: http::Method::POST,
-            tenant: 1,
-            session: None,
             target: format!("https://localhost:{port}").parse().unwrap(),
-            path: "/".parse().unwrap(),
-            size: 1,
-            hash: *blake3::hash(b"a").as_bytes(),
-            points: Default::default(),
-            base: Base::None,
-            headers: Default::default(),
+            ..crate::test_support::open(1, b"a")
         };
         open.headers
             .insert("authorization", "Bearer synthetic".parse().unwrap());
-        let (tx, mut data) = mpsc::channel(8);
-        let (control, _replies) = mpsc::channel(8);
-        let mut receiver = Receiver::new(Arc::new(inner), tx, control);
+        let (mut receiver, mut data, _replies) = crate::test_support::receiver(Arc::new(inner), 8);
         for f in [
             Frame(OPEN, 1, open.encode().unwrap()),
             Frame::control(BODY, 1, b"\0a"),
@@ -234,18 +224,10 @@ async fn exercise(case: Case, https: bool) {
     let target = listener.local_addr().unwrap();
     let body = format!(r#"{{"field":"{}","n":0}}"#, "s".repeat(48000)).into_bytes();
     let n = body.len();
-    let (hash, points) = digest_body(&body);
     let mut open = Open {
-        method: http::Method::POST,
-        tenant: 2,
-        session: None,
         target: target.into(),
         path: "/v1/messages".parse().unwrap(),
-        size: n,
-        hash,
-        points,
-        base: Base::None,
-        headers: Default::default(),
+        ..crate::test_support::open(2, &body)
     };
     let mut inner = Inner::new(if https { vec![] } else { vec![target] });
     let tls = https.then(|| {
@@ -281,9 +263,7 @@ async fn exercise(case: Case, https: bool) {
         selected: true,
         replace: false,
     };
-    let (tx, mut data) = mpsc::channel(8);
-    let (control, mut replies) = mpsc::channel(8);
-    let mut receiver = Receiver::new(inner, tx, control);
+    let (mut receiver, mut data, mut replies) = crate::test_support::receiver(inner, 8);
     let id = 12;
     receiver
         .receive(Frame(OPEN, id, open.encode().unwrap()))
@@ -390,20 +370,12 @@ async fn exercise(case: Case, https: bool) {
 async fn recovering_and_busy_readers_refuse_immediately() {
     let target = "127.0.0.1:0".parse().unwrap();
     let inner = Arc::new(Inner::with_store(vec![target], Store::default()));
-    let (tx, mut data) = mpsc::channel(8);
-    let (control, mut replies) = mpsc::channel(8);
-    let mut receiver = Receiver::new(inner.clone(), tx, control);
+    let (mut receiver, mut data, mut replies) = crate::test_support::receiver(inner.clone(), 8);
     let open = Open {
-        method: http::Method::POST,
-        tenant: 2,
-        session: None,
         target: target.into(),
         path: "/v1/messages".parse().unwrap(),
-        size: 1,
-        hash: *blake3::hash(b"a").as_bytes(),
-        points: Default::default(),
         base: Base::Ask,
-        headers: Default::default(),
+        ..crate::test_support::open(2, b"a")
     };
     let _all = inner.readers.clone().try_acquire_many_owned(32).unwrap();
     for id in 1..=2 {
@@ -440,27 +412,17 @@ async fn failed_append_still_delivers_and_does_not_retire_the_base() {
     let (target, mut requests) = upstream().await;
     let inner = Arc::new(Inner::new(vec![target]));
     let body = format!(r#"{{"field":"{}"}}"#, "x".repeat(5000)).into_bytes();
-    let (hash, points) = digest_body(&body);
     let mut open = Open {
-        method: http::Method::POST,
-        tenant: 2,
-        session: None,
         target: target.into(),
         path: "/v1/messages".parse().unwrap(),
-        size: body.len(),
-        hash,
-        points,
-        base: Base::None,
-        headers: Default::default(),
+        ..crate::test_support::open(2, &body)
     };
     let mut w = inner.store.begin(&open).unwrap().unwrap();
     w.append(&body);
     let stored = w.commit();
     assert_eq!(stored.as_ref(), open.hash);
     crate::store::fail_writes(&inner.store);
-    let (tx, mut data) = mpsc::channel(8);
-    let (control, mut replies) = mpsc::channel(8);
-    let mut receiver = Receiver::new(inner.clone(), tx, control);
+    let (mut receiver, mut data, mut replies) = crate::test_support::receiver(inner.clone(), 8);
     let expected = [body.as_slice(), b" "].concat();
     open.base = Base::Named {
         name: open.hash,
@@ -553,16 +515,9 @@ async fn writer_stalls_use_the_connected_address_or_tls_and_the_configured_limit
 async fn plain_http_reports_connection_and_local_budget() {
     let (addr, mut requests) = upstream().await;
     let open = Open {
-        method: http::Method::POST,
-        tenant: 1,
-        session: None,
         target: format!("http://localhost:{}", addr.port()).parse().unwrap(),
         path: "/v1/messages".parse().unwrap(),
-        size: 2,
-        hash: *blake3::hash(b"{}").as_bytes(),
-        points: Default::default(),
-        base: Base::None,
-        headers: Default::default(),
+        ..crate::test_support::open(1, b"{}")
     };
     let (tx, rx) = mpsc::channel(1);
     let (out, _data) = mpsc::channel(8);

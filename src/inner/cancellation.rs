@@ -1,0 +1,92 @@
+use super::*;
+#[tokio::test(start_paused = true)]
+async fn load_reports_actual_queue_and_readers_every_100ms() {
+    let inner = Arc::new(Inner::new(vec![]));
+    let (tx, _data) = mpsc::channel(1);
+    let (control, mut replies) = mpsc::channel(1);
+    let receiver = Receiver::new(inner.clone(), tx, control.clone());
+    let readers = inner.readers.try_acquire_many(3).unwrap();
+    let bytes = inner.uploads.try_acquire_many(101).unwrap();
+    let backlog = receiver.queued.try_acquire_many(203).unwrap();
+    let mut held = Some((readers, bytes, backlog));
+    let task = tokio::spawn(receiver.load_reports(control));
+    let start = tokio::time::Instant::now();
+    for (ms, expected) in [(100, [203u32, (15 << 20) + 101, 3]), (200, [0, 0, 0])] {
+        let Frame(tag, id, payload) = replies.recv().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(ms));
+        assert_eq!((tag, id), (LOAD, 0));
+        assert_eq!(payload, expected.map(u32::to_be_bytes).concat());
+        drop(held.take());
+    }
+
+    task.abort();
+}
+#[tokio::test(start_paused = true)]
+async fn gpu_failure_is_not_congestion() {
+    let (tx, rx) = mpsc::channel(1);
+    handoff(&tx, Bytes::new()).await.unwrap();
+    assert_eq!(handoff(&tx, Bytes::new()).await, Err(FULL));
+    drop(rx);
+    assert_eq!(handoff(&tx, Bytes::new()).await, Err(FAILED));
+}
+#[tokio::test]
+async fn aborted_tail_cannot_commit_even_if_all_literals_arrived() {
+    let target = "127.0.0.1:0".parse().unwrap();
+    let inner = Arc::new(Inner::new(vec![target]));
+    let (mut receiver, _data, mut replies) = crate::test_support::receiver(inner, 8);
+    let open = Open {
+        target: target.into(),
+        path: "/v1/messages".parse().unwrap(),
+        ..crate::test_support::open(12, b"abc")
+    };
+    for frame in [
+        Frame(OPEN, 1, open.encode().unwrap()),
+        Frame::control(CANCEL, 1, &[]),
+        Frame::control(BODY, 1, b"\0abc"),
+        Frame::control(END, 1, &[1]),
+    ] {
+        receiver.receive(frame).await.unwrap();
+    }
+    assert_eq!(replies.recv().await.unwrap().0, MISS);
+    assert!(receiver.inner.store.read(open.tenant, open.hash).is_none());
+    assert!(receiver.uploads.is_empty());
+    assert_eq!(receiver.inner.readers.available_permits(), 32);
+    assert_eq!(receiver.inner.uploads.available_permits(), 32 << 20);
+}
+#[tokio::test]
+async fn cancel_before_release_drains_and_verifies_but_never_sends_the_last_byte() {
+    let target: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let inner = Arc::new(Inner::new(vec![target]));
+    let (mut receiver, mut data, mut replies) = crate::test_support::receiver(inner, 8);
+    let open = Open {
+        target: target.into(),
+        path: "/v1/messages".parse().unwrap(),
+        ..crate::test_support::open(12, b"abc")
+    };
+    receiver
+        .receive(Frame(OPEN, 1, open.encode().unwrap()))
+        .await
+        .unwrap();
+    receiver
+        .receive(Frame::control(BODY, 1, b"\0a"))
+        .await
+        .unwrap();
+    receiver
+        .receive(Frame::control(CANCEL, 1, &[]))
+        .await
+        .unwrap();
+    receiver
+        .receive(Frame::control(BODY, 1, b"\0bc"))
+        .await
+        .unwrap();
+    receiver.receive(Frame::control(END, 1, &[])).await.unwrap();
+    let Frame(tag, id, name) = replies.recv().await.unwrap();
+    assert_eq!((tag, id, name.as_ref()), (STORED, 1, &open.hash[..]));
+    assert_eq!(
+        receiver.inner.store.read(open.tenant, open.hash).unwrap(),
+        b"abc"
+    );
+    let Frame(tag, id, code) = data.recv().await.unwrap();
+    assert_eq!((tag, id, code.as_ref()), (CLOSE, 1, &[FAILED][..]));
+    assert!(replies.try_recv().is_err() && data.try_recv().is_err());
+}

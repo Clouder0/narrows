@@ -6,14 +6,14 @@ pub(super) fn load(file: &File, addr: Address, expected: u32) -> io::Result<Vec<
     let mut buf = vec![0; addr.bytes as usize];
     file.read_exact_at(&mut buf, addr.offset as u64)?;
     let (tag, raw) = check(&buf)?;
-    ensure(tag == expected)?;
+    ensure(tag == expected, "unexpected log frame tag")?;
     if raw + HEADER == buf.len() {
         buf.copy_within(HEADER.., 0);
         buf.truncate(raw);
         Ok(buf)
     } else {
         let bytes = zstd::bulk::decompress(&buf[HEADER..], raw)?;
-        ensure(bytes.len() == raw)?;
+        ensure(bytes.len() == raw, "invalid DATA decompressed length")?;
         Ok(bytes)
     }
 }
@@ -68,10 +68,13 @@ impl Cache {
         if !hit {
             *bytes = load(&*file()?, s.addr, DATA)?;
         }
-        ensure(bytes.len() == s.raw as usize)?;
+        ensure(
+            bytes.len() == s.raw as usize,
+            "DATA length differs from span",
+        )?;
         bytes
             .get(s.start as usize..(s.start + s.len) as usize)
-            .ok_or_else(invalid)
+            .ok_or_else(|| invalid("span outside DATA"))
     }
 }
 
@@ -107,7 +110,10 @@ impl Reader {
         len: u32,
         mut emit: impl FnMut(Span, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        ensure(len > 0 && at as u64 + len as u64 <= self.version.size as u64)?;
+        ensure(
+            len > 0 && at as u64 + len as u64 <= self.version.size as u64,
+            "COPY outside base",
+        )?;
         let mut i = self.offsets.partition_point(|&start| start <= at) - 1;
         let mut pos = at;
         while pos < at + len {
@@ -141,7 +147,10 @@ impl Reader {
             parts.update(data);
             Ok(())
         })?;
-        ensure(hash.finalize().as_bytes() == &self.version.key.1)?;
+        ensure(
+            hash.finalize().as_bytes() == &self.version.key.1,
+            "stored body digest mismatch",
+        )?;
         Ok(parts.finish())
     }
 }

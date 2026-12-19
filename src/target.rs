@@ -18,10 +18,12 @@ impl Target {
         let (scheme, default) = match scheme {
             "http" => (Scheme::HTTP, 80),
             "https" => (Scheme::HTTPS, 443),
-            _ => return Err(invalid()),
+            _ => return Err(invalid("unsupported target scheme")),
         };
-        let authority: Authority = raw.parse().map_err(|_| invalid())?;
-        ensure(!raw.contains('@'))?;
+        let authority: Authority = raw
+            .parse()
+            .map_err(|_| invalid("invalid target authority"))?;
+        ensure(!raw.contains('@'), "target contains userinfo")?;
         let host = authority.host();
         let port = if raw == host {
             default
@@ -29,17 +31,28 @@ impl Target {
             let port = raw
                 .strip_prefix(host)
                 .and_then(|s| s.strip_prefix(':'))
-                .ok_or_else(invalid)?;
-            ensure(port.bytes().all(|b| b.is_ascii_digit()))?;
-            port.parse::<u16>().map_err(|_| invalid())?
+                .ok_or_else(|| invalid("invalid target port separator"))?;
+            ensure(
+                port.bytes().all(|b| b.is_ascii_digit()),
+                "non-numeric target port",
+            )?;
+            port.parse::<u16>()
+                .map_err(|_| invalid("invalid target port"))?
         };
         // Preserve the numeric interface scope of legacy IPv6 sockets.
         // Use this same address for the allowlist and the actual dial.
         let socket = if host.starts_with('[') {
-            ensure(scheme == Scheme::HTTP || !host.contains('%'))?;
-            Some(format!("{host}:{port}").parse().map_err(|_| invalid())?)
+            ensure(
+                scheme == Scheme::HTTP || !host.contains('%'),
+                "scoped HTTPS address",
+            )?;
+            Some(
+                format!("{host}:{port}")
+                    .parse()
+                    .map_err(|_| invalid("invalid target IPv6 address"))?,
+            )
         } else {
-            ServerName::try_from(host).map_err(|_| invalid())?;
+            ServerName::try_from(host).map_err(|_| invalid("invalid target host"))?;
             host.parse().ok().map(|ip| SocketAddr::new(ip, port))
         };
         Ok(Self {
@@ -86,7 +99,7 @@ impl FromStr for Target {
             None => value
                 .parse::<SocketAddr>()
                 .map(Self::from)
-                .map_err(|_| invalid()),
+                .map_err(|_| invalid("invalid target socket address")),
         }
     }
 }
@@ -127,46 +140,4 @@ pub fn target(base: &str) -> Option<Destination> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn channels_keep_the_authority_separate_from_the_path() {
-        for (path, host, port, tls) in [
-            ("http://gpu.internal:30000", "gpu.internal", 30000, false),
-            ("http://localhost", "localhost", 80, false),
-            ("https://api.example", "api.example", 443, true),
-            ("https://[::1]:8443", "::1", 8443, true),
-        ] {
-            let dest = target(&format!("{path}/prefix")).unwrap();
-            let t = &dest.target;
-            assert_eq!((t.host(), t.port(), t.https()), (host, port, tls));
-            assert_eq!(t.to_string().parse::<Target>().unwrap(), *t);
-            assert_eq!(
-                dest.path("/v1/chat/completions?q=x").unwrap(),
-                "/prefix/v1/chat/completions?q=x"
-            );
-        }
-        let old = target("http://[fe80::1%3]:80").unwrap();
-        let wire: Target = old.target.to_string().parse().unwrap();
-        assert_eq!(wire.socket(), Some("[fe80::1%3]:80".parse().unwrap()));
-
-        for bad in [
-            "api.example:443",
-            "https://api.example:65536",
-            "https://api.example:",
-            "https://api.example:xyz",
-            "https://user@api.example",
-            "https://u:p@api.example",
-            "https://api.example%2fother",
-            "https://[::1]wrong:44",
-            "https://[not-ip]",
-            "https:///api.example",
-            "ftp://api.example",
-            "https://api.example?x=y",
-            "https://:443",
-        ] {
-            assert!(target(bad).is_none(), "{bad}");
-        }
-    }
-}
+mod tests;

@@ -1,7 +1,6 @@
 //! Exercise the published CLI and its per-request traffic counters over real
 //! sockets. All upstream data, keys and TLS identities are local fixtures.
-#[path = "support/server.rs"]
-pub mod test_server;
+pub mod support;
 use bytes::Bytes;
 use http::{Request, Response, Version, request::Builder};
 use http_body_util::BodyExt;
@@ -15,14 +14,14 @@ use std::{
     fs,
     io::{BufRead, BufReader},
     net::SocketAddr,
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    path::Path,
+    process::{Command, Stdio},
     sync::Arc,
     time::Duration,
 };
-use test_server::{bytes, full, serve, stream};
+use support::server::{bytes, full, serve, stream};
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     sync::{Notify, mpsc},
     time::timeout,
 };
@@ -31,30 +30,18 @@ const CHAT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\nd
 const MESSAGES: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"one\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"two\"}}\n\n";
 const RESPONSES: &str = "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":9,\"delta\":\"a\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":10,\"delta\":\"b\"}\n\n";
 
-async fn listener() -> TcpListener {
-    TcpListener::bind("127.0.0.1:0").await.unwrap()
-}
+use support::listener;
 
 struct Fixture {
-    dir: PathBuf,
+    dir: support::Temp,
     target: SocketAddr,
     outer: SocketAddr,
     cancelled: Arc<Notify>,
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.dir).unwrap();
-    }
-}
-
 impl Fixture {
     async fn start() -> Self {
-        let dir = PathBuf::from(
-            std::env::var_os("BADJACK_TEST_DIR").unwrap_or_else(|| "/var/tmp".into()),
-        )
-        .join(format!("narrows-relay-{:032x}", rand::random::<u128>()));
-        fs::create_dir(&dir).unwrap();
+        let dir = support::Temp::create();
         let http = listener().await;
         let target = http.local_addr().unwrap();
         let cancelled = Arc::new(Notify::new());
@@ -121,8 +108,8 @@ impl Fixture {
             }
         });
         let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-        let pem = dir.join("cert.pem");
-        let key = dir.join("key.pem");
+        let pem = dir.0.join("cert.pem");
+        let key = dir.0.join("key.pem");
         fs::write(&pem, identity.cert.pem()).unwrap();
         fs::write(&key, identity.signing_key.serialize_pem()).unwrap();
         let cert = pem.to_str().unwrap();
@@ -130,7 +117,7 @@ impl Fixture {
         let public = listener().await;
         let outer = public.local_addr().unwrap();
         let wan = listener().await;
-        let store = dir.join("store");
+        let store = dir.0.join("store");
         fs::create_dir(&store).unwrap();
         tokio::spawn(serve_inner(
             wan.local_addr().unwrap(),
@@ -158,7 +145,7 @@ impl Fixture {
     }
 
     fn relay(&self, name: &str, outer: SocketAddr, extra: &str) -> RelayProcess {
-        let path = self.dir.join(format!("{name}.toml"));
+        let path = self.dir.0.join(format!("{name}.toml"));
         fs::write(
             &path,
             format!(
@@ -186,27 +173,20 @@ target = "http://{}"
 }
 
 struct RelayProcess {
-    child: Child,
+    child: support::Process,
     url: String,
     logs: mpsc::UnboundedReceiver<String>,
 }
-impl Drop for RelayProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        self.child.wait().unwrap();
-    }
-}
 impl RelayProcess {
     fn new(path: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_narrows"))
-            .args(["relay", "--config"])
-            .arg(path)
-            .current_dir(path.parent().unwrap())
-            .env("TOKIO_WORKER_THREADS", "2")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = support::spawn(
+            Command::new(env!("CARGO_BIN_EXE_narrows"))
+                .args(["relay", "--config"])
+                .arg(path)
+                .current_dir(path.parent().unwrap())
+                .env("TOKIO_WORKER_THREADS", "2")
+                .stdout(Stdio::piped()),
+        );
         let (tx, logs) = mpsc::unbounded_channel();
         let stderr = child.stderr.take().unwrap();
         std::thread::spawn(move || {

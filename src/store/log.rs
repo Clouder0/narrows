@@ -44,8 +44,6 @@ pub(super) struct Log {
     read_only: bool,
     #[cfg(test)]
     pub time: Option<u64>,
-    #[cfg(test)]
-    pub written: [u64; 4],
 }
 
 pub(super) fn capacity(bytes: u64, file_bytes: u64) -> usize {
@@ -147,23 +145,34 @@ impl Log {
             let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".log")) else {
                 continue;
             };
-            let (number, stamp) = stem.split_once('-').ok_or_else(invalid)?;
-            let id = number.parse::<u32>().map_err(|_| invalid())?;
+            let (number, stamp) = stem
+                .split_once('-')
+                .ok_or_else(|| invalid("missing log filename separator"))?;
+            let id = number
+                .parse::<u32>()
+                .map_err(|_| invalid("invalid log file id"))?;
             let (group, expiry) = match stamp.as_bytes().first() {
                 Some(b'g' | b's') => (true, &stamp[1..]),
                 Some(b'h') => (false, &stamp[1..]),
                 _ => (false, stamp),
             };
-            let mut expires = expiry.parse::<u64>().map_err(|_| invalid())?;
+            let mut expires = expiry
+                .parse::<u64>()
+                .map_err(|_| invalid("invalid log expiry"))?;
             if stamp == expiry {
-                expires = expires.checked_add(3900).ok_or_else(invalid)?;
+                expires = expires
+                    .checked_add(SEGMENT_LIFETIME_SECS)
+                    .ok_or_else(|| invalid("log expiry overflow"))?;
             }
             let path = item.path();
             let file = OpenOptions::new().read(true).write(true).open(&path)?;
             if time.is_none() {
                 last = last.max(file.metadata()?.mtime().max(0) as u64);
             }
-            next = next.max(id.checked_add(1).ok_or_else(invalid)?);
+            next = next.max(
+                id.checked_add(1)
+                    .ok_or_else(|| invalid("log file id overflow"))?,
+            );
             ensure(
                 segments
                     .insert(
@@ -177,11 +186,15 @@ impl Log {
                         },
                     )
                     .is_none(),
+                "duplicate log file id",
             )?;
         }
         let mut volume = match fs::read(root.join("volume")) {
             Ok(bytes) => {
-                ensure(matches!(bytes.len(), 16 | 28))?;
+                ensure(
+                    matches!(bytes.len(), 16 | 28),
+                    "invalid volume record length",
+                )?;
                 if bytes.len() == 28 {
                     let mut fields = &bytes[16..];
                     last = last.max(fields.get_u64_le());
@@ -200,8 +213,8 @@ impl Log {
             volume = rand::random();
             // The only trace of a step back while stopped: the operator's alert
             // (deploy/origin-link/README.md §6.1) matches this line.
-            eprintln!(
-                "origin-link: error: clock went back while stopped, volume invalidated \
+            link_log!(
+                "error: clock went back while stopped, volume invalidated \
                  last_seen={last} now={current} old_volume={} new_volume={}",
                 uuid(&old),
                 uuid(&volume)
@@ -213,7 +226,7 @@ impl Log {
         let bytes = stat.f_blocks.saturating_mul(stat.f_frsize);
         // Include both snapshots, the pending replacement and metadata.
         let capacity = capacity(bytes, FILE_BYTES);
-        ensure(capacity >= 2)?;
+        ensure(capacity >= 2, "insufficient log capacity")?;
         let log = Self {
             dir,
             root: root.into(),
@@ -233,8 +246,6 @@ impl Log {
             read_only: false,
             #[cfg(test)]
             time,
-            #[cfg(test)]
-            written: [0; 4],
         };
         log.persist()?;
         Ok((volume, log))
@@ -272,7 +283,7 @@ impl Log {
                 "origin-link clock reversed, volume invalidated",
             ));
         }
-        ensure(!self.invalidated)
+        ensure(!self.invalidated, "store volume invalidated")
     }
 
     pub fn recover(&mut self, volume: Volume) -> io::Result<u64> {
@@ -315,7 +326,7 @@ impl Log {
                         self.groups.insert(expires, i);
                     }
                 } else {
-                    self.head = (expires > time + 3600).then_some(i);
+                    self.head = (expires > time + RETENTION_SECS).then_some(i);
                 }
             }
         }
@@ -353,14 +364,20 @@ impl Log {
     }
 
     fn restore(&mut self, path: &Path) -> io::Result<()> {
-        ensure(path.metadata()?.len() <= MAX_CHECKPOINT)?;
+        ensure(
+            path.metadata()?.len() <= MAX_CHECKPOINT,
+            "checkpoint exceeds size limit",
+        )?;
         let data = fs::read(path)?;
-        ensure(data.len() >= 36)?;
+        ensure(data.len() >= 36, "truncated checkpoint header")?;
         let (bytes, mut checksum) = data.split_at(data.len() - 4);
-        ensure(CRC.checksum(bytes) == checksum.get_u32_le())?;
+        ensure(
+            CRC.checksum(bytes) == checksum.get_u32_le(),
+            "checkpoint checksum mismatch",
+        )?;
         let mut buf = &bytes[28..];
         let n = buf.get_u32_le() as usize;
-        ensure(buf.len() >= 8 * n)?;
+        ensure(buf.len() >= 8 * n, "truncated checkpoint file table")?;
         let mut ends = self.ends.clone();
         let mut missing = BTreeSet::new();
         let mut retired = BTreeSet::new();
@@ -374,7 +391,10 @@ impl Log {
                 continue;
             }
             if let Some(s) = self.segments.get(&i) {
-                ensure(end as u64 <= s.file.metadata()?.len() && end as u64 <= FILE_BYTES)?;
+                ensure(
+                    end as u64 <= s.file.metadata()?.len() && end as u64 <= FILE_BYTES,
+                    "checkpoint offset outside log",
+                )?;
                 ends.insert(i, end);
             } else {
                 missing.insert(i);
@@ -475,7 +495,7 @@ impl Log {
     }
 
     pub fn file(&self, addr: Address) -> io::Result<Arc<File>> {
-        ensure(addr.valid(&self.ends))?;
+        ensure(addr.valid(&self.ends), "invalid log address")?;
         Ok(self.segments[&addr.file].file.clone())
     }
 
@@ -484,7 +504,10 @@ impl Log {
             return Err(io::ErrorKind::StorageFull.into());
         }
         let id = self.next;
-        self.next = self.next.checked_add(1).ok_or_else(invalid)?;
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| invalid("log file id overflow"))?;
         self.persist()?;
         let kind = if group { 'g' } else { 'h' };
         let path = self.root.join(format!("{id:04}-{kind}{expires}.log"));
@@ -525,30 +548,36 @@ impl Log {
         if self.read_only || self.backwards {
             return Err(io::ErrorKind::ReadOnlyFilesystem.into());
         }
-        ensure(buf.len() as u64 <= self.file_bytes)?;
+        ensure(
+            buf.len() as u64 <= self.file_bytes,
+            "log frame exceeds file size",
+        )?;
         let current = match group {
             Some(exp) => self.groups.get(&exp).copied(),
             None => self.head,
         };
         let file = if let Some(i) = current
             && !self.retiring.contains(&i)
-            && (group.is_some() || self.segments[&i].expires > time + 3600)
+            && (group.is_some() || self.segments[&i].expires > time + RETENTION_SECS)
             && self.ends[&i] as u64 + buf.len() as u64 <= self.file_bytes
         {
             i
         } else {
             if let (None, Some(i)) = (group, current)
-                && self.segments[&i].expires > time + 3600
+                && self.segments[&i].expires > time + RETENTION_SECS
             {
                 // A full head expires 60 minutes after rotation.
                 let s = self.segments.get_mut(&i).unwrap();
-                let exp = time + 3600;
+                let exp = time + RETENTION_SECS;
                 let path = self.root.join(format!("{i:04}-h{exp}.log"));
                 fs::rename(&s.path, &path)?;
                 s.expires = exp;
                 s.path = path;
             }
-            let id = self.allocate(group.is_some(), group.unwrap_or(time + 3900))?;
+            let id = self.allocate(
+                group.is_some(),
+                group.unwrap_or(time + SEGMENT_LIFETIME_SECS),
+            )?;
             if let Some(exp) = group {
                 self.groups.insert(exp, id);
             } else {
@@ -566,15 +595,6 @@ impl Log {
             return Err(e);
         }
         self.ends.insert(file, offset + buf.len() as u32);
-        #[cfg(test)]
-        {
-            let category = match (&buf[4..]).get_u32_le() {
-                DATA => 0,
-                VERSION => 1,
-                _ => 2,
-            };
-            self.written[category] += buf.len() as u64;
-        }
         Ok(Address {
             file,
             offset,
@@ -657,7 +677,10 @@ impl Store {
         dir.sync_all()?;
         let crc = CRC.checksum(&out);
         out.put_u32_le(crc);
-        ensure(out.len() as u64 <= MAX_CHECKPOINT)?;
+        ensure(
+            out.len() as u64 <= MAX_CHECKPOINT,
+            "encoded checkpoint too large",
+        )?;
         replace(&root, &dir, checkpoint_name(next), &out)
     }
 }
@@ -672,24 +695,4 @@ impl Log {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn preallocates_then_rotates_at_five_minutes_and_before_overflow() {
-        let store = Store::default();
-        let data = frame(DATA, b"literal").unwrap();
-        let mut log = store.log.lock().unwrap();
-        let t = now();
-        let addr = log.append(&data, t).unwrap();
-        assert_eq!(
-            log.file(addr).unwrap().metadata().unwrap().len(),
-            FILE_BYTES
-        );
-        assert_eq!(log.append(&data, t + 299).unwrap().file, 0);
-        assert_eq!(log.append(&data, t + 300).unwrap().file, 1);
-        log.ends.insert(1, (FILE_BYTES - data.len() as u64) as u32);
-        let last = log.append(&data, t + 301).unwrap();
-        assert_eq!(last.end(), FILE_BYTES);
-        assert_eq!(log.append(&data, t + 301).unwrap().file, 2);
-    }
-}
+mod tests;

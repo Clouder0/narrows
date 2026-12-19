@@ -32,9 +32,9 @@ pub(super) fn wan_queues() -> (Down, Down, Downstream) {
     // Each queued frame pays at least FRAME_OVERHEAD. Even a burst of
     // tiny events must hit the byte budget before it runs out of slots.
     let slots = LANE_BYTES / FRAME_OVERHEAD;
-    let (tx, data) = mpsc::channel(slots);
-    let (priority, control) = mpsc::channel(slots);
-    (tx, priority, Downstream { control, data })
+    let (data_tx, data) = mpsc::channel(slots);
+    let (control_tx, control) = mpsc::channel(slots);
+    (data_tx, control_tx, Downstream { control, data })
 }
 
 struct Lane {
@@ -56,7 +56,7 @@ impl Lane {
             && (!matches!(frame.0, EVENT | HEADERS | BASE)
                 || self.credit.available_permits() >= CONTROL_RESERVE)
         {
-            frame.2 = charged(frame.2, permit);
+            frame.2 = crate::held_bytes(frame.2, permit);
             if tx.try_send(frame).is_ok() {
                 return;
             }
@@ -156,12 +156,15 @@ impl Session {
         loop {
             let frame = tokio::select! {
                 biased;
-                _ = self.lane.stop.cancelled() => return Err(invalid()),
+                _ = self.lane.stop.cancelled() => return Err(invalid("WAN lane stopped")),
                 frame = input.next() => frame,
             };
             let Some(frame) = frame else { return Ok(()) };
             let frame = frame?;
-            ensure(frame.1 != 0 && frame.0 != HELLO)?;
+            ensure(
+                frame.1 != 0 && frame.0 != HELLO,
+                "unexpected WAN stream zero or HELLO",
+            )?;
             self.receive(frame)?;
         }
     }
@@ -179,11 +182,17 @@ impl Session {
         if tag == HELLO {
             return Ok(None);
         }
-        ensure(matches!(tag, OPEN | BODY | END | CANCEL))?;
+        ensure(
+            matches!(tag, OPEN | BODY | END | CANCEL),
+            "unexpected worker upload tag",
+        )?;
         let key = (self.peer, remote);
         let mut routes = self.bridge.routes.lock().unwrap();
         let id = if tag == OPEN {
-            ensure(!routes.by_remote.contains_key(&key))?;
+            ensure(
+                !routes.by_remote.contains_key(&key),
+                "duplicate WAN OPEN stream id",
+            )?;
             if routes.by_local.len() >= MAX_IN_FLIGHT {
                 return Ok(Some(FULL));
             }
@@ -240,7 +249,7 @@ impl Session {
         route
             .worker
             .send((Frame(tag, id, bytes), Some(permit)))
-            .map_err(|_| invalid())?;
+            .map_err(|_| invalid("worker upload channel closed"))?;
         Ok(None)
     }
 }
@@ -283,10 +292,12 @@ async fn dispatch(
         let Some(frame) = next else { return Ok(()) };
         if frame.0 == HELLO {
             deadline = Some(Instant::now() + Duration::from_secs(5));
-            drain.try_send(()).map_err(|_| invalid())?;
+            drain
+                .try_send(())
+                .map_err(|_| invalid("worker drain notification failed"))?;
         } else {
             if frame.0 == OPEN {
-                ensure(!inner.writes.is_closed())?;
+                ensure(!inner.writes.is_closed(), "OPEN while worker draining")?;
                 // A failed checkpoint resumed admission on the old writer.
                 deadline = None;
             }
@@ -300,7 +311,7 @@ async fn worker(mut socket: UnixStream, root: PathBuf, targets: Vec<SocketAddr>)
     match socket.read_u8().await? {
         0 => return Ok(()), // handover aborted, previous worker kept the lock
         1 => {}
-        _ => return Err(invalid()),
+        _ => return Err(invalid("invalid worker acquisition command")),
     }
     let store = tokio::task::spawn_blocking(move || Store::discover(&root)).await??;
     socket.write_all(&store.volume).await?;
@@ -309,10 +320,10 @@ async fn worker(mut socket: UnixStream, root: PathBuf, targets: Vec<SocketAddr>)
         inner.set_remote_write(&ms)?;
     }
     let inner = Arc::new(inner);
-    let (tx, data) = mpsc::channel(2048);
-    let (priority, control) = mpsc::channel(2 * MAX_IN_FLIGHT);
-    let mut receiver = Receiver::new(inner.clone(), tx, priority.clone());
-    let load = receiver.load_reports(priority.clone());
+    let (data_tx, data) = mpsc::channel(2048);
+    let (control_tx, control) = mpsc::channel(2 * MAX_IN_FLIGHT);
+    let mut receiver = Receiver::new(inner.clone(), data_tx, control_tx.clone());
+    let load = receiver.load_reports(control_tx.clone());
     let mut output = Downstream { control, data };
     let (mut read, mut write) = socket.split();
     let (drain, mut draining) = mpsc::channel(1);
@@ -345,10 +356,10 @@ async fn worker(mut socket: UnixStream, root: PathBuf, targets: Vec<SocketAddr>)
         inner
             .ready
             .store(true, std::sync::atomic::Ordering::Release);
-        priority
+        control_tx
             .send(Frame::control(READY, 0, &[]))
             .await
-            .map_err(|_| invalid())?;
+            .map_err(|_| invalid("worker READY channel closed"))?;
         loop {
             maintain(&inner, &mut draining).await?;
             let writer = inner.clone();
@@ -362,26 +373,26 @@ async fn worker(mut socket: UnixStream, root: PathBuf, targets: Vec<SocketAddr>)
             // the same writer and lock. Never undo clock invalidation.
             inner.store.clock()?;
             inner.writes.reopen();
-            priority
+            control_tx
                 .send(Frame::control(HELLO, 0, &[]))
                 .await
-                .map_err(|_| invalid())?;
+                .map_err(|_| invalid("worker abort notice channel closed"))?;
         }
-        priority
+        control_tx
             .send(Frame::control(CLOSE, 0, &[]))
             .await
-            .map_err(|_| invalid())?;
+            .map_err(|_| invalid("worker release notice channel closed"))?;
         std::future::pending::<io::Result<()>>().await
     };
     tokio::pin!(outgoing, incoming);
     tokio::select! {
         r=&mut incoming=>r,r=&mut outgoing=>r,
-        _=load=>Err(invalid()),
+        _=load=>Err(invalid("worker LOAD reporter stopped")),
         r=maintenance=>{
             if r.is_err() && state.store.invalidated() {
                 // Invalidation has fenced all writers and released the lock.
                 // Force fresh WAN HELLOs with the replacement UUID.
-                priority.send(Frame::control(MISS,0,&[])).await.map_err(|_|invalid())?;
+                control_tx.send(Frame::control(MISS,0,&[])).await.map_err(|_|invalid("worker invalidation channel closed"))?;
                 tokio::select!{r=outgoing=>r, r=incoming=>r}
             } else {r}
         }
@@ -415,7 +426,7 @@ async fn maintain(inner: &Arc<Inner>, draining: &mut mpsc::Receiver<()>) -> io::
                 // A failed checkpoint keeps its victims until a durable
                 // successor. Continue forwarding as on other write errors.
                 state.store.clock()?;
-                eprintln!("origin-link: checkpoint failed");
+                link_log!("checkpoint failed");
             }
             Ok::<_, io::Error>(())
         })
@@ -444,19 +455,26 @@ impl Launch {
         let (mut socket, other) = UnixStream::pair()?;
         if self.process {
             let fd: OwnedFd = other.into_std()?.into();
-            let mut child = Command::new(std::env::args_os().next().ok_or_else(invalid)?)
-                .arg("--worker")
-                .arg(&self.root)
-                .args(self.targets.iter().map(ToString::to_string))
-                .stdin(Stdio::from(fd))
-                .spawn()?;
+            let mut child = Command::new(
+                std::env::args_os()
+                    .next()
+                    .ok_or_else(|| invalid("missing worker executable name"))?,
+            )
+            .arg("--worker")
+            .arg(&self.root)
+            .args(self.targets.iter().map(ToString::to_string))
+            .stdin(Stdio::from(fd))
+            .spawn()?;
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
         } else {
             tokio::spawn(worker(other, self.root.clone(), self.targets.clone()));
         }
-        ensure(timeout(CONNECT, socket.read_u8()).await?? == VERSION)?;
+        ensure(
+            timeout(CONNECT, socket.read_u8()).await?? == VERSION,
+            "worker protocol version mismatch",
+        )?;
         Ok(socket)
     }
 }
@@ -507,9 +525,12 @@ async fn relay(
                     MISS => return Ok(true),
                     READY => Notice::Ready,
                     CLOSE => Notice::Released,
-                    _ => return Err(invalid()),
+                    _ => return Err(invalid("unknown worker notice tag")),
                 };
-                notice.send(event).await.map_err(|_| invalid())?;
+                notice
+                    .send(event)
+                    .await
+                    .map_err(|_| invalid("worker notice channel closed"))?;
                 continue;
             }
             let mut routes = routes.lock().unwrap();
@@ -526,7 +547,7 @@ async fn relay(
                 routes.remove(id);
             }
         }
-        Err(invalid())
+        Err(invalid("worker socket closed"))
     };
     tokio::select! {biased;r=outgoing=>r,r=incoming=>r}
 }
@@ -548,12 +569,12 @@ pub(super) async fn serve(
 ) -> io::Result<()> {
     check_wan(addr, tls.is_some())?;
     if targets.is_empty() {
-        eprintln!("origin-link: empty allowlist, authenticated relay may select any upstream");
+        link_log!("empty allowlist, authenticated relay may select any upstream");
     }
     let tls = match tls {
         Some((tls, name)) => Some((
             tls.client()?,
-            ServerName::try_from(name).map_err(|_| invalid())?,
+            ServerName::try_from(name).map_err(|_| invalid("invalid WAN TLS name"))?,
         )),
         None => None,
     };
@@ -597,35 +618,35 @@ pub(super) async fn serve(
         }
         loop {
             tokio::select! {
-                _=lanes.join_next()=>return Err(invalid()),
-                Some(done)=tasks.join_next()=>{if done?? {break;}eprintln!("origin-link: drained");}
+                _=lanes.join_next()=>return Err(invalid("WAN lane task stopped")),
+                Some(done)=tasks.join_next()=>{if done?? {break;}link_log!("drained");}
                 _=async{hup.as_mut().unwrap().recv().await},if process && waiting.is_none() && pending.is_none() && tasks.len()==1=>{
                     let socket=match start.start().await {
                         Ok(s)=>s,
-                        Err(_)=>{eprintln!("origin-link: replacement failed to start");continue;}
+                        Err(_)=>{link_log!("replacement failed to start");continue;}
                     };
                     let mut r=routes.lock().unwrap();
                     since=Instant::now();
                     // Serial with OPEN. The marker follows every admitted
                     // upload header, but may precede its last BODY or END.
-                    let old=r.current.take().ok_or_else(invalid)?;
-                    old.send((Frame::control(HELLO,0,&[]),None)).map_err(|_|invalid())?;
+                    let old=r.current.take().ok_or_else(|| invalid("no current worker for handover"))?;
+                    old.send((Frame::control(HELLO,0,&[]),None)).map_err(|_|invalid("worker drain channel closed"))?;
                     pending=Some((old,socket));
-                    eprintln!("origin-link: switching");
+                    link_log!("switching");
                 }
-                event=events.recv()=>match event.ok_or_else(invalid)? {
+                event=events.recv()=>match event.ok_or_else(|| invalid("handover event channel closed"))? {
                     Notice::Aborted=>{
-                        let (old,mut socket)=pending.take().ok_or_else(invalid)?;
+                        let (old,mut socket)=pending.take().ok_or_else(|| invalid("abort without pending handover"))?;
                         routes.lock().unwrap().current=Some(old);
                         let _=socket.write_u8(0).await;
-                        eprintln!("origin-link: handover aborted, checkpoint failed");
+                        link_log!("handover aborted, checkpoint failed");
                     }
                     Notice::Ready=>{
                         routes.lock().unwrap().current=waiting.take();
-                        eprintln!("origin-link: ready in {} us",since.elapsed().as_micros());
+                        link_log!("ready in {} us",since.elapsed().as_micros());
                     }
                     Notice::Released=>{
-                        let (_old,mut socket)=pending.take().ok_or_else(invalid)?;
+                        let (_old,mut socket)=pending.take().ok_or_else(|| invalid("release without pending handover"))?;
                         let (tx,rx)=mpsc::unbounded_channel();
                         waiting=Some(tx);
                         if acquire(&mut socket).await?!=volume {break;}
@@ -638,320 +659,4 @@ pub(super) async fn serve(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test(start_paused = true)]
-    async fn inner_redials_silent_peer_with_bounded_backoff() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bridge = Bridge {
-            volume: [1; 16],
-            routes: Default::default(),
-            budget: Arc::new(Semaphore::new(1 << 20)),
-        };
-        let task = tokio::spawn(dial(
-            listener.local_addr().unwrap(),
-            None,
-            Compression::default(),
-            bridge,
-            1,
-        ));
-        let mut peer = listener.accept().await.unwrap();
-        for ms in [100, 200, 400, 800, 1600, 2000, 2000] {
-            // The peer accepts TCP but never sends an h2 preface.
-            let start = Instant::now();
-            let next = listener.accept().await.unwrap();
-            assert_eq!(start.elapsed(), DEAD + Duration::from_millis(ms));
-            drop(peer);
-            peer = next;
-        }
-        task.abort();
-    }
-
-    #[tokio::test]
-    async fn cancel_at_bridge_capacity_still_terminates_both_routes() {
-        let (worker, mut frames) = mpsc::unbounded_channel();
-        let bridge = Bridge {
-            volume: [1; 16],
-            routes: Default::default(),
-            budget: Arc::new(Semaphore::new(128)),
-        };
-        bridge.routes.lock().unwrap().current = Some(worker);
-        let (tx, mut replies) = mpsc::channel(2);
-        let session = bridge.session(tx.clone(), tx);
-        session.receive(Frame::control(OPEN, 3, &[])).unwrap();
-        session.receive(Frame::control(CANCEL, 3, &[])).unwrap();
-        for tag in [OPEN, CANCEL, END] {
-            assert_eq!(frames.try_recv().unwrap().0.0, tag);
-        }
-        let Frame(tag, id, code) = replies.try_recv().unwrap();
-        assert_eq!((tag, id, code.as_ref()), (CLOSE, 3, &[FAILED][..]));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn only_current_worker_load_reaches_both_wan_sessions() {
-        let (mut worker, socket) = UnixStream::pair().unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let routes = Arc::new(Mutex::new(Routes {
-            current: Some(tx.clone()),
-            next: 0,
-            peers: HashMap::new(),
-            by_remote: HashMap::new(),
-            by_local: HashMap::new(),
-        }));
-        let (notice, mut markers) = mpsc::channel(1);
-        let bridge = Bridge {
-            volume: [1; 16],
-            routes: routes.clone(),
-            budget: Arc::new(Semaphore::new(1 << 20)),
-        };
-        let (a, mut a_rx) = mpsc::channel(2);
-        let (b, mut b_rx) = mpsc::channel(2);
-        let _a = bridge.clone().session(a.clone(), a);
-        let _b = bridge.session(b.clone(), b);
-        let task = tokio::spawn(relay(socket, rx, routes.clone(), notice, tx.downgrade()));
-        send(&mut worker, Frame::control(LOAD, 0, &[1; 12]))
-            .await
-            .unwrap();
-        for peer in [&mut a_rx, &mut b_rx] {
-            let Frame(tag, id, payload) = peer.recv().await.unwrap();
-            assert_eq!((tag, id, payload.as_ref()), (LOAD, 0, &[1; 12][..]));
-        }
-        let (replacement, _new) = mpsc::unbounded_channel();
-        routes.lock().unwrap().current = Some(replacement);
-        send(&mut worker, Frame::control(LOAD, 0, &[2; 12]))
-            .await
-            .unwrap();
-        send(&mut worker, Frame::control(CLOSE, 0, &[]))
-            .await
-            .unwrap();
-        assert!(matches!(markers.recv().await, Some(Notice::Released)));
-        assert!(a_rx.try_recv().is_err() && b_rx.try_recv().is_err());
-        task.abort();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn small_event_burst_fits_the_lane_byte_budget() {
-        let (data, control, mut output) = wan_queues();
-        let bridge = Bridge {
-            volume: [1; 16],
-            routes: Default::default(),
-            budget: Arc::new(Semaphore::new(1 << 20)),
-        };
-        let session = bridge.session(data, control);
-        let lane = &session.lane;
-        // Hold the WAN consumer until the whole burst has arrived.
-        for seq in 0..4096 {
-            let mut payload = vec![];
-            varint(seq, &mut payload);
-            payload.resize(128, 0);
-            lane.deliver(&lane.data, Frame(EVENT, 1, payload.into()));
-        }
-        lane.deliver(&lane.control, Frame::control(READY, 2, &[]));
-        assert!(!lane.stop.is_cancelled());
-        assert_eq!(output.data.len(), 4096);
-        assert_eq!(output.next().await.unwrap().0, READY);
-        for seq in 0..4096 {
-            let Frame(tag, id, bytes) = output.next().await.unwrap();
-            assert_eq!((tag, id), (EVENT, 1));
-            assert_eq!(number(&mut &bytes[..]).unwrap(), Some(seq));
-        }
-        assert_eq!(lane.credit.available_permits(), LANE_BYTES);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn slow_lane_exhausts_bytes() {
-        slow_lane(8).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn slow_lane_exhausts_slots() {
-        slow_lane(2).await;
-    }
-
-    async fn slow_lane(slots: usize) {
-        let (mut worker, socket) = UnixStream::pair().unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let routes = Arc::new(Mutex::new(Routes {
-            current: Some(tx.clone()),
-            ..Default::default()
-        }));
-        let (notice, mut markers) = mpsc::channel(2);
-        let bridge = Bridge {
-            volume: [1; 16],
-            routes: routes.clone(),
-            budget: Arc::new(Semaphore::new(1 << 20)),
-        };
-        let task = tokio::spawn(relay(socket, rx, routes.clone(), notice, tx.downgrade()));
-        drop(tx);
-        let (data, mut stalled) = mpsc::channel(slots);
-        let (control, mut priority) = mpsc::channel(4);
-        let a = bridge.clone().session(data, control);
-        let (data, mut healthy) = mpsc::channel(4);
-        let (control, mut load) = mpsc::channel(2);
-        let b = bridge.session(data, control);
-        let mut frames = Frames::default();
-        for session in [&a, &b] {
-            session.receive(Frame::control(OPEN, 7, &[])).unwrap();
-        }
-        let first = frames.read(&mut worker).await.unwrap().unwrap().1;
-        let second = frames.read(&mut worker).await.unwrap().unwrap().1;
-        a.receive(Frame::control(END, 7, &[])).unwrap();
-        assert_eq!(frames.read(&mut worker).await.unwrap().unwrap().0, END);
-        let credit = a.lane.credit.clone();
-        let cost = Frame::control(EVENT, 7, &[1]).len() + 128;
-        let held = if slots > 2 {
-            // Exhaust byte credit with slots to spare.
-            Some(
-                credit
-                    .try_acquire_many((LANE_BYTES - CONTROL_RESERVE - 2 * cost) as u32)
-                    .unwrap(),
-            )
-        } else {
-            None
-        };
-        let slow = tokio::spawn(a.run(futures_util::stream::pending().boxed()));
-
-        // Fill A's data queue exactly. A control must still fit.
-        for tag in [HEADERS, EVENT, READY] {
-            send(&mut worker, Frame::control(tag, first, &[1]))
-                .await
-                .unwrap();
-        }
-        let ready = priority.recv().await.unwrap();
-        assert_eq!(ready.0, READY);
-        if held.is_some() {
-            assert_eq!(credit.available_permits(), CONTROL_RESERVE - cost);
-        }
-        drop(ready);
-        assert_eq!(stalled.len(), 2);
-        assert!(!slow.is_finished());
-        send(&mut worker, Frame::control(EVENT, first, &[2]))
-            .await
-            .unwrap();
-        send(&mut worker, Frame::control(LOAD, 0, &[3; 12]))
-            .await
-            .unwrap();
-        send(&mut worker, Frame::control(CLOSE, 0, &[]))
-            .await
-            .unwrap();
-        assert!(matches!(
-            timeout(DEAD, markers.recv()).await,
-            Ok(Some(Notice::Released))
-        ));
-        assert!(timeout(DEAD, slow).await.unwrap().unwrap().is_err());
-        assert_eq!(load.recv().await.unwrap().2.as_ref(), &[3; 12]);
-        assert!(priority.try_recv().is_err());
-        assert_eq!(stalled.try_recv().unwrap().0, HEADERS);
-        assert_eq!(stalled.try_recv().unwrap().0, EVENT);
-        assert!(stalled.try_recv().is_err());
-        drop(held);
-        assert_eq!(credit.available_permits(), LANE_BYTES);
-        {
-            let r = routes.lock().unwrap();
-            assert_eq!(r.peers.len(), 1);
-            assert_eq!(r.by_local.len(), 1);
-            assert!(r.by_local.contains_key(&second));
-            assert_eq!(r.by_remote.len(), 1);
-            assert_eq!(r.by_remote[&(b.peer, 7)], second);
-        }
-        let frame = frames.read(&mut worker).await.unwrap().unwrap();
-        assert_eq!((frame.0, frame.1), (CANCEL, first));
-
-        // The old worker drains B's stream in FIFO order after handover.
-        let (replacement, _rx) = mpsc::unbounded_channel();
-        routes.lock().unwrap().current = Some(replacement);
-        send(&mut worker, Frame::control(LOAD, 0, &[4; 12]))
-            .await
-            .unwrap();
-        let burst = [(HEADERS, 0), (EVENT, 1), (EVENT, 2), (CLOSE, OK)];
-        for (tag, payload) in burst {
-            send(&mut worker, Frame(tag, second, vec![payload].into()))
-                .await
-                .unwrap();
-        }
-        assert!(!timeout(DEAD, task).await.unwrap().unwrap().unwrap());
-        for (tag, payload) in burst {
-            let frame = healthy.try_recv().unwrap();
-            assert_eq!((frame.0, frame.1, frame.2[0]), (tag, 7, payload));
-        }
-        assert!(load.try_recv().is_err());
-        let r = routes.lock().unwrap();
-        assert!(r.by_local.is_empty() && r.by_remote.is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn drain_deadline_aborts_only_unfinished_uploads() {
-        let gpu = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target = gpu.local_addr().unwrap();
-        let state = Arc::new(Inner::with_store(vec![target], Store::default()));
-        state
-            .ready
-            .store(true, std::sync::atomic::Ordering::Release);
-        let (tx, mut data) = mpsc::channel(8);
-        let (priority, mut control) = mpsc::channel(8);
-        let mut receiver = Receiver::new(state.clone(), tx, priority);
-        let (mut client, mut socket) = tokio::io::duplex(4096);
-        let (drain, mut draining) = mpsc::channel(1);
-        let task = tokio::spawn({
-            let state = state.clone();
-            async move { dispatch(&mut receiver, &mut socket, &state, drain).await }
-        });
-        let open = Open {
-            method: http::Method::POST,
-            tenant: 1,
-            session: None,
-            target: target.into(),
-            path: "/".parse().unwrap(),
-            size: 3,
-            hash: *blake3::hash(b"abc").as_bytes(),
-            headers: Default::default(),
-            points: Default::default(),
-            base: crate::dedup::Base::None,
-        };
-        send(&mut client, Frame(OPEN, 1, open.encode().unwrap()))
-            .await
-            .unwrap();
-        send(&mut client, Frame::control(BODY, 1, b"\0abc"))
-            .await
-            .unwrap();
-        send(&mut client, Frame::control(HELLO, 0, &[]))
-            .await
-            .unwrap();
-        draining.recv().await.unwrap();
-        tokio::time::advance(Duration::from_millis(4999)).await;
-        assert!(control.try_recv().is_err());
-        assert_eq!(state.writes.len(), 1);
-        tokio::time::advance(Duration::from_millis(1)).await;
-        let Frame(tag, id, _) = control.recv().await.unwrap();
-        assert_eq!((tag, id), (MISS, 1));
-        send(&mut client, Frame::control(END, 1, &[]))
-            .await
-            .unwrap();
-        drop(client);
-        task.await.unwrap().unwrap();
-        assert!(state.writes.is_empty());
-        assert!(state.store.read(1, open.hash).is_none());
-        assert!(data.try_recv().is_err() && control.try_recv().is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn maintenance_ticks_without_real_time() {
-        let state = Arc::new(Inner::with_store(vec![], Store::default()));
-        let (drain, mut draining) = mpsc::channel(1);
-        let task = tokio::spawn({
-            let state = state.clone();
-            async move { maintain(&state, &mut draining).await }
-        });
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(59)).await;
-        assert_eq!(state.store.test_sequence(), 0);
-        tokio::time::advance(Duration::from_secs(2)).await;
-        while state.store.test_sequence() == 0 {
-            assert!(!task.is_finished());
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(state.store.test_sequence(), 1);
-        drain.send(()).await.unwrap();
-        task.await.unwrap().unwrap();
-    }
-}
+mod tests;

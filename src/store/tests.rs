@@ -1,22 +1,8 @@
 use super::*;
-use crate::{dedup::read_parts, fingerprint, upload::digest_body};
+use crate::{dedup::read_parts, fingerprint};
 use std::{fs, os::unix::fs::FileExt};
 
-fn open(tenant: i64, body: &[u8]) -> Open {
-    let (hash, points) = digest_body(body);
-    Open {
-        method: http::Method::POST,
-        tenant,
-        session: None,
-        target: "127.0.0.1:1".parse().unwrap(),
-        path: "/".parse().unwrap(),
-        size: body.len(),
-        hash,
-        headers: Default::default(),
-        base: Base::None,
-        points,
-    }
-}
+use crate::test_support::open;
 fn save(store: &Store, tenant: i64, bytes: &[u8]) -> Open {
     let o = open(tenant, bytes);
     let mut w = store.begin(&o).unwrap().unwrap();
@@ -85,7 +71,7 @@ fn disk_parts_match_live_checkpoints_and_ws_fingerprints() {
 
 #[test]
 fn lost_checkpoints_preserve_tenants_branches_and_retired_names() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = Store::open(&dir.0).unwrap();
     assert!(Store::open(&dir.0).is_err());
     let volume = store.volume;
@@ -135,7 +121,7 @@ fn lost_checkpoints_preserve_tenants_branches_and_retired_names() {
 
 #[test]
 fn torn_frame_in_one_file_invalidates_its_successor_in_another() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = Store::open(&dir.0).unwrap();
     let body = vec![42; 75000];
     let first = save(&store, 9, &body);
@@ -171,7 +157,7 @@ fn torn_frame_in_one_file_invalidates_its_successor_in_another() {
 
 #[test]
 fn torn_checkpoint_torn_tail_reopen_twice_and_ignore_orphan() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = Store::open(&dir.0).unwrap();
     let body = vec![3; WINDOW + 67];
     let first = save(&store, 4, &body);
@@ -309,7 +295,7 @@ fn more_than_a_fragment_table_of_small_copies_stays_storable() {
 
 #[test]
 fn full_scan_replays_last_use_and_expires_unused_peers() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = Store::open(&dir.0).unwrap();
     let body = vec![42; 90000];
     let stale = now() - 3700;
@@ -344,7 +330,7 @@ fn full_scan_replays_last_use_and_expires_unused_peers() {
 
 #[test]
 fn checkpoint_crc_fallback_preserves_the_post_snapshot_prefix_order() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = Store::open(&dir.0).unwrap();
     let body = vec![7; 4096];
     let o = save(&store, 1, &body);
@@ -460,7 +446,7 @@ fn hundred_mib_literal_and_copy_stay_windowed() {
 
 #[test]
 fn short_touch_with_valid_crc_ends_the_tail_not_recovery() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = Store::open(&dir.0).unwrap();
     let body = vec![3; 9000];
     let first = save(&store, 4, &body);
@@ -514,7 +500,7 @@ fn contains_x(root: &Path, x: &[u8]) -> bool {
 
 #[test]
 fn same_frame_edit_two_rewrites_two_moves_and_downtime_purge() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = simulated(&dir.0, 0);
     let x = b"private-marker-X-do-not-carry";
     let mut bytes = vec![b'Y'; 90000];
@@ -576,7 +562,7 @@ fn same_frame_edit_two_rewrites_two_moves_and_downtime_purge() {
 
 #[test]
 fn watermark_uses_expiry_not_creation_or_file_number() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = simulated(&dir.0, 0);
     let body = vec![1; 9000];
     let one = save(&store, 1, &body);
@@ -607,7 +593,7 @@ fn watermark_uses_expiry_not_creation_or_file_number() {
 
 #[test]
 fn retired_files_cannot_be_published_by_inflight_writes() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = simulated(&dir.0, 0);
     let body = vec![1; 9000];
     let mut o = save(&store, 1, &body);
@@ -640,7 +626,7 @@ fn retired_files_cannot_be_published_by_inflight_writes() {
 
 #[test]
 fn reversed_time_invalidates_live_and_offline_volumes() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = simulated(&dir.0, 100);
     let id = store.volume;
     let o = save(&store, 1, b"expired");
@@ -672,7 +658,7 @@ pub(super) mod power;
 
 #[test]
 fn torn_group_does_not_gain_new_meaning_after_two_restarts() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = simulated(&dir.0, 0);
     let o = save(&store, 1, b"abc");
     at(&store, 3400);
@@ -703,7 +689,7 @@ fn torn_group_does_not_gain_new_meaning_after_two_restarts() {
 
 #[test]
 fn moved_prefix_respects_later_fork_and_republished_parent() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = simulated(&dir.0, 0);
     let body = vec![88; 8192];
     let a = save(&store, 1, &body);
@@ -732,7 +718,7 @@ fn moved_prefix_respects_later_fork_and_republished_parent() {
 
 #[test]
 fn slow_move_and_failed_checkpoint_have_different_deletion_barriers() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = simulated(&dir.0, 0);
     let old = save(&store, 1, b"keep");
     at(&store, 3500);
@@ -756,7 +742,7 @@ fn slow_move_and_failed_checkpoint_have_different_deletion_barriers() {
 
 #[test]
 fn low_load_keeps_writing_beyond_four_hours_and_file_number_wrap_in_mask() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = simulated(&dir.0, 0);
     for i in 0..80 {
         at(&store, i * 300);
@@ -769,7 +755,7 @@ fn low_load_keeps_writing_beyond_four_hours_and_file_number_wrap_in_mask() {
 
 #[tokio::test]
 async fn outer_receives_new_hello_uuid_after_offline_clock_reversal() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = simulated(&dir.0, now());
     let old = store.volume;
     save(&store, 1, b"remove this");
@@ -781,7 +767,7 @@ async fn outer_receives_new_hello_uuid_after_offline_clock_reversal() {
 
 #[test]
 fn shared_range_uses_only_the_newest_bucket_without_extending_other_bytes() {
-    let dir = Temp::new();
+    let dir = Temp::create();
     let store = simulated(&dir.0, 0);
     let common = vec![b'C'; 4096];
     let a = save(&store, 1, &common);
@@ -837,7 +823,7 @@ fn volume_vector(root: &Path, name: &str) {
 
 impl Store {
     pub(crate) fn for_vectors() -> Self {
-        let dir = Temp::new();
+        let dir = Temp::create();
         let mut volume = crate::carrier::vectors::VOLUME.to_vec();
         volume.extend([0; 12]);
         fs::write(dir.0.join("volume"), volume).unwrap();
@@ -881,4 +867,20 @@ fn store_vectors() {
     expect(&restored, &next, &expected);
     let base = restored.best(&next).unwrap();
     crate::carrier::vectors::golden("base", &base);
+}
+
+#[test]
+fn base_releases_unused_reservation_then_holds_only_encoded_bytes() {
+    let store = Store::default();
+    let open = save(&store, 42, &[1; 8192]);
+    let pool = &store.replies;
+    let total = pool.available_permits();
+    let reply = store.best(&open).unwrap();
+    assert_eq!(&reply[..32], &open.hash);
+    let size = reply.len();
+    let parts = reply.slice(32..);
+    drop(reply);
+    assert_eq!(pool.available_permits(), total - size);
+    drop(parts);
+    assert_eq!(pool.available_permits(), total);
 }

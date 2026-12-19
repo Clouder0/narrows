@@ -1,22 +1,19 @@
 //! Keep a single WAN POST alive through exec of the next worker. Drive
 //! actual COPY frames so BASE, MISS, FULL, and silent literal fallbacks
 //! cannot be mistaken for successful hits.
-#[path = "support/server.rs"]
-pub mod test_server;
+pub mod support;
 use bytes::Bytes;
 use http::Response;
 use http_body_util::BodyExt;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use narrows::Body;
 use rustix::process::{Pid, Signal, kill_process};
 use std::{
     collections::HashMap,
     io::{self, BufRead, BufReader},
     net::SocketAddr,
-    process::{Command, Stdio},
     time::Duration,
 };
-use test_server::{full, serve, stream};
+use support::server::{full, serve, stream};
 use tokio::{net::TcpListener, sync::mpsc};
 use zstd::stream::raw::{Decoder, Operation};
 
@@ -167,11 +164,9 @@ async fn link(
 #[ignore = "requires the v5 origin-inner binary"]
 async fn rollback_reads_v6_prefix_literals_by_copy_on_v5() {
     let v5 = std::env::var("ORIGIN_INNER_V5").unwrap();
-    let root = std::path::PathBuf::from(std::env::var_os("BADJACK_TEST_DIR").unwrap())
-        .join(format!("rollback-{:032x}", rand::random::<u128>()));
-    std::fs::create_dir(&root).unwrap();
-    let _cleanup = scopeguard::guard(&root, |p| std::fs::remove_dir_all(p).unwrap());
-    let gpu = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = support::Temp::create();
+    let root = &dir.0;
+    let gpu = support::listener().await;
     let target = gpu.local_addr().unwrap();
     serve(
         gpu,
@@ -188,19 +183,8 @@ async fn rollback_reads_v6_prefix_literals_by_copy_on_v5() {
     compressed.truncate(1 + len);
     let mut volume = None;
     for (binary, version) in [(env!("CARGO_BIN_EXE_origin-inner").to_owned(), 7), (v5, 5)] {
-        let wan = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let process = Command::new(binary)
-            .arg(wan.local_addr().unwrap().to_string())
-            .arg("--tunnel")
-            .arg(&root)
-            .arg(target.to_string())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut child = scopeguard::guard(process, |mut p| {
-            let _ = p.kill();
-            let _ = p.wait();
-        });
+        let wan = support::listener().await;
+        let mut child = support::start_inner(&binary, wan.local_addr().unwrap(), root, target);
         let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
         assert!(
             log.by_ref()
@@ -242,7 +226,7 @@ async fn rollback_reads_v6_prefix_literals_by_copy_on_v5() {
         }
         drop(child);
         // Wait for the worker to see socket EOF and release the volume.
-        std::fs::File::open(&root).unwrap().lock().unwrap();
+        std::fs::File::open(root).unwrap().lock().unwrap();
     }
 }
 
@@ -253,7 +237,7 @@ async fn switch_with_inflight_upload_and_unfinished_response() {
         .unwrap();
 }
 #[tokio::test]
-#[ignore = "tools/loadlock only"]
+#[ignore = "manual throughput measurement"]
 async fn steady() {
     tokio::time::timeout(Duration::from_secs(30), run(true))
         .await
@@ -261,15 +245,9 @@ async fn steady() {
 }
 
 async fn run(measure: bool) {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("BADJACK_TEST_DIR").unwrap_or_else(|| "/var/tmp".into()),
-    )
-    .join(format!("handover-{:032x}", rand::random::<u128>()));
-    std::fs::create_dir(&root).unwrap();
-    let _cleanup = scopeguard::guard(&root, |path| {
-        let _ = std::fs::remove_dir_all(path);
-    });
-    let gpu = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = support::Temp::create();
+    let root = &dir.0;
+    let gpu = support::listener().await;
     let target = gpu.local_addr().unwrap();
     let release = tokio_util::sync::CancellationToken::new();
     let token = release.clone();
@@ -289,27 +267,13 @@ async fn run(measure: bool) {
             })
         }
     });
-    let mut launch = if measure {
-        let mut cmd = Command::new("taskset");
-        cmd.args(["-c", "12,14", env!("CARGO_BIN_EXE_origin-inner")]);
-        cmd
-    } else {
-        Command::new(env!("CARGO_BIN_EXE_origin-inner"))
-    };
-    let wan = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let child = launch
-        .arg(wan.local_addr().unwrap().to_string())
-        .arg("--tunnel")
-        .arg(&root)
-        .arg(target.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut child = scopeguard::guard(child, |mut p| {
-        let _ = p.kill();
-        let _ = p.wait();
-    });
+    let wan = support::listener().await;
+    let mut child = support::start_inner(
+        env!("CARGO_BIN_EXE_origin-inner"),
+        wan.local_addr().unwrap(),
+        root,
+        target,
+    );
     let (lines, mut log) = mpsc::unbounded_channel();
     let stderr = child.stderr.take().unwrap();
     std::thread::spawn(move || {
@@ -396,7 +360,7 @@ async fn run(measure: bool) {
     } else {
         // Exercise the real binary's refusal and stderr, including a
         // credential on both a successful and a refused OPEN.
-        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = support::listener().await;
         tx.send(upload(
             other.local_addr().unwrap(),
             99,

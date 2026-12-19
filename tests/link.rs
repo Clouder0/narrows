@@ -1,20 +1,16 @@
-#[path = "support/server.rs"]
-pub mod test_server;
+pub mod support;
 use bytes::Bytes;
 use http::Response;
 use http_body_util::BodyExt;
-use narrows::{Body, Tls, relay, serve_inner, serve_outer};
-use rustls::{RootCertStore, pki_types::PrivatePkcs8KeyDer};
-use test_server::{bytes, full, serve, stream};
-use tokio::net::{TcpListener, TcpStream};
+use narrows::{relay, serve_inner, serve_outer};
+use support::server::{bytes, full, serve, stream};
+use tokio::net::TcpStream;
 
 const SSE: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n\
     data: {\"choices\":[{\"delta\":{\"content\":\"second\"}}]}\n\n\
     data: [DONE]\n\n";
 
-async fn listener() -> TcpListener {
-    TcpListener::bind("127.0.0.1:0").await.unwrap()
-}
+use support::listener;
 
 #[tokio::test]
 async fn relay_mtls_h2_http1_roundtrip() {
@@ -25,25 +21,10 @@ async fn relay_tunnel_http1_roundtrip() {
     roundtrip(false).await;
 }
 async fn roundtrip(mtls: bool) {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("BADJACK_TEST_DIR").unwrap_or_else(|| "/var/tmp".into()),
-    )
-    .join(format!("origin-srv-{:032x}", rand::random::<u128>()));
-    std::fs::create_dir(&root).unwrap();
-    let _cleanup = scopeguard::guard(&root, |dir| {
-        let _ = std::fs::remove_dir_all(dir);
-    });
+    let dir = support::Temp::create();
+    let root = &dir.0;
     async {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        let tls = || {
-            let mut roots = RootCertStore::empty();
-            roots.add(cert.cert.der().clone()).unwrap();
-            Tls {
-                roots,
-                chain: vec![cert.cert.der().clone()],
-                key: PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-            }
-        };
+        let tls = support::localhost_tls();
         let gpu = listener().await;
         let target = gpu.local_addr().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -134,7 +115,7 @@ async fn roundtrip(mtls: bool) {
             outer,
             tls(),
             wan,
-            mtls.then(tls),
+            mtls.then(&tls),
             narrows::Settings {
                 big_percent: 1,
                 ..Default::default()

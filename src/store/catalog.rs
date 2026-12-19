@@ -25,8 +25,7 @@ pub(super) struct Catalog {
 
 impl Catalog {
     pub fn expire(&mut self, time: u64) {
-        self.entries
-            .retain(|_, e| time.saturating_sub(e.used) < 3600);
+        self.entries.retain(|_, e| is_fresh(e.used, time));
         self.points.retain(|k, _| self.entries.contains_key(k));
         self.slots = self.points.values().map(|p| p.len()).sum();
         self.prefixes
@@ -39,7 +38,7 @@ impl Catalog {
             let upper = (tenant, hash, u64::MAX);
             for (_, &name) in self.prefixes.range(lower..=upper).rev() {
                 let key = (tenant, name);
-                if time.saturating_sub(self.entries[&key].used) < 3600 {
+                if is_fresh(self.entries[&key].used, time) {
                     return Some(key);
                 }
             }
@@ -152,15 +151,18 @@ impl Catalog {
 
     pub fn load(mut data: &[u8], ends: &log::Ends) -> io::Result<Self> {
         use bytes::Buf;
-        ensure(data.len() >= 4)?;
+        ensure(data.len() >= 4, "missing catalog entry count")?;
         let n = data.get_u32_le() as usize;
-        ensure(n <= NAMES && data.len() >= n * 80)?;
+        ensure(
+            n <= NAMES && data.len() >= n * 80,
+            "invalid catalog entry count",
+        )?;
         let mut this = Self {
             entries: HashMap::with_capacity(n),
             ..Default::default()
         };
         for _ in 0..n {
-            ensure(data.len() >= 80)?;
+            ensure(data.len() >= 80, "truncated catalog entry")?;
             let (key, used) = read_touch(&mut data)?;
             let addr = Address::get(&mut data);
             let files = data.get_u64_le();
@@ -172,6 +174,7 @@ impl Catalog {
                     && this.slots + count <= PREFIXES
                     && files & addr.bit() != 0
                     && !this.entries.contains_key(&key),
+                "invalid catalog key, file mask or checkpoints",
             )?;
             let points = (0..count).map(|_| data.get_u64_le()).collect();
             if addr.valid(ends) {
@@ -187,69 +190,10 @@ impl Catalog {
                 );
             }
         }
-        ensure(data.is_empty())?;
+        ensure(data.is_empty(), "trailing catalog bytes")?;
         Ok(this)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn bounded_candidate_slots_released_by_retirement_and_expiry() {
-        let mut index = Catalog::default();
-        let mut v = Version {
-            moved: None,
-            key: (1, [0; 32]),
-            size: MAX_BODY,
-            base: Base::None,
-            points: vec![0; point_count(MAX_BODY)].into(),
-            time: 1,
-            spans: vec![],
-        };
-        let mut serial = 0;
-        while index.room(&v) {
-            let next = Version {
-                key: (v.key.0 + 1, v.key.1),
-                points: v.points.clone(),
-                spans: vec![],
-                ..v
-            };
-            serial += 1;
-            index.publish(
-                Address {
-                    file: 0,
-                    offset: serial,
-                    bytes: 64,
-                },
-                v,
-            );
-            v = next;
-            assert!(index.slots <= PREFIXES);
-        }
-        let count = index.entries.len();
-        assert_eq!(count, PREFIXES / point_count(MAX_BODY));
-        v.key = (1, [1; 32]);
-        assert!(!index.room(&v));
-        v.base = Base::Named {
-            name: [0; 32],
-            replace: true,
-            selected: false,
-        };
-        assert!(index.room(&v));
-        index.publish(
-            Address {
-                file: 0,
-                offset: serial + 1,
-                bytes: 64,
-            },
-            v,
-        );
-        assert_eq!(index.points.len(), count);
-        assert_eq!(index.entries.len(), count + 1);
-        assert_eq!(index.slots, count * point_count(MAX_BODY));
-        index.expire(3601);
-        assert_eq!(index.slots, 0);
-        assert!(index.entries.is_empty() && index.points.is_empty() && index.prefixes.is_empty());
-    }
-}
+mod tests;

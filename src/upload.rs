@@ -2,8 +2,8 @@
 //! the same request, including bytes represented by COPY.
 use crate::{
     dedup::{
-        Base, FIRST_POINT, MAX_BODY, MAX_LITERAL, Name, Op, POINT_INTERVAL, Parts, Plan, Points,
-        SECOND_POINT, StreamingParts, fingerprint,
+        Base, COPY, FIRST_POINT, LIT_RAW, LIT_ZSTD, MAX_BODY, MAX_LITERAL, Name, Op,
+        POINT_INTERVAL, Parts, Plan, Points, SECOND_POINT, StreamingParts, fingerprint,
     },
     ensure, invalid,
     queue::UPLOAD_BLOCK,
@@ -42,8 +42,10 @@ fn compress<'a>(
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     out.reserve(zstd_safe::compress_bound(raw.len()));
-    ctx.ref_prefix(dict).map_err(|_| invalid())?;
-    ctx.compress2(out, raw).map_err(|_| invalid())?;
+    ctx.ref_prefix(dict)
+        .map_err(|_| invalid("cannot set LIT compression prefix"))?;
+    ctx.compress2(out, raw)
+        .map_err(|_| invalid("LIT compression failed"))?;
     Ok(())
 }
 
@@ -73,7 +75,10 @@ pub(crate) fn digest<'a>(
     let mut points = vec![];
     let mut next = FIRST_POINT;
     for mut bytes in chunks {
-        ensure(hash.count() as usize + bytes.len() <= MAX_BODY)?;
+        ensure(
+            hash.count() as usize + bytes.len() <= MAX_BODY,
+            "upload exceeds body limit",
+        )?;
         if let Some(scanner) = &mut scatter {
             scanner.update(bytes);
         }
@@ -93,7 +98,7 @@ pub(crate) fn digest<'a>(
             }
         }
     }
-    ensure(hash.count() > 0)?;
+    ensure(hash.count() > 0, "empty upload scan")?;
     Ok((*hash.finalize().as_bytes(), points.into()))
 }
 
@@ -124,7 +129,7 @@ impl Block {
 // most one literal into one extra frame. COPY never sends the range.
 pub fn bound(open: &Open, chunks: usize, plan: &Plan) -> io::Result<u32> {
     let header = open.encode()?.len();
-    ensure(header + 8 <= MAX_FRAME)?;
+    ensure(header + 8 <= MAX_FRAME, "OPEN header exceeds frame limit")?;
     let mut size = header + 14 + 12; // OPEN and END
     for op in &plan.ops {
         size += match *op {
@@ -135,7 +140,8 @@ pub fn bound(open: &Open, chunks: usize, plan: &Plan) -> io::Result<u32> {
     if plan.lit > 0 {
         size += 15 * chunks.saturating_sub(1);
     }
-    size.try_into().map_err(|_| invalid())
+    size.try_into()
+        .map_err(|_| invalid("RESERVE size overflow"))
 }
 
 impl Upload {
@@ -155,7 +161,9 @@ impl Upload {
         let mut buf = Vec::new();
         let mut start = 0;
         let mut index = 0;
-        let mut part = chunks.first().ok_or_else(invalid)?;
+        let mut part = chunks
+            .first()
+            .ok_or_else(|| invalid("missing upload chunks"))?;
         let mut compressor = None;
         let mut compressed = Vec::new();
         let mut frames = 0u32;
@@ -163,7 +171,7 @@ impl Upload {
             match op {
                 Op::Copy(at, len) => {
                     frames += 1;
-                    let mut data = vec![1];
+                    let mut data = vec![COPY];
                     data.extend_from_slice(&at.to_le_bytes());
                     data.extend_from_slice(&len.to_le_bytes());
                     let frame = Frame(BODY, id, data.into());
@@ -177,11 +185,13 @@ impl Upload {
                     let mut offset = at as usize;
                     let end = offset + len as usize;
                     while offset < end {
-                        ensure(!stop.is_cancelled())?;
+                        ensure(!stop.is_cancelled(), "upload encoding cancelled")?;
                         while offset >= start + part.len() {
                             start += part.len();
                             index += 1;
-                            part = chunks.get(index).ok_or_else(invalid)?;
+                            part = chunks
+                                .get(index)
+                                .ok_or_else(|| invalid("LIT exceeds source chunks"))?;
                         }
                         let n = (end - offset)
                             .min(MAX_BODY_FRAME - 1)
@@ -203,16 +213,16 @@ impl Upload {
                             }
                         }
                         let (tag, data) = if !compressed.is_empty() && compressed.len() < n {
-                            (2, &compressed[..])
+                            (LIT_ZSTD, &compressed[..])
                         } else {
-                            (0, raw)
+                            (LIT_RAW, raw)
                         };
                         frames += 1;
                         buf.push(BODY);
                         varint(id, &mut buf);
                         varint((1 + data.len()) as u64, &mut buf);
                         buf.push(tag);
-                        if tag == 0 && n >= 4096 {
+                        if tag == LIT_RAW && n >= 4096 {
                             // Share large incompressible literals with the
                             // gateway retry buffer through the h2 write.
                             block.flush(&mut buf, &mut body);
@@ -247,12 +257,12 @@ impl Upload {
             .map(|b| b.bytes.len())
             .sum::<usize>()
             .try_into()
-            .map_err(|_| invalid())?;
+            .map_err(|_| invalid("encoded upload size overflow"))?;
         // Frame count lets outer allow for a change of varint width
         // when remapping the relay id to the WAN id.
         let count = if size == 0 { open.size as u32 } else { frames };
         let payload = [&size.to_be_bytes()[..], &count.to_be_bytes(), &encoded].concat();
-        ensure(payload.len() <= MAX_FRAME)?;
+        ensure(payload.len() <= MAX_FRAME, "encoded OPEN too large")?;
         Ok(Self {
             open: Frame(OPEN, id, payload.into()).bytes(),
             body,
@@ -264,7 +274,7 @@ impl Upload {
 // compress2 always records the content size. An invalid frame will fail
 // in the worker without allocating more than one literal.
 pub fn charge(data: &[u8]) -> usize {
-    if let Some(frame) = data.strip_prefix(&[2]) {
+    if let Some(frame) = data.strip_prefix(&[LIT_ZSTD]) {
         let raw = zstd_safe::get_frame_content_size(frame)
             .ok()
             .flatten()
@@ -276,135 +286,18 @@ pub fn charge(data: &[u8]) -> usize {
 }
 
 pub fn expand(data: Bytes, prefix: &[u8]) -> io::Result<Bytes> {
-    let Some(frame) = data.strip_prefix(&[2]) else {
+    let Some(frame) = data.strip_prefix(&[LIT_ZSTD]) else {
         return Ok(data);
     };
     let mut ctx = DCtx::default();
-    ctx.ref_prefix(prefix).map_err(|_| invalid())?;
-    let mut decoded = vec![0; charge(&data).min(MAX_LITERAL + 1)];
+    ctx.ref_prefix(prefix)
+        .map_err(|_| invalid("cannot set LIT decompression prefix"))?;
+    let mut decoded = vec![LIT_RAW; charge(&data).min(MAX_LITERAL + 1)];
     let n = ctx
         .decompress(&mut decoded[1..], frame)
-        .map_err(|_| invalid())?;
+        .map_err(|_| invalid("LIT decompression failed"))?;
     decoded.truncate(n + 1);
     Ok(decoded.into())
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn malformed_or_oversized_literals_never_expand_past_one_chunk() {
-        for n in [16384, 16385, 8 * 16384] {
-            let compressed = zstd::bulk::compress(&vec![42; n], 3).unwrap();
-            let bytes = Bytes::from([&[2][..], &compressed].concat());
-            assert_eq!(charge(&bytes), 16385);
-            assert_eq!(expand(bytes, &[]).is_ok(), n == 16384);
-        }
-        assert!(expand(Bytes::from_static(b"\x02broken"), &[]).is_err());
-        assert!(scan(&[]).is_err());
-        assert!(scan(&[Bytes::new()]).is_err());
-    }
-
-    #[test]
-    fn threshold_uses_last_16k_across_empty_and_short_chunks() {
-        let mut bytes = vec![0; 32768];
-        blake3::Hasher::new().finalize_xof().fill(&mut bytes);
-        let chunks = [
-            Bytes::copy_from_slice(&bytes[..16384 + 100]),
-            Bytes::new(),
-            Bytes::copy_from_slice(&bytes[16384 + 100..]),
-            Bytes::from(vec![b'x'; 255]),
-            Bytes::copy_from_slice(&bytes[16384 + 500..16384 + 756]),
-        ];
-        let (hash, points, _) = scan(&chunks).unwrap();
-        for i in [2, 4] {
-            let prior = chunks[..i].concat();
-            assert_eq!(&*prefix(&chunks, i, 0), &prior[prior.len() - 16384..]);
-        }
-        let size = bytes.len() + 511;
-        let open = Open {
-            method: http::Method::POST,
-            tenant: 1,
-            session: None,
-            target: "127.0.0.1:1".parse().unwrap(),
-            path: "/".parse().unwrap(),
-            size,
-            hash,
-            headers: Default::default(),
-            points,
-            base: Base::None,
-        };
-        let upload = Upload::encode(1, &open, &chunks, Plan::full(size)).unwrap();
-        let mut frames = Frames::default();
-        for block in upload.body {
-            frames.push(&block.bytes);
-        }
-        let mut output = Vec::new();
-        while let Some(Frame(BODY, _, data)) = frames.next().unwrap() {
-            if output.len() == bytes.len() {
-                // Very compressible, but below the threshold.
-                assert_eq!((data[0], data.len()), (0, 256));
-            } else if output.len() == bytes.len() + 255 {
-                assert_eq!(data[0], 2);
-                assert!(data.len() < 64);
-            }
-            let dict = &output[output.len().saturating_sub(LIT_PREFIX)..];
-            output.extend_from_slice(&expand(data, dict).unwrap()[1..]);
-        }
-        assert!(output == chunks.concat());
-    }
-
-    #[test]
-    fn scattered_digest_checkpoint_and_literal_slices() {
-        let mut raw = vec![0; 4 * 65536 + 37];
-        blake3::Hasher::new().finalize_xof().fill(&mut raw);
-        let data = Bytes::from(raw);
-        let chunks = [
-            data.slice(..17),
-            data.slice(17..4096),
-            data.slice(4096..16384),
-            data.slice(16384..),
-        ];
-        let (hash, points, parts) = scan(&chunks).unwrap();
-        let contiguous = scan(std::slice::from_ref(&data)).unwrap();
-        assert_eq!(hash, *blake3::hash(&data).as_bytes());
-        assert_eq!(points, contiguous.1);
-        assert_eq!(parts, contiguous.2);
-        let open = Open {
-            method: http::Method::POST,
-            tenant: 1,
-            target: "127.0.0.1:1".parse().unwrap(),
-            path: "/".parse().unwrap(),
-            session: None,
-            headers: Default::default(),
-            size: data.len(),
-            points,
-            hash,
-            base: Base::None,
-        };
-        let upload = Upload::encode(1234, &open, &chunks, Plan::full(data.len())).unwrap();
-        let shared = upload
-            .body
-            .iter()
-            .filter(|b| data.as_ptr_range().contains(&b.bytes.as_ptr()))
-            .map(|b| b.bytes.len())
-            .sum::<usize>();
-        assert!(shared >= data.len() - 8192);
-        let mut frames = Frames::default();
-        let mut decoded = vec![];
-        for chunk in upload.body {
-            frames.push(&chunk.bytes);
-            while let Some(frame) = frames.next().unwrap() {
-                if frame.0 == BODY {
-                    let bytes = expand(
-                        frame.2,
-                        &decoded[decoded.len().saturating_sub(LIT_PREFIX)..],
-                    )
-                    .unwrap();
-                    decoded.extend_from_slice(&bytes[1..]);
-                }
-            }
-        }
-        assert!(decoded == data);
-    }
-}
+mod tests;

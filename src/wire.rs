@@ -27,6 +27,7 @@ pub const READY: u8 = 5;
 pub const MISS: u8 = 6;
 pub const BASE: u8 = 7;
 pub const STORED: u8 = 8;
+// Relay frame displayed as FULL by linkdump. Distinct from a WAN CLOSE code.
 pub const REFUSED: u8 = 9;
 pub const LOAD: u8 = 14;
 // Compact OPEN and grant on the relay hop only.
@@ -56,29 +57,33 @@ pub fn varint(mut n: u64, buf: &mut Vec<u8>) {
     buf.push(n as u8);
 }
 
-pub fn number(input: &mut &[u8]) -> io::Result<Option<u64>> {
+fn partial_number(input: &mut &[u8], field: &'static str) -> io::Result<Option<u64>> {
     let mut n = 0;
     for shift in (0..64).step_by(7) {
         let Some((&b, rest)) = input.split_first() else {
             return Ok(None);
         };
         *input = rest;
-        ensure(shift != 63 || b <= 1)?;
+        ensure(shift != 63 || b <= 1, field)?;
         n |= u64::from(b & 127) << shift;
         if b < 128 {
             return Ok(Some(n));
         }
     }
-    Err(invalid())
+    Err(invalid(field))
+}
+
+pub fn number(input: &mut &[u8], field: &'static str) -> io::Result<u64> {
+    partial_number(input, field)?.ok_or_else(|| invalid(field))
 }
 
 pub fn put(value: &[u8], buf: &mut Vec<u8>) {
     varint(value.len() as u64, buf);
     buf.extend_from_slice(value);
 }
-pub fn take<'a>(input: &mut &'a [u8]) -> io::Result<&'a [u8]> {
-    let n = number(input)?.ok_or_else(invalid)? as usize;
-    input.split_off(..n).ok_or_else(invalid)
+pub fn take<'a>(input: &mut &'a [u8], field: &'static str) -> io::Result<&'a [u8]> {
+    let n = number(input, field)? as usize;
+    input.split_off(..n).ok_or_else(|| invalid(field))
 }
 
 #[derive(Debug)]
@@ -166,10 +171,10 @@ impl Frames {
             let Some((&tag, mut rest)) = self.0.split_first() else {
                 return Ok(None);
             };
-            let Some(id) = number(&mut rest)? else {
+            let Some(id) = partial_number(&mut rest, "invalid frame stream id")? else {
                 return Ok(None);
             };
-            let Some(n) = number(&mut rest)? else {
+            let Some(n) = partial_number(&mut rest, "invalid frame payload length")? else {
                 return Ok(None);
             };
             ensure(
@@ -178,6 +183,7 @@ impl Frames {
                 } else {
                     MAX_FRAME as u64
                 },
+                "frame payload too large",
             )?;
             let Some(data) = rest.get(..n as usize) else {
                 return Ok(None);
@@ -202,22 +208,26 @@ fn headers(map: &HeaderMap, buf: &mut Vec<u8>) {
 fn read_headers(mut input: &[u8]) -> io::Result<HeaderMap> {
     let mut map = HeaderMap::new();
     while !input.is_empty() {
-        let name = HeaderName::from_bytes(take(&mut input)?).map_err(|_| invalid())?;
-        let value = HeaderValue::from_bytes(take(&mut input)?).map_err(|_| invalid())?;
-        map.try_append(name, value).map_err(|_| invalid())?;
+        let name = HeaderName::from_bytes(take(&mut input, "invalid header name")?)
+            .map_err(|_| invalid("invalid header name"))?;
+        let value = HeaderValue::from_bytes(take(&mut input, "invalid header value")?)
+            .map_err(|_| invalid("invalid header value"))?;
+        map.try_append(name, value)
+            .map_err(|_| invalid("too many header fields"))?;
     }
     Ok(map)
 }
 pub fn response(status: http::StatusCode, map: &HeaderMap) -> io::Result<Bytes> {
     let mut buf = status.as_u16().to_be_bytes().to_vec();
     headers(map, &mut buf);
-    ensure(buf.len() <= MAX_FRAME)?;
+    ensure(buf.len() <= MAX_FRAME, "HEADERS frame too large")?;
     Ok(buf.into())
 }
 pub fn read_response(input: &[u8]) -> io::Result<(http::StatusCode, HeaderMap)> {
-    ensure(input.len() >= 2)?;
+    ensure(input.len() >= 2, "truncated HEADERS status")?;
     Ok((
-        http::StatusCode::from_u16((&input[..2]).get_u16()).map_err(|_| invalid())?,
+        http::StatusCode::from_u16((&input[..2]).get_u16())
+            .map_err(|_| invalid("invalid HEADERS status"))?,
         read_headers(&input[2..])?,
     ))
 }
@@ -266,34 +276,39 @@ impl Open {
             buf.extend_from_slice(&point.to_le_bytes());
         }
         headers(&self.headers, &mut buf);
-        ensure(buf.len() <= MAX_FRAME)?;
+        ensure(buf.len() <= MAX_FRAME, "OPEN frame too large")?;
         Ok(buf.into())
     }
     pub fn decode(mut input: &[u8]) -> io::Result<Self> {
-        ensure(input.len() >= 17)?;
+        ensure(input.len() >= 17, "truncated OPEN prefix")?;
         let tenant = input.get_i64();
         let session = match input.get_u8() {
             0 => None,
             1 => Some(input.get_u64()),
-            _ => return Err(invalid()),
+            _ => return Err(invalid("invalid OPEN session tag")),
         };
-        let target = str::from_utf8(take(&mut input)?)
-            .map_err(|_| invalid())?
+        let target = str::from_utf8(take(&mut input, "invalid OPEN target")?)
+            .map_err(|_| invalid("non-UTF-8 OPEN target"))?
             .parse()
-            .map_err(|_| invalid())?;
-        let method = http::Method::from_bytes(take(&mut input)?).map_err(|_| invalid())?;
-        ensure(method != http::Method::CONNECT)?;
-        let path = http::uri::PathAndQuery::try_from(take(&mut input)?).map_err(|_| invalid())?;
-        ensure(path.as_str().starts_with('/'))?;
-        let size = number(&mut input)?.ok_or_else(invalid)? as usize;
-        ensure(input.len() >= 33)?;
+            .map_err(|_| invalid("invalid OPEN target"))?;
+        let method = http::Method::from_bytes(take(&mut input, "invalid OPEN method")?)
+            .map_err(|_| invalid("invalid OPEN method"))?;
+        ensure(method != http::Method::CONNECT, "CONNECT in OPEN")?;
+        let path = http::uri::PathAndQuery::try_from(take(&mut input, "invalid OPEN path")?)
+            .map_err(|_| invalid("invalid OPEN path"))?;
+        ensure(
+            path.as_str().starts_with('/'),
+            "OPEN path must start with /",
+        )?;
+        let size = number(&mut input, "invalid OPEN size")? as usize;
+        ensure(input.len() >= 33, "truncated OPEN digest or base tag")?;
         let mut hash = [0; 32];
         input.copy_to_slice(&mut hash);
         let base = match input.get_u8() {
             0 => Base::None,
             1 => Base::Ask,
             tag @ (2 | 3) => {
-                ensure(input.len() >= 33)?;
+                ensure(input.len() >= 33, "truncated OPEN base name or flags")?;
                 let mut name = [0; 32];
                 input.copy_to_slice(&mut name);
                 let replace = input.get_u8() != 0;
@@ -303,16 +318,25 @@ impl Open {
                     selected: tag == 3,
                 }
             }
-            _ => return Err(invalid()),
+            _ => return Err(invalid("invalid OPEN base tag")),
         };
-        ensure(size != 0 || (base == Base::None && hash == *blake3::hash(b"").as_bytes()))?;
-        let count = number(&mut input)?.ok_or_else(invalid)? as usize;
-        ensure(size <= MAX_BODY && count == point_count(size) && input.len() >= count * 8)?;
+        ensure(
+            size != 0 || (base == Base::None && hash == *blake3::hash(b"").as_bytes()),
+            "invalid empty OPEN digest or base",
+        )?;
+        let count = number(&mut input, "invalid OPEN checkpoint count")? as usize;
+        ensure(
+            size <= MAX_BODY && count == point_count(size) && input.len() >= count * 8,
+            "invalid OPEN size or checkpoint table",
+        )?;
         let points: Points = (0..count).map(|_| input.get_u64_le()).collect();
         let mut headers = read_headers(input)?;
         // The gate owns HTTP/1 framing. Do not allow a second framing
         // mode even if a relay sends an unexpected OPEN.
-        ensure(!headers.contains_key("transfer-encoding"))?;
+        ensure(
+            !headers.contains_key("transfer-encoding"),
+            "transfer-encoding in OPEN",
+        )?;
         for value in headers.values_mut() {
             value.set_sensitive(true);
         }
@@ -340,7 +364,7 @@ pub fn dump(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
     loop {
         let n = input.read(&mut buf)?;
         if n == 0 {
-            return ensure(frames.0.is_empty());
+            return ensure(frames.0.is_empty(), "truncated frame at EOF");
         }
         frames.push(&buf[..n]);
         while let Some((frame, _)) = unpack.next(&mut frames)? {
@@ -356,54 +380,4 @@ pub fn dump(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn empty_body_requires_its_digest_and_no_base() {
-        let mut open = Open {
-            method: http::Method::POST,
-            tenant: 1,
-            session: None,
-            target: "127.0.0.1:1".parse().unwrap(),
-            path: "/".parse().unwrap(),
-            headers: Default::default(),
-            size: 1,
-            hash: [0; 32],
-            base: Base::None,
-            points: Default::default(),
-        };
-        let bytes = open.encode().unwrap();
-        assert_eq!(Open::decode(&bytes).unwrap().hash, [0; 32]);
-        // Digest, base tag and checkpoint count are the last 34 bytes.
-        assert!(Open::decode(&bytes[..bytes.len() - 34]).is_err());
-        open.size = 0;
-        assert!(Open::decode(&open.encode().unwrap()).is_err());
-        open.hash = *blake3::hash(b"").as_bytes();
-        open.method = http::Method::GET;
-        assert_eq!(
-            Open::decode(&open.encode().unwrap()).unwrap().method,
-            http::Method::GET
-        );
-        open.base = Base::Ask;
-        assert!(Open::decode(&open.encode().unwrap()).is_err());
-    }
-    #[test]
-    fn fragmented_future_and_truncated() {
-        let mut buf = vec![];
-        Frame::control(100, 9, b"skip").write(&mut buf);
-        Frame(BODY, 98765, Bytes::from(vec![5; MAX_BODY_FRAME])).write(&mut buf);
-        let mut frames = Frames::default();
-        for b in &buf[..buf.len() - 1] {
-            frames.push(&[*b]);
-            assert!(frames.next().unwrap().is_none());
-        }
-        frames.push(buf.last_chunk::<1>().unwrap());
-        let Frame(tag, id, data) = frames.next().unwrap().unwrap();
-        assert_eq!((tag, id, data.len()), (BODY, 98765, MAX_BODY_FRAME));
-        let mut out = vec![];
-        dump(&buf[..], &mut out).unwrap();
-        assert_eq!(out, b"BODY stream=98765 bytes=16384\n");
-        assert!(dump(&buf[..buf.len() - 1], io::sink()).is_err());
-        assert!(dump(&[0xff; 12][..], io::sink()).is_err());
-    }
-}
+mod tests;

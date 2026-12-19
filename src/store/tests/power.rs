@@ -2,16 +2,12 @@
 //! entries for freshly allocated logs can survive as zero-filled files.
 //! SIGKILL alone would leave dirty pages in the kernel's page cache.
 use super::*;
-use crate::{
-    inner::{Inner, Receiver},
-    wire::*,
-};
+use crate::{inner::Inner, wire::*};
 use std::{
     io::{BufRead, BufReader, Write as _},
     path::PathBuf,
     process::{Command, Stdio},
 };
-use tokio::sync::mpsc;
 
 fn image() -> Option<PathBuf> {
     std::env::var_os("OL_POWER_CHILD").map(PathBuf::from)
@@ -108,20 +104,12 @@ async fn verify(root: &Path, seq: u64) {
 
     // Exercise the actual gate and HTTP/1 writer. A missing predecessor
     // offers BASE or MISS, a surviving COPY must deliver the precise bytes.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let target = listener.local_addr().unwrap();
-    let (seen, mut requests) = mpsc::channel(2);
-    let server = crate::test_server::serve(listener, move |request| async move {
-        seen.send(request.into_body()).await.unwrap();
-        http::Response::new(crate::test_server::full("ok"))
-    });
+    let (target, mut requests, server) = crate::test_support::upstream(2).await;
     let inner = Arc::new(Inner::with_store(vec![target], store));
     inner
         .ready
         .store(true, std::sync::atomic::Ordering::Release);
-    let (tx, mut data) = mpsc::channel(16);
-    let (control, mut replies) = mpsc::channel(16);
-    let mut rx = Receiver::new(inner, tx, control);
+    let (mut rx, mut data, mut replies) = crate::test_support::receiver(inner, 16);
     for (id, expected) in [(1, BASE), (2, MISS), (3, READY)] {
         let mut o = open(1, &b);
         o.target = target.into();
@@ -163,7 +151,7 @@ async fn power_loss() {
         return;
     }
     for point in ["before", "moved", "checkpointed", "unlinked"] {
-        let scratch = Temp::new();
+        let scratch = Temp::create();
         let live = scratch.0.join("live");
         let image = scratch.0.join("synced");
         fs::create_dir(&live).unwrap();

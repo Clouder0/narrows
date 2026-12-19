@@ -3,7 +3,6 @@
 //! real. Its address and certificate never enter a vector.
 use super::*;
 use crate::relay::{Attempt, Relay};
-use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::sync::oneshot;
 
 fn attempt(tenant: i64, data: Bytes) -> Attempt {
@@ -52,16 +51,7 @@ pub(super) struct Capture {
 }
 
 pub(super) async fn capture() -> Capture {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let tls = || {
-        let mut roots = RootCertStore::empty();
-        roots.add(cert.cert.der().clone()).unwrap();
-        Tls {
-            roots,
-            chain: vec![cert.cert.der().clone()],
-            key: PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-        }
-    };
+    let tls = crate::test_support::localhost_tls();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let relay =
@@ -82,7 +72,7 @@ pub(super) async fn capture() -> Capture {
                 Ok::<_, io::Error>(Response::new(reply.await.unwrap()))
             }
         });
-        let _ = edge_server()
+        let _ = relay_server()
             .serve_connection(TokioIo::new(socket), service)
             .await;
     });
@@ -93,9 +83,11 @@ pub(super) async fn capture() -> Capture {
     read(&mut control, &mut commands, 5).await;
     assert_eq!(commands, [1, 0, 2, 7, 3]);
     let (tx, mut rx) = mpsc::channel::<Bytes>(8);
-    ack.send(crate::test_server::stream(async_stream::try_stream! {
-        while let Some(bytes) = rx.recv().await {yield bytes;}
-    }))
+    ack.send(crate::test_support::server::stream(
+        async_stream::try_stream! {
+            while let Some(bytes) = rx.recv().await {yield bytes;}
+        },
+    ))
     .unwrap();
     let mut z = zstd::stream::write::Encoder::new(vec![], 3).unwrap();
     let mut send = |bytes: &[u8]| {

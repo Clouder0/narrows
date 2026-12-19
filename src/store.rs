@@ -8,10 +8,9 @@ mod reader;
 mod reclaim;
 
 use crate::{
+    RETENTION_SECS, Volume,
     dedup::{Base, MAX_BODY, MAX_PARTS, Name, Points, point_count, write_parts},
-    ensure,
-    index::{Volume, now},
-    invalid,
+    ensure, invalid, is_fresh, now,
     wire::Open,
 };
 use bytes::Bytes;
@@ -25,7 +24,13 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
+
+// Each log head and relocation bucket can span one rotation interval.
+const ROTATION_SECS: u64 = 300;
+const SEGMENT_LIFETIME_SECS: u64 = RETENTION_SECS + ROTATION_SECS;
+// Time allowed for recovery or relocation after the first file expires.
+const RECLAIM_GRACE_SECS: u64 = 300;
 
 type Key = (i64, Name);
 
@@ -36,16 +41,6 @@ pub struct Store {
     replies: Arc<Semaphore>,
     #[cfg(test)]
     _scratch: Option<Temp>,
-}
-
-struct Reply {
-    data: Vec<u8>,
-    _charge: OwnedSemaphorePermit,
-}
-impl AsRef<[u8]> for Reply {
-    fn as_ref(&self) -> &[u8] {
-        &self.data
-    }
 }
 
 impl Store {
@@ -86,11 +81,11 @@ impl Store {
         let (file, addr) = {
             let mut log = self.log.lock().unwrap();
             let time = log.now();
-            ensure(!log.backwards)?;
+            ensure(!log.backwards, "store clock went backwards")?;
             let Some(entry) = log.index.entries.get_mut(&key) else {
                 return Ok(None);
             };
-            if time.saturating_sub(entry.used) >= 3600 {
+            if !is_fresh(entry.used, time) {
                 return Ok(None);
             }
             let addr = entry.addr;
@@ -104,7 +99,7 @@ impl Store {
         };
         let bytes = reader::load(&file, addr, VERSION)?;
         let version = Version::decode(&bytes)?;
-        ensure(version.key == key)?;
+        ensure(version.key == key, "VERSION key mismatch")?;
         Ok(Some(version))
     }
 
@@ -132,10 +127,7 @@ impl Store {
         data.extend_from_slice(&key.1);
         write_parts(&parts, &mut data);
         let used = charge.split(data.len()).unwrap();
-        Some(Bytes::from_owner(Reply {
-            data,
-            _charge: used,
-        }))
+        Some(crate::held_bytes(data, used))
     }
 
     pub fn begin(&self, open: &Open) -> io::Result<Option<Write<'_>>> {
@@ -254,7 +246,10 @@ impl Write<'_> {
         len: u32,
         mut emit: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut reader = self.base.take().ok_or_else(invalid)?;
+        let mut reader = self
+            .base
+            .take()
+            .ok_or_else(|| invalid("COPY without a base"))?;
         reader.range(self.store, at, len, |s, b| {
             emit(b)?;
             // Leave enough entries to finish even a maximum-size body
@@ -275,7 +270,7 @@ impl Write<'_> {
     }
 
     fn publish(mut self) -> io::Result<Bytes> {
-        ensure(!self.failed)?;
+        ensure(!self.failed, "cannot publish failed write")?;
         let reread = self
             .base
             .take()
@@ -287,10 +282,13 @@ impl Write<'_> {
             layout.visit(s);
         }
         let mut log = self.store.log.lock().unwrap();
-        ensure(log.index.room(&self.v))?;
+        ensure(log.index.room(&self.v), "catalog capacity exceeded")?;
         // Retirement fences publication even for an upload that obtained
         // its COPY ranges or flushed literals before the move began.
-        ensure(self.v.spans.iter().all(|s| s.addr.valid(&log.ends)))?;
+        ensure(
+            self.v.spans.iter().all(|s| s.addr.valid(&log.ends)),
+            "stale span at publication",
+        )?;
         if layout.seeks > 32
             || reread
             || self
@@ -319,11 +317,6 @@ fn compact(log: &mut Log, spans: Vec<Span>, group: Option<u64>) -> io::Result<Ve
         let bytes = frame(DATA, buf)?;
         let time = log.now();
         let addr = log.write_frame(&bytes, time, group)?;
-        #[cfg(test)]
-        {
-            log.written[0] -= bytes.len() as u64;
-            log.written[3] += bytes.len() as u64;
-        }
         out.push(span(addr, buf.len()));
         buf.clear();
         Ok(())
@@ -346,39 +339,16 @@ fn compact(log: &mut Log, spans: Vec<Span>, group: Option<u64>) -> io::Result<Ve
 }
 
 #[cfg(test)]
-pub(crate) struct Temp(pub(crate) std::path::PathBuf);
-#[cfg(test)]
-impl Temp {
-    pub(crate) fn new() -> Self {
-        Self::under(&std::path::PathBuf::from(
-            std::env::var_os("BADJACK_TEST_DIR").unwrap_or_else(|| "/var/tmp".into()),
-        ))
-    }
-
-    fn under(root: &Path) -> Self {
-        let dir = root.join(format!("origin-log-{:032x}", rand::random::<u128>()));
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-}
-#[cfg(test)]
-impl Drop for Temp {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
+use crate::test_support::Temp;
 #[cfg(test)]
 impl Default for Store {
     fn default() -> Self {
-        let dir = Temp::new();
+        let dir = Temp::create();
         let mut store = Self::open(&dir.0).unwrap();
         store._scratch = Some(dir);
         store
     }
 }
-
-#[cfg(test)]
-mod replay;
 
 #[cfg(test)]
 mod tests;

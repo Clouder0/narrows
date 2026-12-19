@@ -1,22 +1,16 @@
 //! A clock that went back more than the tolerance while the inner was stopped
 //! empties the volume at start; the operator's only signal is one error line.
+pub mod support;
 use std::{
     io::{BufRead, BufReader},
-    process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[test]
 fn backward_step_while_stopped_is_logged_at_start() {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("BADJACK_TEST_DIR").unwrap_or_else(|| "/var/tmp".into()),
-    )
-    .join(format!("clock-{:032x}", rand::random::<u128>()));
-    std::fs::create_dir(&root).unwrap();
-    let _cleanup = scopeguard::guard(&root, |path| {
-        let _ = std::fs::remove_dir_all(path);
-    });
+    let dir = support::Temp::create();
+    let root = &dir.0;
     // The volume file as the store writes it: id, last seen UTC second, next file id.
     let old = [0x5a; 16];
     let now = SystemTime::now()
@@ -30,19 +24,12 @@ fn backward_step_while_stopped_is_logged_at_start() {
     std::fs::write(root.join("volume"), volume).unwrap();
 
     let wan = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_origin-inner"))
-        .arg(wan.local_addr().unwrap().to_string())
-        .arg("--tunnel")
-        .arg(&root)
-        .arg("127.0.0.1:9")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut child = scopeguard::guard(child, |mut p| {
-        let _ = p.kill();
-        let _ = p.wait();
-    });
+    let mut child = support::start_inner(
+        env!("CARGO_BIN_EXE_origin-inner"),
+        wan.local_addr().unwrap(),
+        root,
+        "127.0.0.1:9".parse().unwrap(),
+    );
     let stderr = child.stderr.take().unwrap();
     let (lines, log) = mpsc::channel();
     std::thread::spawn(move || {

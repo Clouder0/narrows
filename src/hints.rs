@@ -1,13 +1,14 @@
 //! A lost, outdated or unreadable snapshot is equivalent to an empty cache.
 //! The only payloads here are fingerprints, lengths and index metadata.
 use crate::{
+    Volume,
     dedup::{Name, Part, Parts, Points, point_count, read_parts, write_parts},
-    ensure,
-    index::{Index, Volume, now},
+    ensure, is_fresh, now,
     wire::take,
 };
 use bytes::Buf;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -18,10 +19,26 @@ use std::{
 pub const LIMIT: usize = 128 << 20;
 const MAGIC: &[u8] = b"BJH3";
 
+type Key = (i64, Name);
+
+// One age node per live key. Insertion order breaks ties between
+// candidates with the same tenant and prefix checkpoint.
+struct Entry {
+    points: Points,
+    parts: Parts,
+    used: u64,
+    order: u64,
+    cost: usize,
+}
+
 pub struct Hints {
-    limit: usize,
     pub volume: Volume,
-    pub index: Index<Parts>,
+    entries: BTreeMap<Key, Entry>,
+    by_age: BTreeSet<(u64, u64, Key)>,
+    prefixes: BTreeMap<(i64, u64, u64), Name>,
+    next: u64,
+    charged: usize,
+    limit: usize,
 }
 
 impl Default for Hints {
@@ -33,10 +50,99 @@ impl Default for Hints {
 impl Hints {
     pub fn new(limit: usize) -> Self {
         Self {
-            limit,
             volume: [0; 16],
-            index: Index::new(limit),
+            entries: BTreeMap::new(),
+            by_age: BTreeSet::new(),
+            prefixes: BTreeMap::new(),
+            next: 0,
+            charged: 0,
+            limit,
         }
+    }
+
+    fn expire(&mut self, time: u64) {
+        while let Some(&(used, _, key)) = self.by_age.first() {
+            if is_fresh(used, time) {
+                break;
+            }
+            self.remove(key);
+        }
+    }
+
+    fn remove(&mut self, key: Key) {
+        if let Some(entry) = self.entries.remove(&key) {
+            self.charged -= entry.cost;
+            self.by_age.remove(&(entry.used, entry.order, key));
+            for &hash in entry.points.iter() {
+                self.prefixes.remove(&(key.0, hash, entry.order));
+            }
+        }
+    }
+
+    /// Entries displaced by capacity only, excluding expiry and replacement.
+    fn insert(&mut self, key: Key, points: Points, parts: Parts, time: u64) -> u64 {
+        // Charge both trees, Arc headers and partially filled B-tree nodes.
+        let cost = 512 + points.len() * 160 + parts.len() * size_of::<Part>();
+        self.remove(key);
+        self.expire(time);
+        if cost > self.limit {
+            return 0;
+        }
+        let mut evictions = 0;
+        while self.charged + cost > self.limit {
+            let &(_, _, oldest) = self.by_age.first().unwrap();
+            self.remove(oldest);
+            evictions += 1;
+        }
+        self.next += 1;
+        let order = self.next;
+        self.charged += cost;
+        for &hash in points.iter() {
+            self.prefixes.insert((key.0, hash, order), key.1);
+        }
+        self.by_age.insert((time, order, key));
+        self.entries.insert(
+            key,
+            Entry {
+                points,
+                parts,
+                used: time,
+                order,
+                cost,
+            },
+        );
+        evictions
+    }
+
+    pub fn best(&mut self, tenant: i64, points: &[u64], time: u64) -> Option<(Name, Parts)> {
+        self.expire(time);
+        for &hash in points.iter().rev() {
+            if let Some((_, &name)) = self
+                .prefixes
+                .range((tenant, hash, 0)..=(tenant, hash, u64::MAX))
+                .next_back()
+            {
+                let key = (tenant, name);
+                let entry = self.entries.get_mut(&key)?;
+                if entry.used != time {
+                    self.by_age.remove(&(entry.used, entry.order, key));
+                    self.by_age.insert((time, entry.order, key));
+                    entry.used = time;
+                }
+                return Some((name, entry.parts.clone()));
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub fn parts_mut(&mut self, tenant: i64, name: Name) -> &mut Parts {
+        &mut self.entries.get_mut(&(tenant, name)).unwrap().parts
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub fn bind(&mut self, volume: Volume) {
@@ -54,16 +160,15 @@ impl Hints {
         points: Points,
         parts: Parts,
         replaced: Option<Name>,
+        clock: impl FnOnce() -> u64,
     ) -> u64 {
         if let Some(old) = replaced {
-            self.index.retire((tenant, old), false);
+            self.remove((tenant, old));
         }
         if points.is_empty() {
             return 0;
         }
-        let bytes = parts.len() * size_of::<Part>();
-        self.index
-            .insert((tenant, name), points, parts, bytes, now())
+        self.insert((tenant, name), points, parts, clock())
     }
 
     pub fn save(cache: &Mutex<Self>, path: &Path) -> io::Result<()> {
@@ -74,9 +179,8 @@ impl Hints {
         // Hold the lock only to pin immutable metadata, never during I/O.
         let (volume, mut rows) = {
             let mut hints = cache.lock().unwrap();
-            hints.index.expire(now());
+            hints.expire(now());
             let rows = hints
-                .index
                 .entries
                 .iter()
                 .map(|(&(tenant, name), e)| {
@@ -86,7 +190,7 @@ impl Hints {
                         tenant,
                         name,
                         e.points.clone(),
-                        e.value.clone(),
+                        e.parts.clone(),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -139,15 +243,21 @@ impl Hints {
         fs::File::open(path)?
             .take(limit as u64 + 1)
             .read_to_end(&mut bytes)?;
-        ensure(bytes.len() <= limit && bytes.len() >= 52)?;
+        ensure(
+            bytes.len() <= limit && bytes.len() >= 52,
+            "invalid hint snapshot size",
+        )?;
         let (mut data, digest) = bytes.split_at(bytes.len() - 32);
-        ensure(blake3::hash(data).as_bytes() == digest && data.starts_with(MAGIC))?;
+        ensure(
+            blake3::hash(data).as_bytes() == digest && data.starts_with(MAGIC),
+            "invalid hint snapshot checksum or magic",
+        )?;
         data.advance(4);
         let mut hints = Self::new(limit);
         data.copy_to_slice(&mut hints.volume);
         let time = now();
         while !data.is_empty() {
-            ensure(data.len() >= 52)?;
+            ensure(data.len() >= 52, "truncated hint entry")?;
             let used = data.get_u64_le();
             let tenant = data.get_i64_le();
             let mut name = [0; 32];
@@ -157,16 +267,18 @@ impl Hints {
                 count > 0
                     && count <= point_count(crate::dedup::MAX_BODY)
                     && data.len() >= count * 8,
+                "invalid hint checkpoint count",
             )?;
             let points: Points = (0..count).map(|_| data.get_u64_le()).collect();
-            let parts = read_parts(take(&mut data)?)?;
+            let parts = read_parts(take(&mut data, "invalid hint parts length")?)?;
             let size = parts.iter().map(|part| part.len as usize).sum();
-            ensure(count == point_count(size))?;
-            if used <= time && time - used < 3600 {
-                let bytes = parts.len() * size_of::<Part>();
-                hints
-                    .index
-                    .insert((tenant, name), points, parts, bytes, used);
+            ensure(
+                count == point_count(size),
+                "hint checkpoints disagree with parts",
+            )?;
+            // Unlike a live entry, a snapshot from the future is untrusted.
+            if used <= time && is_fresh(used, time) {
+                hints.insert((tenant, name), points, parts, used);
             }
         }
         Ok(hints)
@@ -174,175 +286,4 @@ impl Hints {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        dedup::{Base, Plan},
-        store::Store,
-        wire::Open,
-    };
-
-    #[test]
-    fn hints_vectors() {
-        use crate::carrier::vectors::{VOLUME, golden};
-        let dir = crate::store::Temp::new();
-        let path = dir.0.join("hints");
-        let mut hints = Hints::default();
-        hints.bind(VOLUME);
-        let time = || 1_800_000_000;
-        for (id, tenant) in [(1, 42), (2, 17)] {
-            let bytes = document(id, 0);
-            let (hash, points) = crate::upload::digest_body(&bytes);
-            let parts = crate::fingerprint(&bytes).unwrap();
-            hints
-                .index
-                .insert((tenant, hash), points, parts, 0, time() - id as u64);
-        }
-        let cache = Mutex::new(hints);
-        Hints::save_at(&cache, &path, time).unwrap();
-        let bytes = fs::read(&path).unwrap();
-        golden("hints", &bytes);
-        let restored = Hints::read_at(&path, LIMIT, time).unwrap();
-        assert_eq!(restored.index.entries.len(), 2);
-        Hints::save_at(&Mutex::new(restored), &path, time).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-    }
-
-    fn document(id: usize, round: usize) -> Vec<u8> {
-        serde_json::to_vec(&(
-            "s".repeat(8192),
-            format!("{id:04}{}", "h".repeat(96 * 1024)),
-            format!("{round}{}", "x".repeat(5120)),
-            "tools".repeat(3277),
-        ))
-        .unwrap()
-    }
-
-    fn call(cache: &mut Hints, store: &Store, id: usize, round: usize) -> (usize, usize) {
-        let (ask, lit, base) = turn(cache, store, document(id, round));
-        if round > 0 {
-            let Base::Named { name, .. } = base else {
-                panic!()
-            };
-            assert_eq!(name, *blake3::hash(&document(id, round - 1)).as_bytes());
-        }
-        (ask, lit)
-    }
-
-    fn turn(cache: &mut Hints, store: &Store, body: Vec<u8>) -> (usize, usize, Base) {
-        let (hash, points) = crate::upload::digest_body(&body);
-        let parts = crate::fingerprint(&body).unwrap();
-        let candidate = cache.index.best(42, &points, now());
-        let mut plan = Plan::choose(hash, &parts, candidate, false);
-        let mut open = Open {
-            method: http::Method::POST,
-            tenant: 42,
-            session: Some(1),
-            target: "127.0.0.1:1".parse().unwrap(),
-            path: "/".parse().unwrap(),
-            size: body.len(),
-            hash,
-            headers: Default::default(),
-            points,
-            base: plan.base,
-        };
-        let ask = plan.base == Base::Ask;
-        if ask {
-            let reply = store.best(&open).unwrap();
-            let candidate = if reply.is_empty() {
-                None
-            } else {
-                Some((
-                    *reply.first_chunk().unwrap(),
-                    read_parts(&reply[32..]).unwrap(),
-                ))
-            };
-            plan = Plan::choose(hash, &parts, candidate, true);
-            open.base = plan.base;
-        }
-        let mut write = store.begin(&open).unwrap().unwrap();
-        write.append(&body);
-        assert_eq!(write.commit().as_ref(), hash);
-        cache.stored(open.tenant, hash, open.points, parts, plan.base.replaced());
-        (usize::from(ask), plan.lit, plan.base)
-    }
-
-    #[test]
-    fn two_live_branches_sharing_prefix() {
-        let store = Store::default();
-        let mut hints = Hints::default();
-        hints.bind(store.volume);
-        for round in 0..6 {
-            for b in 0..2 {
-                let body = serde_json::to_vec(&(
-                    "s".repeat(700 * 1024),
-                    format!("{b}{}", "q".repeat(70 * 1024)),
-                    (0..round)
-                        .map(|r| format!("{b}-{r}{}", "t".repeat(5000)))
-                        .collect::<Vec<_>>(),
-                ))
-                .unwrap();
-                let (ask, lit, _) = turn(&mut hints, &store, body);
-                if round > 0 {
-                    assert_eq!(ask, 0, "branch {b} round {round} sent {lit} B");
-                    assert!(
-                        (5003..=5012).contains(&lit),
-                        "branch {b} round {round} sent {lit} B"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn lost_hints_shared_prefix_partial_restart_no_extra_literal_bytes() {
-        let path = std::path::PathBuf::from(
-            std::env::var_os("BADJACK_TEST_DIR").unwrap_or_else(|| "/var/tmp".into()),
-        )
-        .join(format!("origin-link-{:032x}", rand::random::<u128>()));
-        let _cleanup = scopeguard::guard(&path, |p| {
-            let _ = fs::remove_file(p);
-        });
-        let run = |clear: bool| {
-            let store = Store::default();
-            let mut hints = Hints::default();
-            hints.bind(store.volume);
-            const N: usize = 32;
-            for id in 0..N {
-                call(&mut hints, &store, id, 0);
-            }
-            assert_eq!(hints.index.entries.len(), N);
-            if clear {
-                hints = Hints::default();
-                hints.bind(store.volume);
-            }
-            let mut lit = 0;
-            let mut asks = [0; N];
-            for round in 1..=3 {
-                for (id, count) in asks.iter_mut().enumerate() {
-                    if clear && round == 1 && id == N / 2 {
-                        Hints::save(&Mutex::new(hints), &path).unwrap();
-                        let bytes = fs::read(&path).unwrap();
-                        assert!(bytes.len() < N * 512);
-                        hints = Hints::load(&path).unwrap();
-                        hints.bind(store.volume);
-                        assert_eq!(hints.index.entries.len(), N / 2);
-                        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-                        assert!(Hints::load(&path).is_err());
-                    }
-                    let (ask, sent) = call(&mut hints, &store, id, round);
-                    *count += ask;
-                    lit += sent;
-                }
-            }
-            assert_eq!(asks, [usize::from(clear); N]);
-            assert_eq!(hints.index.entries.len(), N);
-            hints.bind([17; 16]);
-            assert!(hints.index.entries.is_empty());
-            lit
-        };
-        let warm = run(false);
-        assert!(warm > 0 && warm < 32 * 3 * 6000);
-        assert_eq!(warm, run(true));
-    }
-}
+mod tests;

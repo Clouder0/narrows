@@ -95,7 +95,7 @@ impl Store {
                 .entries
                 .iter()
                 .filter(|(_, e)| e.files & mask != 0)
-                .map(|(&k, e)| (std::cmp::Reverse(e.used / 300), e.addr, k))
+                .map(|(&k, e)| (std::cmp::Reverse(e.used / ROTATION_SECS), e.addr, k))
                 .collect::<Vec<_>>();
             (
                 log.retiring.clone(),
@@ -107,7 +107,7 @@ impl Store {
                     .min()
                     .unwrap()
                     .max(if startup { time } else { 0 })
-                    + 300,
+                    + RECLAIM_GRACE_SECS,
             )
         };
         // The last use of a shared range is the latest of its users.
@@ -154,7 +154,7 @@ impl Store {
                 && self
                     .relocate(
                         &mut v,
-                        bucket.0 * 300 + 3900,
+                        bucket.0 * ROTATION_SECS + SEGMENT_LIFETIME_SECS,
                         &victims,
                         &mut moved,
                         deadline,

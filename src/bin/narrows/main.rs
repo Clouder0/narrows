@@ -1,4 +1,7 @@
 //! Standalone HTTP entry point. One route, one link attempt, no direct dial.
+#[macro_use]
+#[path = "../../logging.rs"]
+mod logging;
 mod config;
 #[path = "../common/listener.rs"]
 mod listener;
@@ -295,7 +298,8 @@ impl Drop for Access {
         } else {
             "LIT"
         });
-        eprintln!(
+        link_log!(
+            access,
             "method={} route={} status={} in={} out={} up={} copy={} lit={} head_us={} total_us={} outcome={}",
             self.method,
             self.route,

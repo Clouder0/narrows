@@ -110,7 +110,10 @@ pub fn sample(local: SocketAddr, peer: SocketAddr) -> io::Result<Sample> {
     let mut reply = [0; 4096];
     let (_, n) = recv(&fd, &mut reply[..], RecvFlags::empty())?;
     // Skip nlmsghdr and inet_diag_msg, then read aligned attributes.
-    ensure(n >= 88 && (&reply[4..]).get_u16_ne() == 20)?;
+    ensure(
+        n >= 88 && (&reply[4..]).get_u16_ne() == 20,
+        "invalid INET_DIAG reply",
+    )?;
     let mut attrs = &reply[88..n];
     let mut stats = Sample::default();
     let mut bbr = 0;
@@ -118,7 +121,10 @@ pub fn sample(local: SocketAddr, peer: SocketAddr) -> io::Result<Sample> {
         let mut field = attrs;
         let len = field.get_u16_ne() as usize;
         let kind = field.get_u16_ne();
-        ensure(len >= 4 && len <= attrs.len())?;
+        ensure(
+            len >= 4 && len <= attrs.len(),
+            "invalid INET_DIAG attribute length",
+        )?;
         match kind {
             16 if len >= 12 => {
                 let bw = field.get_u32_ne() as u64 | (field.get_u32_ne() as u64) << 32;
@@ -138,7 +144,9 @@ pub fn sample(local: SocketAddr, peer: SocketAddr) -> io::Result<Sample> {
             }
             _ => {}
         }
-        attrs = attrs.get(len.next_multiple_of(4)..).ok_or_else(invalid)?;
+        attrs = attrs
+            .get(len.next_multiple_of(4)..)
+            .ok_or_else(|| invalid("truncated INET_DIAG padding"))?;
     }
     if bbr > 0 {
         stats.rate = bbr;
@@ -147,57 +155,4 @@ pub fn sample(local: SocketAddr, peer: SocketAddr) -> io::Result<Sample> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
-    };
-
-    #[tokio::test(start_paused = true)]
-    async fn idle_or_application_limited_intervals_cannot_confirm_a_low_rate() {
-        let mut estimate = Estimate::default();
-        let mut sample = Sample {
-            rate: MIN_RATE,
-            ..Default::default()
-        };
-        estimate.observe(Instant::now(), sample, crate::RATE);
-        for (limited, busy, acked) in [
-            (false, 89_999, 2000), // sparse writes below 90% duty
-            (true, 100_000, 2000), // application-limited even with a long RTT
-            (false, 100_000, 0),   // no new ACK
-        ] {
-            for _ in 0..3 {
-                tokio::time::advance(Duration::from_millis(100)).await;
-                sample.limited = limited;
-                sample.acked += acked;
-                sample.busy_us += busy;
-                estimate.observe(Instant::now(), sample, crate::RATE);
-                assert_eq!(estimate.rate(), 0);
-            }
-        }
-        // A single low observation between healthy ones cannot cut the rate.
-        for rate in [crate::RATE, crate::RATE, MIN_RATE, crate::RATE] {
-            tokio::time::advance(Duration::from_millis(100)).await;
-            sample.rate = rate;
-            sample.acked += (rate / 10) as u64;
-            sample.busy_us += 100_000;
-            estimate.observe(Instant::now(), sample, crate::RATE);
-            assert_ne!(estimate.rate(), MIN_RATE);
-        }
-        assert_eq!(estimate.rate(), crate::RATE);
-    }
-
-    #[tokio::test]
-    async fn reads_live_tuple() {
-        let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listen.local_addr().unwrap();
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        let (mut peer, _) = listen.accept().await.unwrap();
-        client.write_all(&[0; 8192]).await.unwrap();
-        peer.read_exact(&mut [0; 8192]).await.unwrap();
-        peer.write_all(&[1]).await.unwrap();
-        client.read_u8().await.unwrap();
-        assert!(sample(client.local_addr().unwrap(), addr).unwrap().rate > 0);
-    }
-}
+mod tests;

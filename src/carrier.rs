@@ -1,7 +1,6 @@
 mod generation;
 use crate::{
-    Body, FLUSH, ensure,
-    index::Volume,
+    Body, FLUSH, Volume, ensure,
     inner::{Inner, Receiver},
     invalid,
     outer::{Outer, Session, Settings},
@@ -55,7 +54,10 @@ impl Default for Compression {
 }
 impl Compression {
     pub(crate) fn encoder(self) -> io::Result<Encoder> {
-        ensure((10..=23).contains(&self.window_log))?;
+        ensure(
+            (10..=23).contains(&self.window_log),
+            "invalid zstd window_log",
+        )?;
         let mut z = zstd::stream::write::Encoder::new(Vec::new(), self.level)?;
         z.window_log(self.window_log)?;
         Ok(Encoder(z))
@@ -145,18 +147,11 @@ fn server() -> hyper::server::conn::http2::Builder<TokioExecutor> {
     builder
 }
 
-pub fn charged(data: Bytes, permit: tokio::sync::OwnedSemaphorePermit) -> Bytes {
-    struct Charged(Bytes, #[allow(dead_code)] tokio::sync::OwnedSemaphorePermit);
-    impl AsRef<[u8]> for Charged {
-        fn as_ref(&self) -> &[u8] {
-            &self.0
-        }
-    }
-    Bytes::from_owner(Charged(data, permit))
-}
-
 pub fn upstream(body: Incoming) -> BoxStream<'static, io::Result<Frame>> {
-    parse(body.into_data_stream().map(|r| r.map_err(|_| invalid())))
+    parse(
+        body.into_data_stream()
+            .map(|r| r.map_err(|_| invalid("relay POST body read failed"))),
+    )
 }
 
 fn parse(
@@ -190,7 +185,7 @@ pub fn decode(
                 frames.push(&buf[..step.bytes_written]);
                 while let Some(frame)=unpack.next(&mut frames)?{yield frame}
                 if data.is_empty() && step.bytes_written<buf.len(){break}
-                ensure(step.bytes_read+step.bytes_written>0)?;
+                ensure(step.bytes_read+step.bytes_written>0, "downlink zstd decoder stalled")?;
                 tokio::task::yield_now().await;
             }
         }
@@ -205,12 +200,13 @@ pub async fn hello(
 ) -> io::Result<Bytes> {
     let frame = timeout(CONNECT, stream.next())
         .await?
-        .ok_or_else(invalid)??;
+        .ok_or_else(|| invalid("missing HELLO"))??;
     ensure(
         frame.0 == HELLO
             && frame.1 == 0
             && frame.2.starts_with(role)
             && frame.2.len() == if volume { 18 } else { 2 },
+        "invalid HELLO tag, stream, version, role or length",
     )?;
     Ok(frame.2.slice(2..))
 }
@@ -307,8 +303,8 @@ fn wan_socket(tcp: &TcpStream) -> io::Result<()> {
 fn incoming(mut body: h2::RecvStream) -> BoxStream<'static, io::Result<Bytes>> {
     async_stream::try_stream! {
         while let Some(bytes)=body.data().await {
-            let bytes=bytes.map_err(|_|invalid())?;
-            body.flow_control().release_capacity(bytes.len()).map_err(|_|invalid())?;
+            let bytes=bytes.map_err(|_|invalid("WAN h2 DATA read failed"))?;
+            body.flow_control().release_capacity(bytes.len()).map_err(|_|invalid("WAN h2 receive window update failed"))?;
             yield bytes
         }
     }
@@ -328,10 +324,10 @@ async fn dial(
 ) {
     let mut delay = RETRY;
     loop {
-        eprintln!("origin-link: WAN lane={lane} dialing {addr}");
+        link_log!("WAN lane={lane} dialing {addr}");
         let result = connect(addr, tls.clone(), config, inner.clone(), lane, &mut delay).await;
-        eprintln!(
-            "origin-link: WAN lane={lane} offline reason={} retry_ms={}",
+        link_log!(
+            "WAN lane={lane} offline reason={} retry_ms={}",
             result
                 .err()
                 .map_or_else(|| "closed".into(), |e| e.to_string()),
@@ -357,7 +353,10 @@ async fn connect(
         wan_socket(&tcp)?;
         let stream: Box<dyn Transport> = if let Some((tls, name)) = tls {
             let stream = tls.connect(name, tcp).await?;
-            ensure(stream.get_ref().1.alpn_protocol() == Some(b"h2"))?;
+            ensure(
+                stream.get_ref().1.alpn_protocol() == Some(b"h2"),
+                "WAN server did not negotiate h2",
+            )?;
             Box::new(stream)
         } else {
             Box::new(tcp)
@@ -369,47 +368,52 @@ async fn connect(
             .max_concurrent_streams(1)
             .handshake(stream)
             .await
-            .map_err(|_| invalid())?;
+            .map_err(|_| invalid("WAN h2 server handshake failed"))?;
         let (request, mut respond) = driver
             .accept()
             .await
-            .ok_or_else(invalid)?
-            .map_err(|_| invalid())?;
-        ensure(request.uri().path() == PATH && request.method() == http::Method::POST)?;
+            .ok_or_else(|| invalid("WAN closed before POST"))?
+            .map_err(|_| invalid("WAN h2 accept failed"))?;
+        ensure(
+            request.uri().path() == PATH && request.method() == http::Method::POST,
+            "unexpected WAN method or path",
+        )?;
         let response = Response::builder().header(LANE, lane).body(()).unwrap();
         let output = respond
             .send_response(response, false)
-            .map_err(|_| invalid())?;
+            .map_err(|_| invalid("WAN h2 response send failed"))?;
         Ok::<_, io::Error>((driver, parse(incoming(request.into_body())), output))
     })
     .await??;
-    let ping = driver.ping_pong().ok_or_else(invalid)?;
-    let (tx, priority, queues) = generation::wan_queues();
+    let ping = driver
+        .ping_pong()
+        .ok_or_else(|| invalid("WAN h2 server ping unavailable"))?;
+    let (data_tx, control_tx, queues) = generation::wan_queues();
     let mut body = downstream(queues, config, Some(inner.volume)).into_data_stream();
     let receive = async {
         timeout(DEAD, hello(&mut input, OUTER, false)).await??;
         *delay = RETRY;
-        eprintln!("origin-link: WAN lane={lane} online");
-        inner.session(tx, priority).run(input).await
+        link_log!("WAN lane={lane} online");
+        inner.session(data_tx, control_tx).run(input).await
     };
     let send = async {
         while let Some(bytes) = body.next().await {
-            let mut bytes = bytes.map_err(|_| invalid())?;
+            let mut bytes = bytes.map_err(|_| invalid("WAN downlink encoding failed"))?;
             while !bytes.is_empty() {
                 output.reserve_capacity(bytes.len());
                 let n = std::future::poll_fn(|cx| output.poll_capacity(cx))
                     .await
-                    .ok_or_else(invalid)?
-                    .map_err(|_| invalid())?;
+                    .ok_or_else(|| invalid("WAN h2 send stream closed"))?
+                    .map_err(|_| invalid("WAN h2 capacity failed"))?;
                 output
                     .send_data(bytes.split_to(n.min(bytes.len())), false)
-                    .map_err(|_| invalid())?;
+                    .map_err(|_| invalid("WAN h2 DATA send failed"))?;
             }
         }
         Ok(())
     };
     tokio::select! {
-        _=driver.accept()=>Err(invalid()),
+        _=driver.accept()=>Err(invalid("WAN h2 accept loop ended or extra request")),
         r=heartbeat(ping)=>r,
         r=receive=>r,
         r=send=>r,
@@ -426,7 +430,7 @@ async fn heartbeat(mut ping: h2::PingPong) -> io::Result<()> {
         tick.tick().await;
         timeout(DEAD, ping.ping(h2::Ping::opaque()))
             .await?
-            .map_err(|_| invalid())?;
+            .map_err(|_| invalid("WAN h2 ping failed"))?;
     }
 }
 
@@ -442,7 +446,10 @@ async fn accept_inner(
         let scheme = if tls.is_some() { "https" } else { "http" };
         let stream: Box<dyn Transport> = if let Some(tls) = tls {
             let stream = tls.accept(tcp).await?;
-            ensure(stream.get_ref().1.alpn_protocol() == Some(b"h2"))?;
+            ensure(
+                stream.get_ref().1.alpn_protocol() == Some(b"h2"),
+                "WAN client did not negotiate h2",
+            )?;
             Box::new(stream)
         } else {
             Box::new(tcp)
@@ -453,19 +460,25 @@ async fn accept_inner(
             .max_send_buffer_size(crate::outer::SEND_WINDOW)
             .handshake(stream)
             .await
-            .map_err(|_| invalid())?;
-        let ping = driver.ping_pong().ok_or_else(invalid)?;
+            .map_err(|_| invalid("WAN h2 client handshake failed"))?;
+        let ping = driver
+            .ping_pong()
+            .ok_or_else(|| invalid("WAN h2 client ping unavailable"))?;
         let driver = scopeguard::guard(tokio::spawn(driver), |d| d.abort());
         let request = Request::post(format!("{scheme}://{addr}{PATH}"))
             .body(())
             .unwrap();
-        let (response, stream) = client.send_request(request, false).map_err(|_| invalid())?;
-        let response = response.await.map_err(|_| invalid())?;
-        ensure(response.status() == 200)?;
+        let (response, stream) = client
+            .send_request(request, false)
+            .map_err(|_| invalid("WAN h2 POST failed"))?;
+        let response = response
+            .await
+            .map_err(|_| invalid("WAN h2 response failed"))?;
+        ensure(response.status() == 200, "WAN POST rejected")?;
         let lane = match response.headers().get(LANE).map(|h| h.as_bytes()) {
             Some(b"0") => 0,
             Some(b"1") => 1,
-            _ => return Err(invalid()),
+            _ => return Err(invalid("invalid WAN lane header")),
         };
         let monitor = outer.clone();
         let frames = decode(
@@ -500,12 +513,12 @@ async fn accept_inner(
         while let Some(frame) = frames.next().await {
             outer.receive(&active, frame?)?;
         }
-        Err(invalid())
+        Err(invalid("WAN downlink closed"))
     };
     tokio::select! {
         r=heartbeat(ping)=>r,
         _=active.stop.cancelled()=>Ok(()),
-        _=&mut *driver=>Err(invalid()),
+        _=&mut *driver=>Err(invalid("WAN h2 connection ended")),
         r=receive=>r,
         _=measure=>unreachable!()
     }
@@ -527,7 +540,7 @@ async fn listen_wan(
                 let tls=acceptor.clone();
                 connections.spawn(async move {
                     if let Err(e)=accept_inner(tcp,tls,outer).await {
-                        eprintln!("origin-link: WAN peer={addr} disconnected: {e}");
+                        link_log!("WAN peer={addr} disconnected: {e}");
                     }
                 });
             }
@@ -536,7 +549,7 @@ async fn listen_wan(
     }
 }
 
-fn edge_server() -> hyper::server::conn::http2::Builder<TokioExecutor> {
+fn relay_server() -> hyper::server::conn::http2::Builder<TokioExecutor> {
     server()
         // Leave headroom above the global admission limit so the next
         // attempt can receive 503 instead of queuing in the h2 client.
@@ -553,10 +566,14 @@ async fn request(
     req: Request<Incoming>,
     config: Compression,
 ) -> io::Result<Response<Body>> {
-    ensure(req.method() == http::Method::POST)?;
+    ensure(req.method() == http::Method::POST, "expected relay POST")?;
     match req.uri().path() {
         PATH => {
-            let rx = down.lock().unwrap().take().ok_or_else(invalid)?;
+            let rx = down
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| invalid("duplicate relay control stream"))?;
             let mut stream = upstream(req.into_body());
             hello(&mut stream, RELAY, false).await?;
             outer.register(&session)?;
@@ -575,7 +592,7 @@ async fn request(
             outer.upload(&session, upstream(req.into_body())).await?;
             Ok(Response::new(Body::default()))
         }
-        _ => Err(invalid()),
+        _ => Err(invalid("unknown relay path")),
     }
 }
 
@@ -593,15 +610,19 @@ pub async fn serve_outer(
             && settings.max_wait <= Duration::from_secs(1)
             && (1..100).contains(&settings.big_percent)
             && settings.cancel_time <= Duration::from_secs(120),
+        "invalid outer rate, wait, share or cancellation limit",
     )?;
     check_wan(wan.local_addr()?, tls.is_some())?;
-    ensure(listener.local_addr()?.port() != wan.local_addr()?.port())?;
+    ensure(
+        listener.local_addr()?.port() != wan.local_addr()?.port(),
+        "relay and WAN ports coincide",
+    )?;
     let tls = tls.map(Tls::server).transpose()?;
     let acceptor = relay.server()?;
     let outer = Arc::new(Outer::new(settings));
     tokio::select! {
         r=listen_wan(wan,tls,outer.clone())=>r,
-        _=outer.schedule()=>Err(invalid()),
+        _=outer.schedule()=>Err(invalid("outer scheduler stopped")),
         r=listen_relays(listener,acceptor,outer.clone(),settings)=>r,
     }
 }
@@ -635,10 +656,10 @@ async fn listen_relays(
             let Some(cert) = peer.peer_certificates().and_then(|chain| chain.first()) else {
                 return;
             };
-            let (priority, control) = mpsc::channel(2 * MAX_IN_FLIGHT);
-            let (tx, data) = mpsc::channel(8192);
+            let (control_tx, control) = mpsc::channel(2 * MAX_IN_FLIGHT);
+            let (data_tx, data) = mpsc::channel(8192);
             let down = Arc::new(std::sync::Mutex::new(Some(Downstream { control, data })));
-            let session = Arc::new(Session::new(tx, priority, outer.credit.clone()));
+            let session = Arc::new(Session::new(data_tx, control_tx, outer.credit.clone()));
             let server = outer.clone();
             let relay = session.clone();
             let service = service_fn(move |req| {
@@ -651,13 +672,13 @@ async fn listen_relays(
                 )
             });
             let fingerprint = blake3::hash(cert.as_ref());
-            let conn = edge_server().serve_connection(TokioIo::new(stream), service);
+            let conn = relay_server().serve_connection(TokioIo::new(stream), service);
             tokio::select! {_=conn=>{},_=session.stop.cancelled()=>{}}
             session.stop.cancel();
             outer.disconnect(&session);
             use std::sync::atomic::Ordering::Relaxed;
-            eprintln!(
-                "origin-link: relay disconnected cert={} small={} peak_us={}",
+            link_log!(
+                "relay disconnected cert={} small={} peak_us={}",
                 &fingerprint.to_hex()[..16],
                 session.timing.count.load(Relaxed),
                 session.timing.max_us.load(Relaxed)
@@ -678,9 +699,9 @@ pub(crate) async fn verify_new_hello(root: std::path::PathBuf, old: Volume) {
         root.clone(),
     ));
     let outer = Arc::new(Outer::new(Default::default()));
-    let (tx, _data) = mpsc::channel(10);
-    let (priority, mut control) = mpsc::channel(10);
-    let peer = Arc::new(Session::new(tx, priority, outer.credit.clone()));
+    let (data_tx, _data) = mpsc::channel(10);
+    let (control_tx, mut control) = mpsc::channel(10);
+    let peer = Arc::new(Session::new(data_tx, control_tx, outer.credit.clone()));
     outer.register(&peer).unwrap();
     control.recv().await.unwrap();
     let wan = tokio::spawn(listen_wan(listener, None, outer));
@@ -699,217 +720,7 @@ pub(crate) async fn verify_new_hello(root: std::path::PathBuf, old: Volume) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn previous_versions_refused_before_the_first_body() {
-        for (role, volume) in [(OUTER, false), (OUTER, true), (RELAY, false), (INNER, true)] {
-            assert_eq!(role[0], 7);
-            for old in [[5, role[1]], [6, role[1]]] {
-                for (sent, expected) in [(role, &old[..]), (&old[..], role)] {
-                    let mut payload = sent.to_vec();
-                    if volume {
-                        payload.extend([9; 16]);
-                    }
-                    let mut stream = futures_util::stream::iter([
-                        Ok(Frame(HELLO, 0, payload.into())),
-                        Ok(Frame::control(BODY, 1, &[2])),
-                    ]);
-                    assert_eq!(
-                        hello(&mut stream, expected, volume)
-                            .await
-                            .unwrap_err()
-                            .kind(),
-                        io::ErrorKind::InvalidData
-                    );
-                    assert_eq!(stream.next().await.unwrap().unwrap().0, BODY);
-                }
-            }
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn ping_after_one_second_and_three_seconds_without_pong_kills_lane() {
-        use tokio::io::AsyncReadExt;
-        let (client, mut peer) = tokio::io::duplex(8192);
-        let (_tx, mut driver) = h2::client::handshake(client).await.unwrap();
-        let ping = driver.ping_pong().unwrap();
-        let driver = tokio::spawn(driver);
-        let now = Instant::now();
-        let beat = tokio::spawn(heartbeat(ping));
-        let mut preface = [0; 24];
-        peer.read_exact(&mut preface).await.unwrap();
-        loop {
-            let mut head = [0; 9];
-            peer.read_exact(&mut head).await.unwrap();
-            let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
-            peer.read_exact(&mut vec![0; len]).await.unwrap();
-            if head[3] == 6 {
-                assert_eq!(len, 8);
-                assert_eq!(now.elapsed(), Duration::from_secs(1));
-                break;
-            }
-        }
-        assert_eq!(
-            beat.await.unwrap().unwrap_err().kind(),
-            io::ErrorKind::TimedOut
-        );
-        assert_eq!(now.elapsed(), Duration::from_secs(4));
-        driver.abort();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn two_millisecond_timer_and_batch_threshold() {
-        let (tx, data) = mpsc::channel(10);
-        let (_priority, control) = mpsc::channel(10);
-        let mut response = downstream(
-            Downstream { control, data },
-            Compression::default(),
-            Some([0; 16]),
-        );
-        // HELLO is not a request.
-        response.frame().await.unwrap().unwrap();
-        let now = Instant::now();
-        tx.send(Frame::control(EVENT, 1, b"first")).await.unwrap();
-        response.frame().await.unwrap().unwrap();
-        assert_eq!(Instant::now() - now, FLUSH);
-        let now = Instant::now();
-        for _ in 0..4 {
-            tx.send(Frame(EVENT, 2, Bytes::from(vec![0; MAX_RECORD])))
-                .await
-                .unwrap();
-        }
-        response.frame().await.unwrap().unwrap();
-        assert_eq!(Instant::now(), now);
-    }
-
-    #[tokio::test]
-    async fn stall_reaches_relay_stats_outside_request_accounting() {
-        use crate::relay::{Attempt, Error, Relay};
-        use rustls::pki_types::PrivatePkcs8KeyDer;
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let tls = || {
-            let mut roots = RootCertStore::empty();
-            roots.add(cert.cert.der().clone()).unwrap();
-            Tls {
-                roots,
-                chain: vec![cert.cert.der().clone()],
-                key: PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-            }
-        };
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accept = tls().server().unwrap();
-        let server = tokio::spawn(async move {
-            let socket = accept
-                .accept(listener.accept().await.unwrap().0)
-                .await
-                .unwrap();
-            let (tx, control) = mpsc::channel(8);
-            let (_events, data) = mpsc::channel(8);
-            let down = std::sync::Mutex::new(Some(Downstream { control, data }));
-            let service = service_fn(move |req: Request<Incoming>| {
-                let tx = tx.clone();
-                let rx = (req.uri().path() == PATH).then(|| down.lock().unwrap().take().unwrap());
-                async move {
-                    let mut stream = upstream(req.into_body());
-                    let body = if let Some(rx) = rx {
-                        hello(&mut stream, RELAY, false).await?;
-                        tokio::spawn(async move { while stream.next().await.is_some() {} });
-                        tx.send(Frame(HELLO, 0, [OUTER, &[1; 16]].concat().into()))
-                            .await
-                            .unwrap();
-                        downstream(rx, Compression::default(), None)
-                    } else {
-                        let Frame(OPEN, id, _) = stream.next().await.unwrap()? else {
-                            panic!()
-                        };
-                        // FULL is the barrier following the connection-wide alert.
-                        tx.send(Frame::control(STALL, 0, &[])).await.unwrap();
-                        tx.send(Frame::full(id)).await.unwrap();
-                        Body::default()
-                    };
-                    Ok::<_, io::Error>(Response::new(body))
-                }
-            });
-            let _ = edge_server()
-                .serve_connection(TokioIo::new(socket), service)
-                .await;
-        });
-        let relay = Relay::start(addr.to_string(), "localhost".into(), tls(), None, None).unwrap();
-        relay.ready().await.unwrap();
-        let attempt = Attempt {
-            target: addr.into(),
-            tenant: 1,
-            session: None,
-            path: "/".parse().unwrap(),
-            headers: Default::default(),
-            chunks: vec!["abc".into()],
-        };
-        assert_eq!(
-            relay.send(attempt, Arc::new(())).await.unwrap_err(),
-            Error::Full
-        );
-        assert_eq!(
-            relay
-                .stats()
-                .outer_stalls
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        assert_eq!(relay.stats().traffic().down_control_bytes, 4);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn one_edge_connection_can_open_past_1024_long_responses() {
-        // Use a single h2 connection with real flow control. Hold the
-        // first 1100 response bodies open without opening any GPU sockets.
-        {
-            let (client, server) = tokio::io::duplex(1024 * 1024);
-            tokio::spawn(async move {
-                let service = service_fn(|req: Request<Incoming>| async move {
-                    if req.uri().path() == "/hold" {
-                        let stream = futures_util::stream::pending::<io::Result<Bytes>>();
-                        Ok::<_, std::convert::Infallible>(Response::new(stream_body(stream)))
-                    } else {
-                        Ok(Response::builder()
-                            .status(503)
-                            .header("retry-after", "1")
-                            .body(Body::default())
-                            .unwrap())
-                    }
-                });
-                edge_server()
-                    .serve_connection(TokioIo::new(server), service)
-                    .await
-                    .unwrap()
-            });
-            let (mut tx, driver) =
-                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client))
-                    .await
-                    .unwrap();
-            tokio::spawn(driver);
-            let mut held = vec![];
-            for _ in 0..1100 {
-                let request = Request::post("http://edge/hold")
-                    .body(Body::default())
-                    .unwrap();
-                let response = tx.send_request(request).await.unwrap();
-                assert_eq!(response.status(), 200);
-                held.push(response);
-            }
-            let request = Request::post("http://edge/full")
-                .body(Body::default())
-                .unwrap();
-            let reply = tx.send_request(request).await.unwrap();
-            assert_eq!(reply.status(), 503);
-            assert_eq!(reply.headers()["retry-after"], "1");
-            drop(held);
-        };
-    }
-}
+mod tests;
 
 #[cfg(test)]
 #[path = "../tests/vectors/mod.rs"]
