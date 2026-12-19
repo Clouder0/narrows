@@ -17,6 +17,7 @@ fn job(id: u64, lane: usize, n: usize) -> Job {
         at: Instant::now(),
         deadline: Instant::now() + Duration::from_secs(119),
         cancelled: false,
+        tail: 1 << 20,
         timing: None,
         stream: stream::iter(frames.into_iter().map(Ok)).boxed(),
     }
@@ -41,7 +42,6 @@ fn batch(q: &mut Queue, ready: [bool; 2]) -> Vec<Frame> {
         &mut buf,
         ready,
         30,
-        1 << 20,
     );
     let mut frames = Frames::default();
     frames.push(&buf);
@@ -131,7 +131,6 @@ fn sustained_small_backlog_leaves_large_uploads_their_byte_share_even_on_partial
             &mut buf,
             [false; 2],
             30,
-            1 << 20,
         );
         assert_eq!(lane, Some(0));
         total += buf.len();
@@ -179,13 +178,13 @@ fn no_large_upload_reads_when_only_priority_has_credit() {
     let mut buf = vec![];
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(
-        q.batch(&mut cx, [true, true], &mut buf, [false, true], 30, 1 << 20)
+        q.batch(&mut cx, [true, true], &mut buf, [false, true], 30)
             .is_none()
     );
     assert!(buf.is_empty());
     q.submit(2, job(2, 0, 1024));
     assert_eq!(
-        q.batch(&mut cx, [true, true], &mut buf, [false, true], 30, 1 << 20),
+        q.batch(&mut cx, [true, true], &mut buf, [false, true], 30),
         Some(0)
     );
     let mut frames = Frames::default();

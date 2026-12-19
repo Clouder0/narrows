@@ -9,6 +9,9 @@ use std::net::SocketAddr;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    pub admin: Option<super::Admin>,
+    #[serde(default)]
+    pub log: super::Log,
     outer: SocketAddr,
     #[serde(default)]
     tunnel: bool,
@@ -19,7 +22,7 @@ struct File {
     worker: WorkerConfig,
 }
 
-pub fn parse(text: &str) -> Result<InnerConfig, Error> {
+pub fn parse(text: &str) -> Result<super::Loaded<InnerConfig>, Error> {
     let file: File =
         toml::from_str(text).map_err(|_| "invalid inner TOML, see examples/inner.toml")?;
     let tls = match (wan(file.tunnel, file.wan_tls)?, file.server_name) {
@@ -27,10 +30,15 @@ pub fn parse(text: &str) -> Result<InnerConfig, Error> {
         (None, None) => None,
         _ => return Err("server_name is required only for WAN TLS".into()),
     };
-    Ok(InnerConfig::new(
-        file.outer,
-        tls,
-        file.worker,
-        file.compression,
-    )?)
+    Ok(super::Loaded {
+        admin: file.admin,
+        log: file.log,
+        value: InnerConfig::with_log_level(
+            file.outer,
+            tls,
+            file.worker,
+            file.compression,
+            file.log.level,
+        )?,
+    })
 }

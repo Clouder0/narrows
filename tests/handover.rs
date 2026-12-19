@@ -273,7 +273,11 @@ async fn run(measure: bool) {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             assert!(!line.contains("synthetic-log-canary"));
             eprintln!("{line}");
-            if !line.contains("WAN lane=") && lines.send(line).is_err() {
+            if !line.contains("WAN lane=")
+                && !line.contains("start role=")
+                && !line.contains("config reload")
+                && lines.send(line).is_err()
+            {
                 break;
             }
         }

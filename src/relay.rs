@@ -13,6 +13,7 @@ use bytes::Bytes;
 use http::HeaderMap;
 use hyper::client::conn::http2::SendRequest;
 use rustls::pki_types::ServerName;
+use std::sync::atomic::Ordering::Relaxed;
 use std::{
     collections::HashMap,
     io,
@@ -21,12 +22,16 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
     time::{Instant, sleep},
 };
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
+mod budget;
+use budget::Limits;
+pub use budget::{Budget, Charge, Pool};
+mod status;
 mod traffic;
 pub use crate::dedup::MAX_BODY;
 use traffic::{Meter, StreamMeter};
@@ -68,12 +73,12 @@ pub struct Attempt {
 }
 
 type Reply = Result<http::Response<Body>, Error>;
-type Head = Result<http::Response<mpsc::UnboundedReceiver<Delivery>>, Error>;
-struct Delivery(Frame, OwnedSemaphorePermit, OwnedSemaphorePermit);
+type Head = Result<(http::Response<mpsc::UnboundedReceiver<Delivery>>, Instant), Error>;
+struct Delivery(Frame, Charge, Charge, Instant);
 struct Route {
     stream: StreamMeter,
     tx: mpsc::UnboundedSender<Delivery>,
-    credit: Arc<Semaphore>,
+    credit: Pool,
 }
 struct Connection {
     client: SendRequest<Body>,
@@ -90,7 +95,13 @@ pub struct Stats {
     pub outer_stalls: AtomicU64,
     /// Live hints evicted for space by STORED frames on this relay.
     pub hint_evictions: AtomicU64,
-    traffic: Arc<Mutex<Traffic>>,
+    traffic: Arc<traffic::Counters>,
+    snapshots_failed: AtomicU64,
+    verify_failed: AtomicU64,
+    connect_errors: [AtomicU64; 3],
+    disconnects: AtomicU64,
+    unknown: Unknown,
+    outcomes: Arc<status::Outcomes>,
     /// BASE replies that caused replanning.
     pub bases: AtomicU64,
     /// MISS replies, including a failed full-body resend.
@@ -102,47 +113,29 @@ pub struct Stats {
     /// Maximum microseconds from starting an upload POST to receiving REFUSED.
     pub max_full_us: AtomicU64,
 }
-/// One set of credits across all relays. A large upload may
-/// use the entire encode pool regardless of which relay was selected.
-pub struct Budget {
-    metadata: Arc<Semaphore>,
-    encoded: Arc<Semaphore>,
-    responses: Arc<Semaphore>,
-    hints: usize,
-}
-
-impl Budget {
-    /// Split a node budget in bytes across shared credit pools and per-relay hints.
-    /// Create one budget per node and pass it to each relay.
-    pub fn for_node(memory: usize, relays: usize) -> Self {
-        // 16/128 total. 13/128 leaves framing room above the largest
-        // native upload admitted by a 3/4 share of the 1/4 request pool.
-        let unit = memory / 128;
-        Self {
-            encoded: Arc::new(Semaphore::new((13 * unit).min(256 << 20))),
-            metadata: Arc::new(Semaphore::new(unit.min(64 << 20))),
-            responses: Arc::new(Semaphore::new(unit.min(64 << 20))),
-            hints: unit / relays.max(1),
-        }
-    }
-}
-
 struct Shared {
     hints: Arc<Mutex<Hints>>,
     snapshot: Option<PathBuf>,
     saving: Arc<tokio::sync::Mutex<()>>,
     live: watch::Sender<Option<Arc<Connection>>>,
     slots: Arc<Semaphore>,
-    metadata: Arc<Semaphore>,
-    encoded: Arc<Semaphore>,
-    responses: Arc<Semaphore>,
+    budget: Budget,
+    available: std::sync::atomic::AtomicBool,
+    connector: arc_swap::ArcSwapOption<TlsConnector>,
     stats: Stats,
 }
 impl Shared {
     fn new(path: Option<PathBuf>, limit: usize, budget: &Budget) -> Self {
         let hints = path
             .as_deref()
-            .and_then(|p| Hints::read(p, limit).ok())
+            .and_then(|p| match Hints::read(p, limit) {
+                Ok(hints) => Some(hints),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => {
+                    narrows_log!(Warn, "hint snapshot read failed");
+                    None
+                }
+            })
             .unwrap_or_else(|| Hints::new(limit));
         Self {
             hints: Arc::new(Mutex::new(hints)),
@@ -150,9 +143,9 @@ impl Shared {
             saving: Default::default(),
             live: watch::channel(None).0,
             slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
-            metadata: budget.metadata.clone(),
-            encoded: budget.encoded.clone(),
-            responses: budget.responses.clone(),
+            budget: budget.clone(),
+            available: Default::default(),
+            connector: Default::default(),
             stats: Stats::default(),
         }
     }
@@ -170,6 +163,7 @@ impl Shared {
             .await,
             Ok(Ok(()))
         ) {
+            self.stats.snapshots_failed.fetch_add(1, Relaxed);
             narrows_log!("hint snapshot write failed");
         }
     }
@@ -177,7 +171,8 @@ impl Shared {
 /// A reconnecting client for one outer. Dropping it stops connection maintenance.
 pub struct Relay {
     shared: Arc<Shared>,
-    _stop: tokio_util::sync::DropGuard,
+    limits: Limits,
+    _stop: Arc<tokio_util::sync::DropGuard>,
 }
 impl Relay {
     /// Start on the current Tokio runtime with a dedicated budget. Supply the outer
@@ -212,16 +207,21 @@ impl Relay {
         let name = ServerName::try_from(name).map_err(|_| invalid("invalid outer TLS name"))?;
         let limit = limit.unwrap_or(LIMIT);
         ensure(limit > 0 && limit <= 1 << 30, "invalid hint cache limit")?;
-        let shared = Arc::new(Shared::new(path, limit.min(budget.hints), budget));
+        let shared = Arc::new(Shared::new(path, limit.min(budget.limits.hints), budget));
         let stop = CancellationToken::new();
+        shared.connector.store(Some(Arc::new(tls)));
         let relay = Self {
+            limits: budget.limits,
             shared: shared.clone(),
-            _stop: stop.clone().drop_guard(),
+            _stop: Arc::new(stop.clone().drop_guard()),
         };
         tokio::spawn(async move {
             let maintain = async {
                 loop {
-                    let _ = shared.connect(&address, name.clone(), &tls).await;
+                    let tls = shared.connector.load_full().unwrap();
+                    if shared.connect(&address, name.clone(), &tls).await.is_err() {
+                        narrows_log!(Warn, "outer connection failed or closed");
+                    }
                     sleep(Duration::from_millis(100)).await;
                 }
             };
@@ -234,6 +234,22 @@ impl Relay {
             tokio::select! {_=stop.cancelled()=>{},_=maintain=>{},_=snapshots=>{}}
         });
         Ok(relay)
+    }
+    /// Reuse the live transport, counters and outstanding charges. The next handshake
+    /// uses the new identity. Only standalone relays own their entire node budget.
+    pub fn reconfigure(&self, memory: usize, tls: TlsConnector) -> Self {
+        let limits = Limits::new(memory, 1);
+        self.shared
+            .hints
+            .lock()
+            .unwrap()
+            .resize(limits.hints.min(LIMIT));
+        self.shared.connector.store(Some(Arc::new(tls)));
+        Self {
+            shared: self.shared.clone(),
+            limits,
+            _stop: self._stop.clone(),
+        }
     }
     /// Wait until the relay has a connection to the outer. A WAN lane can still be offline.
     pub async fn ready(&self) -> io::Result<()> {
@@ -294,18 +310,26 @@ impl Relay {
         if method == http::Method::CONNECT {
             return Err(Error::Disconnected);
         }
+        let head = method == http::Method::HEAD;
         let shared = self.shared.clone();
         let meter = Meter::new(
             &shared.stats,
             attempt.chunks.iter().map(Bytes::len).sum(),
             on_finish,
+            self.limits,
         );
-        let conn = shared.live.borrow().clone().ok_or(Error::Disconnected)?;
-        let slot = shared
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Full)?;
+        let mut outcome = status::Completion::new(shared.stats.outcomes.clone());
+        let Some(conn) = shared.live.borrow().clone() else {
+            return outcome.fail(Error::Disconnected);
+        };
+        // An all-zero HELLO withdraws the route. Do not learn hints against
+        // an unbound volume while the worker is recovering.
+        if !shared.available.load(Relaxed) {
+            return outcome.fail(Error::Disconnected);
+        }
+        let Ok(slot) = shared.slots.clone().try_acquire_owned() else {
+            return outcome.fail(Error::Full);
+        };
         let cancel = CancellationToken::new();
         let guard = cancel.clone().drop_guard();
         let (tx, rx) = oneshot::channel();
@@ -330,29 +354,49 @@ impl Relay {
                 let _ = tx.send(Err(result.err().unwrap_or(Error::Disconnected)));
             }
         });
-        let response = rx.await.map_err(|_| Error::Disconnected)??;
-        Ok(response.map(|rx| restore(rx, guard)))
+        match rx.await.unwrap_or(Err(Error::Disconnected)) {
+            Ok((response, ready)) => {
+                outcome.ready = ready;
+                outcome.head(head, &response);
+                Ok(response.map(|rx| restore(rx, guard, outcome)))
+            }
+            Err(e) => outcome.fail(e),
+        }
     }
 }
 
-fn restore(mut rx: mpsc::UnboundedReceiver<Delivery>, guard: tokio_util::sync::DropGuard) -> Body {
+fn restore(
+    mut rx: mpsc::UnboundedReceiver<Delivery>,
+    guard: tokio_util::sync::DropGuard,
+    mut outcome: status::Completion,
+) -> Body {
     stream_body(async_stream::try_stream! {
         let _cancel=guard;
         let mut decoder=ir::Decoder::default();
         let mut buf=vec![];
-        loop{
-            let Some(Delivery(Frame(tag,_,payload),_local,_global))=rx.recv().await else{
+        loop {
+            let Some(Delivery(Frame(tag,_,payload),_local,_global,arrival))=rx.recv().await else {
+                outcome.error();
                 if !buf.is_empty(){yield Bytes::from(buf);}
                 Err(invalid("missing response CLOSE"))?;
                 break
             };
-            if tag==CLOSE{
-                if !buf.is_empty(){yield Bytes::from(buf);}
-                ensure(payload.as_ref()==[OK], "unsuccessful response CLOSE")?;
+            if tag==CLOSE {
+                let ok=payload.as_ref()==[OK];
+                if !ok {outcome.error();}
+                if !buf.is_empty(){
+                    outcome.data(arrival,buf.len());
+                    yield Bytes::from(buf);
+                }
+                ensure(ok, "unsuccessful response CLOSE")?;
+                outcome.finish(arrival);
                 break
             }
-            decoder.decode(&payload,&mut buf)?;
-            if buf.len()>=RESPONSE_BATCH||rx.is_empty(){yield Bytes::from(std::mem::take(&mut buf));}
+            decoder.decode(&payload,&mut buf).inspect_err(|_|outcome.error())?;
+            if buf.len()>=RESPONSE_BATCH||rx.is_empty(){
+                outcome.data(arrival,buf.len());
+                yield Bytes::from(std::mem::take(&mut buf));
+            }
         }
     })
 }

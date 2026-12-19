@@ -155,6 +155,8 @@ hints = "{name}.hints"
 memory_bytes = 268435456
 max_body_bytes = 6000000
 {extra}
+[log]
+access = true
 [tls]
 cert = "cert.pem"
 ca = "cert.pem"
@@ -192,7 +194,9 @@ impl RelayProcess {
         let stderr = child.stderr.take().unwrap();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines() {
-                if tx.send(line.unwrap()).is_err() {
+                let line = line.unwrap();
+                assert!(!line.contains("private-fixture") && !line.contains("/v1/"));
+                if line.starts_with("narrows: method=") && tx.send(line).is_err() {
                     break;
                 }
             }

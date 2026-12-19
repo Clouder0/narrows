@@ -204,6 +204,8 @@ memory_bytes = 1073741824
 max_body_bytes = 67108864
 tenant_header = "x-tenant"
 session_header = "x-session"
+[log]
+access = true
 [tls]
 ca = "ca.pem"
 cert = "node.pem"

@@ -60,6 +60,8 @@ async fn accept_inner(
         };
         let monitor = outer.clone();
         let frames = decode(
+            || (),
+            outer.unknown.clone(),
             incoming(response.into_body())
                 .inspect(move |bytes| {
                     if let Ok(bytes) = bytes {
@@ -68,7 +70,7 @@ async fn accept_inner(
                 })
                 .boxed(),
         );
-        let frames = frames.map(|r| r.map(|(frame, _)| frame));
+        let frames = frames.map(|r| r.map(|(frame, ..)| frame));
         Ok::<_, io::Error>((driver, ping, stream, frames, lane, client))
     })
     .await??;
@@ -102,23 +104,19 @@ async fn accept_inner(
     }
 }
 
-async fn listen_wan(
-    listener: TcpListener,
-    acceptor: Option<TlsAcceptor>,
-    outer: Arc<Outer>,
-) -> io::Result<()> {
+async fn listen_wan(listener: TcpListener, outer: Arc<Outer>) -> io::Result<()> {
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             result=listener.accept()=>{
-                let (tcp,addr)=result?;
+                let (tcp,_)=result?;
                 // Two active lanes plus room for concurrent reconnects.
                 if connections.len()>=4 {continue;}
                 let outer=outer.clone();
-                let tls=acceptor.clone();
+                let tls=outer.state.lock().unwrap().config.as_ref().and_then(|c|c.wan.clone());
                 connections.spawn(async move {
-                    if let Err(e)=accept_inner(tcp,tls,outer).await {
-                        narrows_log!("WAN peer={addr} disconnected: {e}");
+                    if accept_inner(tcp,tls,outer).await.is_err() {
+                        narrows_log!(Warn,"WAN connection failed or closed");
                     }
                 });
             }
@@ -157,7 +155,7 @@ async fn request(
                 .unwrap()
                 .take()
                 .ok_or_else(|| invalid("duplicate relay control stream"))?;
-            let mut stream = upstream(req.into_body());
+            let mut stream = upstream(req.into_body(), outer.unknown.clone());
             hello(&mut stream, RELAY, false).await?;
             outer.register(&connection)?;
             tokio::spawn(async move {
@@ -172,7 +170,12 @@ async fn request(
             Ok(Response::new(downstream(rx, config, None)))
         }
         UPLOAD => {
-            outer.upload(&connection, upstream(req.into_body())).await?;
+            outer
+                .upload(
+                    &connection,
+                    upstream(req.into_body(), outer.unknown.clone()),
+                )
+                .await?;
             Ok(Response::new(Body::default()))
         }
         _ => Err(invalid("unknown relay path")),
@@ -212,31 +215,63 @@ pub async fn serve_outer(
     wan: TcpListener,
     config: OuterConfig,
 ) -> io::Result<()> {
-    let OuterConfig {
-        relay: acceptor,
-        wan: tls,
-        limits: settings,
-        compression,
-    } = config;
-    check_wan(wan.local_addr()?, tls.is_some())?;
-    ensure(
-        listener.local_addr()?.port() != wan.local_addr()?.port(),
-        "relay and WAN ports coincide",
-    )?;
-    let outer = Arc::new(Outer::new(settings));
-    tokio::select! {
-        r=listen_wan(wan,tls,outer.clone())=>r,
-        _=outer.schedule()=>Err(invalid("outer scheduler stopped")),
-        r=listen_relays(listener,acceptor,outer.clone(),compression)=>r,
+    OuterService::new(config).serve(listener, wan).await
+}
+
+/// Shared scheduler, listener policy and read-only observations.
+#[derive(Clone)]
+pub struct OuterService(Arc<Outer>);
+impl OuterService {
+    /// Install an initial validated configuration.
+    pub fn new(config: OuterConfig) -> Self {
+        let outer = Outer::new(config.limits);
+        outer.state.lock().unwrap().config = Some(config);
+        Self(Arc::new(outer))
+    }
+    /// Replace identities for future handshakes and limits for new admissions.
+    pub fn reload(&self, config: OuterConfig) -> io::Result<()> {
+        let mut state = self.0.state.lock().unwrap();
+        ensure(
+            state.config.as_ref().unwrap().wan.is_some() == config.wan.is_some(),
+            "restart required: tunnel",
+        )?;
+        state.settings = config.limits;
+        state.config = Some(config);
+        let cap = state.settings.rate_bytes_per_second;
+        state.accelerate(cap);
+        self.0.changed.notify_one();
+        Ok(())
+    }
+    /// Snapshot both lanes and cumulative traffic without formatting under the scheduler lock.
+    pub fn report(&self) -> crate::observe::Report {
+        self.0.report_status()
+    }
+    /// Drive both listeners and the scheduler until cancelled.
+    pub async fn serve(&self, listener: TcpListener, wan: TcpListener) -> io::Result<()> {
+        let outer = &self.0;
+        let tls = outer
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .as_ref()
+            .unwrap()
+            .wan
+            .is_some();
+        check_wan(wan.local_addr()?, tls)?;
+        ensure(
+            listener.local_addr()?.port() != wan.local_addr()?.port(),
+            "relay and WAN ports coincide",
+        )?;
+        tokio::select! {
+            r=listen_wan(wan,outer.clone())=>r,
+            _=outer.schedule()=>Err(invalid("outer scheduler stopped")),
+            r=listen_relays(listener,outer.clone())=>r,
+        }
     }
 }
 
-async fn listen_relays(
-    listener: TcpListener,
-    acceptor: TlsAcceptor,
-    outer: Arc<Outer>,
-    compression: Compression,
-) -> io::Result<()> {
+async fn listen_relays(listener: TcpListener, outer: Arc<Outer>) -> io::Result<()> {
     let slots = Arc::new(Semaphore::new(64));
     loop {
         let (tcp, _) = listener.accept().await?;
@@ -244,22 +279,28 @@ async fn listen_relays(
             continue;
         };
         let outer = outer.clone();
-        let acceptor = acceptor.clone();
+        let (acceptor, compression) = {
+            let state = outer.state.lock().unwrap();
+            let config = state.config.as_ref().unwrap();
+            (config.relay.clone(), config.compression)
+        };
         tokio::spawn(async move {
             let _slot = slot;
             if socket(&tcp).is_err() {
                 return;
             }
             let Ok(Ok(stream)) = timeout(CONNECT, acceptor.accept(tcp)).await else {
+                outer
+                    .handshake_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                narrows_log!(Warn, "relay handshake failed");
                 return;
             };
             let peer = stream.get_ref().1;
             if peer.alpn_protocol() != Some(b"h2") {
                 return;
             }
-            let Some(cert) = peer.peer_certificates().and_then(|chain| chain.first()) else {
-                return;
-            };
+
             let (control_tx, control) = mpsc::channel(2 * MAX_IN_FLIGHT);
             let (data_tx, data) = mpsc::channel(8192);
             let down = Arc::new(std::sync::Mutex::new(Some(Downstream { control, data })));
@@ -279,18 +320,12 @@ async fn listen_relays(
                     compression,
                 )
             });
-            let fingerprint = blake3::hash(cert.as_ref());
+
             let conn = relay_server().serve_connection(TokioIo::new(stream), service);
             tokio::select! {_=conn=>{},_=connection.stop.cancelled()=>{}}
             connection.stop.cancel();
             outer.disconnect(&connection);
-            use std::sync::atomic::Ordering::Relaxed;
-            narrows_log!(
-                "relay disconnected cert={} small_uploads={} peak_us={}",
-                &fingerprint.to_hex()[..16],
-                connection.timing.count.load(Relaxed),
-                connection.timing.max_us.load(Relaxed)
-            );
+            narrows_log!("relay disconnected");
         });
     }
 }

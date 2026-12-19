@@ -1,4 +1,5 @@
 //! Route each WAN stream to one worker generation. Process startup belongs to generation.
+use super::status::{Counters, Live, Sample};
 use crate::{Volume, ensure, invalid, queue::MAX_IN_FLIGHT, transport::Downstream, wire::*};
 use futures_util::{StreamExt, stream::BoxStream};
 use std::{
@@ -15,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) type Up = mpsc::UnboundedSender<(Frame, Option<OwnedSemaphorePermit>)>;
 type Down = mpsc::Sender<Frame>;
 
-const LANE_BYTES: usize = 32 << 20;
+pub(super) const LANE_BYTES: usize = 32 << 20;
 const FRAME_OVERHEAD: usize = 128;
 // Keep room for small controls even through a burst of large BASE replies.
 const CONTROL_RESERVE: usize = 1 << 20;
@@ -30,6 +31,7 @@ pub(crate) fn wan_queues() -> (Down, Down, Downstream) {
 }
 
 struct Lane {
+    number: usize,
     data: Down,
     control: Down,
     credit: Arc<Semaphore>,
@@ -77,6 +79,9 @@ impl Route {
 
 #[derive(Default)]
 struct Routes {
+    counters: Arc<Counters>,
+    sample: Sample,
+    last_load: Option<tokio::time::Instant>,
     peers: HashMap<u64, Arc<Lane>>,
     current: Option<Up>,
     next: u64,
@@ -100,10 +105,13 @@ pub(super) struct Bridge {
 }
 
 impl Bridge {
-    pub(super) fn new(volume: Volume) -> Self {
+    pub(super) fn new(volume: Volume, counters: Arc<Counters>) -> Self {
         Self {
             volume,
-            routes: Default::default(),
+            routes: Arc::new(Mutex::new(Routes {
+                counters,
+                ..Default::default()
+            })),
             budget: Arc::new(Semaphore::new(32 << 20)),
         }
     }
@@ -125,8 +133,51 @@ impl Bridge {
         tx
     }
 
-    pub(super) fn activate(&self, worker: Up) {
-        self.routes.lock().unwrap().current = Some(worker);
+    pub(super) fn activate(&self, worker: Up, sample: Option<Sample>) {
+        let mut routes = self.routes.lock().unwrap();
+        if let Some(sample) = sample {
+            routes.sample = sample;
+        }
+        routes.current = Some(worker);
+        routes.last_load = Some(tokio::time::Instant::now());
+    }
+
+    pub(super) fn snapshot(&self) -> Live {
+        let routes = self.routes.lock().unwrap();
+        let mut live = Live {
+            worker: routes.current.as_ref().is_some_and(|tx| !tx.is_closed())
+                && routes
+                    .last_load
+                    .is_some_and(|at| at.elapsed() < crate::transport::DEAD),
+            sample: routes.sample,
+            streams: routes.by_local.len(),
+            ipc: (32 << 20) - self.budget.available_permits(),
+            ..Default::default()
+        };
+        for peer in routes.peers.values() {
+            if !peer.stop.is_cancelled() {
+                live.lanes[peer.number] = true;
+                live.queued[peer.number] = LANE_BYTES - peer.credit.available_permits();
+            }
+        }
+        live
+    }
+
+    // The same FIFO carries policy changes and OPEN. Acquire byte credit
+    // even for a local control so repeated HUP cannot grow the queue.
+    pub(super) fn configure(&self, bytes: bytes::Bytes) -> io::Result<()> {
+        let permit = self
+            .budget
+            .clone()
+            .try_acquire_many_owned((bytes.len() + FRAME_OVERHEAD) as u32)
+            .map_err(|_| invalid("worker IPC full"))?;
+        let routes = self.routes.lock().unwrap();
+        routes
+            .current
+            .as_ref()
+            .ok_or_else(|| invalid("worker recovering"))?
+            .send((Frame(ADMIT, 0, bytes), Some(permit)))
+            .map_err(|_| invalid("worker stopped"))
     }
 
     pub(super) fn drain(&self) -> io::Result<Up> {
@@ -139,11 +190,17 @@ impl Bridge {
             .ok_or_else(|| invalid("no current worker for handover"))?;
         old.send((Frame::control(HELLO, 0, &[]), None))
             .map_err(|_| invalid("worker drain channel closed"))?;
+        // A reader count outside the worker range withdraws readiness
+        // without changing the LOAD length or disturbing existing streams.
+        for peer in routes.peers.values() {
+            peer.deliver(&peer.control, Frame::control(LOAD, 0, &[255; 12]));
+        }
         Ok(old)
     }
 
-    pub fn lane_routes(self, data: Down, control: Down) -> LaneRoutes {
+    pub fn lane_routes(self, data: Down, control: Down, number: usize) -> LaneRoutes {
         let lane = Arc::new(Lane {
+            number,
             data,
             control,
             credit: Arc::new(Semaphore::new(LANE_BYTES)),
@@ -299,7 +356,7 @@ pub(super) async fn send(
 
 pub(super) enum Notice {
     Aborted,
-    Ready,
+    Ready(Sample),
     Released,
 }
 
@@ -320,11 +377,27 @@ async fn pump(
     };
     let incoming = async {
         let mut input = Frames::default();
+        let counters = routes.lock().unwrap().counters.clone();
+        let mut previous = [0; 4];
         while let Some(Frame(tag, id, bytes)) = input.read(&mut read).await? {
             if id == 0 {
                 let event = match tag {
+                    ADMIT => {
+                        let mut sample = Sample::decode(&bytes)?;
+                        counters.merge(&mut previous, sample);
+                        let mut r = routes.lock().unwrap();
+                        if let Some(worker) = source.upgrade()
+                            && r.current
+                                .as_ref()
+                                .is_some_and(|up| up.same_channel(&worker))
+                        {
+                            sample.store = sample.store.or(r.sample.store);
+                            r.sample = sample;
+                        }
+                        continue;
+                    }
                     LOAD => {
-                        let routes = routes.lock().unwrap();
+                        let mut routes = routes.lock().unwrap();
                         // Ignore the draining generation. Its final stats
                         // must never overwrite the new writer's LOAD.
                         if let Some(worker) = source.upgrade()
@@ -333,6 +406,7 @@ async fn pump(
                                 .as_ref()
                                 .is_some_and(|up| up.same_channel(&worker))
                         {
+                            routes.last_load = Some(tokio::time::Instant::now());
                             for peer in routes.peers.values() {
                                 peer.deliver(&peer.control, Frame(LOAD, 0, bytes.clone()));
                             }
@@ -341,7 +415,11 @@ async fn pump(
                     }
                     HELLO => Notice::Aborted,
                     MISS => return Ok(true),
-                    READY => Notice::Ready,
+                    READY => {
+                        let sample = Sample::decode(&bytes)?;
+                        counters.merge(&mut previous, sample);
+                        Notice::Ready(sample)
+                    }
                     CLOSE => Notice::Released,
                     _ => return Err(invalid("unknown worker notice tag")),
                 };
@@ -351,6 +429,7 @@ async fn pump(
                     .map_err(|_| invalid("worker notice channel closed"))?;
                 continue;
             }
+            counters.record(tag, &bytes);
             let mut routes = routes.lock().unwrap();
             let Some(r) = routes.by_local.get(&id) else {
                 continue;

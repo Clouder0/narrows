@@ -24,3 +24,12 @@ window_log = 20
 # ca = "wan-ca.pem"
 # cert = "wan.pem"
 # key = "wan.key"
+
+
+# Optional read-only HTTP. Omit [admin] to disable.
+# [admin]
+# listen = "127.0.0.1:9802"
+
+[log]
+level = "info"
+access = false

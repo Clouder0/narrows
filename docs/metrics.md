@@ -1,0 +1,134 @@
+# Prometheus reference
+
+Each process exposes its own role on the optional admin listener. See [operations](operations.md).
+Counters live for the process lifetime. The inner parent sums per-worker deltas across
+generations and takes gauges only from the current worker. Worker samples arrive at
+activation, roughly once a second and at store release. Abrupt worker loss can lose
+the unsampled tail. Scrapes read independent counters without stopping forwarding.
+
+## Relay
+
+| Family | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `narrows_relay_active_attempts` | gauge | — | Occupied attempt slots, including producers still running after caller cancellation. |
+| `narrows_relay_added_end_seconds` | histogram | le on buckets | Estimated transport contribution to completion, defined below. |
+| `narrows_relay_added_first_byte_seconds` | histogram | le on buckets | Estimated transport contribution to first byte, defined below. |
+| `narrows_relay_attempt_uplink_bytes` | histogram | le on buckets | Total frame bytes per relay attempt, including replanning and resends. |
+| `narrows_relay_attempts_total` | counter | outcome = complete, full, error, cancelled | Terminal caller outcomes. Complete means HTTP body consumption reached a valid CLOSE or the caller stopped at the declared HTTP length, independent of status. Full includes local credit failure. |
+| `narrows_relay_bases_total` | counter | — | BASE replies causing replanning, including empty suggestions. |
+| `narrows_relay_before_full_bytes_total` | counter | — | Uplink bytes yielded before a local or remote capacity failure. |
+| `narrows_relay_bodies_limit_bytes` | gauge | — | Credit ceiling for incoming HTTP bodies. |
+| `narrows_relay_bodies_used_bytes` | gauge | — | Current charge for incoming HTTP bodies. |
+| `narrows_relay_body_idle_timeouts_total` | counter | — | Inbound body reads rejected with HTTP 408. |
+| `narrows_relay_body_refusals_total` | counter | — | Inbound body reads refused for lack of credit. |
+| `narrows_relay_config_reloads_total` | counter | result = success, error | File reloads by result. A failed reload leaves the active digest unchanged. |
+| `narrows_relay_connect_errors_total` | counter | reason = tcp, tls, protocol | Failed outer connection attempts, by stage. |
+| `narrows_relay_disconnects_total` | counter | — | Losses of an established outer connection. |
+| `narrows_relay_downlink_frame_bytes_total` | counter | kind = base, response, control | Relay frames attributed to attempts before shared zstd, including framing. |
+| `narrows_relay_encoded_limit_bytes` | gauge | — | Credit ceiling for encoded uploads. |
+| `narrows_relay_encoded_used_bytes` | gauge | — | Current charge for encoded uploads. |
+| `narrows_relay_end_seconds` | histogram | le on buckets | Attempt start to successful HTTP body completion. |
+| `narrows_relay_first_byte_seconds` | histogram | le on buckets | Attempt start to first decoded response data, excluding empty bodies. |
+| `narrows_relay_h2_windows_limit_bytes` | gauge | — | Credit ceiling for reserved h2c receive windows on accepted sockets. |
+| `narrows_relay_h2_windows_used_bytes` | gauge | — | Current charge for reserved h2c receive windows on accepted sockets. |
+| `narrows_relay_hint_evictions_total` | counter | — | Active hints displaced by STORED due to capacity. |
+| `narrows_relay_hints` | gauge | — | Live entries in the hint cache. |
+| `narrows_relay_hints_limit_bytes` | gauge | — | Credit ceiling for hint cache. |
+| `narrows_relay_hints_used_bytes` | gauge | — | Current charge for hint cache. |
+| `narrows_relay_hits_total` | counter | — | Named bases acknowledged by READY, once per upload. The response may still fail. |
+| `narrows_relay_memory_limit_bytes` | gauge | — | Configured node memory budget. This is a credit budget, not an RSS measurement. |
+| `narrows_relay_metadata_limit_bytes` | gauge | — | Credit ceiling for upload metadata. |
+| `narrows_relay_metadata_used_bytes` | gauge | — | Current charge for upload metadata. |
+| `narrows_relay_misses_total` | counter | — | MISS replies, including verification failure on a resend. |
+| `narrows_relay_outer_connected` | gauge | — | 1 while the relay has a live h2 control stream to the outer. |
+| `narrows_relay_raw_lit_bytes_total` | counter | — | Uncompressed body bytes represented by LIT, including resends. |
+| `narrows_relay_ready` | gauge | — | 1 when the local forwarding path is ready. See operations.md for each role. |
+| `narrows_relay_refusal_max_seconds` | gauge | — | Longest upload POST to REFUSED interval. |
+| `narrows_relay_refusals_total` | counter | — | Validated REFUSED replies only. Local credit failures are excluded. |
+| `narrows_relay_request_bytes_total` | counter | — | Original uncompressed bodies supplied to relay attempts. |
+| `narrows_relay_resend_bytes_total` | counter | — | Uplink bytes in whole-body resends after MISS. |
+| `narrows_relay_responses_limit_bytes` | gauge | — | Credit ceiling for relay downlink frames. |
+| `narrows_relay_responses_used_bytes` | gauge | — | Current charge for relay downlink frames. |
+| `narrows_relay_snapshot_errors_total` | counter | — | Failed saves of the hint snapshot. |
+| `narrows_relay_stalls_total` | counter | — | WAN upload stalls observed here. |
+| `narrows_relay_unknown_frames_total` | counter | — | Complete unknown frames skipped by this instance on its network inputs. |
+| `narrows_relay_uplink_bytes_total` | counter | — | Frame bytes yielded to h2 on the relay hop. |
+| `narrows_relay_uplink_frame_bytes_total` | counter | kind = lit, copy, ask, control | Relay uplink frame bytes by category, including framing. |
+| `narrows_relay_uptime_seconds` | gauge | — | Elapsed monotonic time since service startup. |
+| `narrows_relay_verification_errors_total` | counter | — | Repeated MISS on a whole-body resend. |
+
+## Outer
+
+| Family | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `narrows_outer_config_reloads_total` | counter | result = success, error | File reloads by result. A failed reload leaves the active digest unchanged. |
+| `narrows_outer_downlink_bytes_total` | counter | — | Compressed body bytes received from WAN lanes. |
+| `narrows_outer_lane_disconnects_total` | counter | — | Detached lanes, including replacement by a new connection. |
+| `narrows_outer_lane_online` | gauge | lane = 0, 1 | 1 for each WAN lane with an established peer. |
+| `narrows_outer_paced_bytes_per_second` | gauge | — | Current aggregate scheduler pacing rate. |
+| `narrows_outer_pending_bytes` | gauge | class = small, large | Unsent bytes per upload class, including outstanding reservations. |
+| `narrows_outer_rate_estimate_bytes_per_second` | gauge | — | Estimated aggregate WAN capacity, bounded by the cap. |
+| `narrows_outer_rate_limit_bytes_per_second` | gauge | — | Configured aggregate WAN cap. |
+| `narrows_outer_ready` | gauge | — | 1 when the local forwarding path is ready. See operations.md for each role. |
+| `narrows_outer_refusals_total` | counter | reason = uplink, downlink, inner, recovery, deadline | FULL decisions by cause, including worker refusals and recovery. |
+| `narrows_outer_relay_handshake_errors_total` | counter | — | Failed or timed out inbound relay TLS handshakes. |
+| `narrows_outer_relay_queue_limit_bytes` | gauge | — | Credit ceiling for queued relay replies. |
+| `narrows_outer_relay_queue_used_bytes` | gauge | — | Current charge for queued relay replies. |
+| `narrows_outer_relays` | gauge | — | Registered relay control streams. |
+| `narrows_outer_small_upload_max_seconds` | gauge | — | Maximum admission to final scheduler emission time for a small upload. |
+| `narrows_outer_small_uploads_total` | counter | — | Small uploads finished by the scheduler, across all relays. |
+| `narrows_outer_stalls_total` | counter | — | WAN upload stalls observed here. |
+| `narrows_outer_streams` | gauge | — | Mapped streams, including those with responses in progress. |
+| `narrows_outer_unknown_frames_total` | counter | — | Complete unknown frames skipped by this instance on its network inputs. |
+| `narrows_outer_uplink_bytes_total` | counter | — | Frame bytes scheduled onto WAN lanes, before h2 and TLS. |
+| `narrows_outer_uptime_seconds` | gauge | — | Elapsed monotonic time since service startup. |
+
+## Inner
+
+| Family | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `narrows_inner_config_reloads_total` | counter | result = success, error | File reloads by result. A failed reload leaves the active digest unchanged. |
+| `narrows_inner_downlink_bytes_total` | counter | — | Compressed h2 body bytes sent on WAN lanes. |
+| `narrows_inner_downlink_queue_limit_bytes` | gauge | — | Credit ceiling for worker downlink frames. |
+| `narrows_inner_downlink_queue_used_bytes` | gauge | — | Current charge for worker downlink frames. |
+| `narrows_inner_draining_workers` | gauge | — | Number of previous workers waiting to finish. |
+| `narrows_inner_ipc_limit_bytes` | gauge | — | Credit ceiling for parent-to-worker frames. |
+| `narrows_inner_ipc_used_bytes` | gauge | — | Current charge for parent-to-worker frames. |
+| `narrows_inner_lane_errors_total` | counter | — | Failed WAN dial attempts and established lane errors. |
+| `narrows_inner_lane_online` | gauge | lane = 0, 1 | 1 for each WAN lane with an established peer. |
+| `narrows_inner_lane_queues_limit_bytes` | gauge | — | Credit ceiling for online lane downlink queues. |
+| `narrows_inner_lane_queues_used_bytes` | gauge | — | Current charge for online lane downlink queues. |
+| `narrows_inner_readers` | gauge | — | Reconstruction readers in use in the current worker. |
+| `narrows_inner_ready` | gauge | — | 1 when the local forwarding path is ready. See operations.md for each role. |
+| `narrows_inner_store_entries` | gauge | — | Indexed versions on the active store. |
+| `narrows_inner_store_errors_total` | counter | reason = publish, read, checkpoint | Failed publications, reads or checkpoints across generations. |
+| `narrows_inner_store_limit_bytes` | gauge | — | Credit ceiling for preallocated journal segments. |
+| `narrows_inner_store_segments` | gauge | — | Store segment files on the active volume. |
+| `narrows_inner_store_used_bytes` | gauge | — | Current charge for preallocated journal segments. |
+| `narrows_inner_stored_total` | counter | — | Successful journal publications across generations. |
+| `narrows_inner_streams` | gauge | — | Mapped streams, including those with responses in progress. |
+| `narrows_inner_unknown_frames_total` | counter | — | Complete unknown frames skipped by this instance on its network inputs. |
+| `narrows_inner_uplink_bytes_total` | counter | — | WAN h2 body bytes received, including HELLO. |
+| `narrows_inner_uploads_limit_bytes` | gauge | — | Credit ceiling for worker upload queues. |
+| `narrows_inner_uploads_used_bytes` | gauge | — | Current charge for worker upload queues. |
+| `narrows_inner_uptime_seconds` | gauge | — | Elapsed monotonic time since service startup. |
+| `narrows_inner_worker_generation` | gauge | — | Sequence number of the last activated worker since parent start. |
+| `narrows_inner_worker_ready` | gauge | — | 1 when a recovered worker is accepting OPEN. |
+| `narrows_inner_worker_replies_total` | counter | outcome = base, miss, complete, full, failed | Terminal worker frames by outcome, including queries and replanning. |
+| `narrows_inner_worker_streams` | gauge | — | Occupied stream slots in the current worker. |
+
+## Histogram interpretation
+
+Each family has cumulative `_bucket{le="…"}`, `_count` and `_sum` samples.
+Latency bounds in seconds are 0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025,
+0.05, 0.1, 0.25, 1 and 10. Byte bounds are 128, 512, 1024, 4096, 16384, 65536,
+262144, 1048576, 4194304, 16777216, 67108864 and 268435456. Both include +Inf.
+
+The relay starts its clock after collecting the inbound body. The added-time estimate
+subtracts the interval from receipt of READY (or HEADERS if earlier) to receipt of
+the first data-bearing EVENT or terminal CLOSE, respectively. This approximates
+upstream service time without copying customer requests. It can also subtract WAN
+queuing or include early upstream work. Use paired direct replay in the benchmark
+for measured added latency. A cancelled body has no completion sample. Traffic is
+published when the last producer finishes, which can precede or follow the caller
+outcome.

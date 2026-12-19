@@ -17,3 +17,12 @@ window_log = 20
 # ca = "wan-ca.pem"
 # cert = "inner.pem"
 # key = "inner.key"
+
+
+# Optional read-only HTTP. Omit [admin] to disable.
+# [admin]
+# listen = "127.0.0.1:9803"
+
+[log]
+level = "info"
+access = false

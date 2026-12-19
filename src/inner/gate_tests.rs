@@ -352,6 +352,15 @@ async fn exercise(case: Case, https: bool) {
         }
         _ => assert_eq!(replies.recv().await.unwrap().0, MISS, "{case:?}"),
     }
+    assert_eq!(
+        receiver
+            .inner
+            .store
+            .read_errors
+            .load(std::sync::atomic::Ordering::Relaxed),
+        u64::from(case == Case::Corrupt),
+        "{case:?}"
+    );
     if case == Case::Late {
         receiver.receive(copy(id, n - 1, 1)).await.unwrap();
         receiver.receive(end()).await.unwrap();

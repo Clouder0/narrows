@@ -34,7 +34,8 @@ fn fragmented_future_and_truncated() {
     let mut buf = vec![];
     Frame::control(100, 9, b"skip").write(&mut buf);
     Frame(BODY, 98765, Bytes::from(vec![5; MAX_BODY_FRAME])).write(&mut buf);
-    let mut frames = Frames::default();
+    let counter = Unknown::default();
+    let mut frames = Frames::observed(counter.clone());
     for b in &buf[..buf.len() - 1] {
         frames.push(&[*b]);
         assert!(frames.next().unwrap().is_none());
@@ -42,9 +43,11 @@ fn fragmented_future_and_truncated() {
     frames.push(buf.last_chunk::<1>().unwrap());
     let Frame(tag, id, data) = frames.next().unwrap().unwrap();
     assert_eq!((tag, id, data.len()), (BODY, 98765, MAX_BODY_FRAME));
+    assert_eq!(counter.load(Relaxed), 1);
     let mut out = vec![];
     dump(&buf[..], &mut out).unwrap();
     assert_eq!(out, b"BODY stream=98765 bytes=16384\n");
+    assert_eq!(counter.load(Relaxed), 1);
     assert!(dump(&buf[..buf.len() - 1], io::sink()).is_err());
     assert!(dump(&[0xff; 12][..], io::sink()).is_err());
 }

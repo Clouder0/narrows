@@ -107,6 +107,7 @@ impl Tls {
                 .add(root.map_err(io::Error::other)?)
                 .map_err(io::Error::other)?;
         }
+        ensure(!roots.is_empty(), "empty TLS CA")?;
         Ok(Self {
             roots,
             chain: CertificateDer::pem_file_iter(cert)
@@ -157,18 +158,20 @@ pub(crate) fn socket(stream: &TcpStream) -> io::Result<()> {
     socket2::SockRef::from(stream).set_tcp_notsent_lowat(32 * 1024)
 }
 
-pub fn upstream(body: Incoming) -> BoxStream<'static, io::Result<Frame>> {
+pub fn upstream(body: Incoming, unknown: Unknown) -> BoxStream<'static, io::Result<Frame>> {
     parse(
+        unknown,
         body.into_data_stream()
             .map(|r| r.map_err(|_| invalid("relay POST body read failed"))),
     )
 }
 
 pub(crate) fn parse(
+    unknown: Unknown,
     mut body: impl futures_util::Stream<Item = io::Result<Bytes>> + Unpin + Send + 'static,
 ) -> BoxStream<'static, io::Result<Frame>> {
     async_stream::try_stream! {
-        let mut frames=Frames::default();
+        let mut frames=Frames::observed(unknown);
         while let Some(bytes)=body.next().await{
             frames.push(&bytes?);
             while let Some(frame)=frames.next()?{yield frame}
@@ -177,23 +180,28 @@ pub(crate) fn parse(
     .boxed()
 }
 
-pub fn decode(
+// Timestamp the h2 input once, before decompression. A DELTAS run can
+// yield hundreds of events at the same arrival time. The outer needs no clock.
+pub fn decode<T: Copy + Send + 'static>(
+    stamp: fn() -> T,
+    unknown: Unknown,
     mut body: BoxStream<'static, io::Result<Bytes>>,
-) -> BoxStream<'static, io::Result<(Frame, usize)>> {
+) -> BoxStream<'static, io::Result<(Frame, usize, T)>> {
     async_stream::try_stream! {
         let mut unpack=crate::deltas::Unpack::default();
         let mut decoder=Decoder::new()?;
         decoder.set_parameter(zstd::stream::raw::DParameter::WindowLogMax(23))?;
         let mut buf=vec![0;RESPONSE_BATCH];
-        let mut frames=Frames::default();
+        let mut frames=Frames::observed(unknown);
         while let Some(bytes)=body.next().await {
             let bytes=bytes?;
+            let arrival=stamp();
             let mut data=&bytes[..];
             loop {
                 let step=decoder.run_on_buffers(data,&mut buf)?;
                 data=&data[step.bytes_read..];
                 frames.push(&buf[..step.bytes_written]);
-                while let Some(frame)=unpack.next(&mut frames)?{yield frame}
+                while let Some((frame,n))=unpack.next(&mut frames)?{yield (frame,n,arrival)}
                 if data.is_empty() && step.bytes_written<buf.len(){break}
                 ensure(step.bytes_read+step.bytes_written>0, "downlink zstd decoder stalled")?;
                 tokio::task::yield_now().await;

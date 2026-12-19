@@ -27,6 +27,16 @@ async fn sender() -> h2::SendStream<Bytes> {
         .unwrap()
         .1
 }
+async fn ready_lane(outer: &Outer) -> Active {
+    let active = outer.online(0, sender().await, [1; 16]).unwrap();
+    heartbeat(outer, &active);
+    active
+}
+fn heartbeat(outer: &Outer, active: &Active) {
+    outer
+        .receive(active, Frame::control(LOAD, 0, &[0; 12]))
+        .unwrap();
+}
 fn connection(
     outer: &Outer,
 ) -> (
@@ -62,7 +72,7 @@ fn request(tenant: i64, id: u64, n: u32) -> BoxStream<'static, io::Result<Frame>
 #[tokio::test(start_paused = true)]
 async fn sparse_acks_do_not_freeze_admitted_uploads_or_refuse_the_next_open() {
     let outer = Outer::new(OuterLimits::default());
-    let active = outer.online(0, sender().await, [1; 16]).unwrap();
+    let active = ready_lane(&outer).await;
     let (relay, _rx, mut control) = connection(&outer);
     assert_eq!(control.recv().await.unwrap().0, HELLO);
     outer.upload(&relay, request(1, 1, 200_000)).await.unwrap();
@@ -133,13 +143,14 @@ async fn shared_floor_never_multiplies_by_lane_or_exceeds_configured_cap() {
     }
     {
         let mut state = outer.state.lock().unwrap();
+        let settings = state.settings;
         assert_eq!(state.paced(RATE), 112500);
         let now = Instant::now();
         // Even the largest batch must leave time for the next turn.
         state.sent(MAX_FRAME + QUANTUM + 16, RATE);
         assert!(state.pacing.as_ref().unwrap().due - now < Duration::from_secs(1));
         assert_eq!(
-            state.full(1, 200000, outer.settings, now, now + Duration::from_secs(2)),
+            state.full(1, 200000, settings, now, now + Duration::from_secs(2)),
             Some(Refusal::Deadline)
         );
     }
@@ -197,6 +208,7 @@ async fn recovery_wakes_pacing_sleep_and_finishes_admitted_body_before_deadline(
         .unwrap();
     let outer = Outer::new(Default::default());
     let active = outer.online(0, sender, [1; 16]).unwrap();
+    heartbeat(&outer, &active);
     let (relay, _rx, mut ctl) = connection(&outer);
     assert_eq!(ctl.recv().await.unwrap().0, HELLO);
     assert_eq!(rx.recv().await.unwrap().0, HELLO);
@@ -259,12 +271,13 @@ async fn recovery_wakes_pacing_sleep_and_finishes_admitted_body_before_deadline(
 #[tokio::test(start_paused = true)]
 async fn one_stall_notification_per_inactive_period_across_both_lane_ticks() {
     let outer = Outer::new(Default::default());
-    let active = outer.online(0, sender().await, [1; 16]).unwrap();
+    let active = ready_lane(&outer).await;
     let (relay, _rx, mut ctl) = connection(&outer);
     let (other, _data, mut second) = connection(&outer);
     assert_eq!(ctl.recv().await.unwrap().0, HELLO);
     assert_eq!(second.recv().await.unwrap().0, HELLO);
     tokio::time::advance(Duration::from_secs(60)).await;
+    heartbeat(&outer, &active);
     outer.report();
     assert!(ctl.try_recv().is_err());
     outer.upload(&relay, request(1, 1, 100)).await.unwrap();
@@ -273,14 +286,16 @@ async fn one_stall_notification_per_inactive_period_across_both_lane_ticks() {
     outer.downloaded(RATE);
     outer.upload(&relay, request(3, 3, 100)).await.unwrap();
     assert_eq!(ctl.recv().await.unwrap().0, REFUSED);
+    heartbeat(&outer, &active);
     outer.report(); // consume the one-second FULL counters
     tokio::time::advance(Duration::from_secs(10)).await;
+    heartbeat(&outer, &active);
     outer.report();
     assert!(ctl.try_recv().is_err());
     tokio::time::advance(Duration::from_millis(1)).await;
     {
         // STALL must bypass exhausted data credit and remain best effort.
-        let _held = outer.credit.try_acquire_many(64 << 20).unwrap();
+        let _held = outer.credit.take(RELAY_QUEUE, RELAY_QUEUE).unwrap();
         let mut state = outer.state.lock().unwrap();
         let stall = state.stall(RATE).unwrap();
         assert!(!relay.stop.is_cancelled() && !other.stop.is_cancelled());
@@ -289,6 +304,7 @@ async fn one_stall_notification_per_inactive_period_across_both_lane_ticks() {
         assert_eq!(stall.full, [0, 1, 0, 0, 0]);
     }
     for _ in 0..3 {
+        heartbeat(&outer, &active);
         outer.report();
         tokio::time::advance(Duration::from_secs(11)).await;
     }
@@ -299,10 +315,13 @@ async fn one_stall_notification_per_inactive_period_across_both_lane_ticks() {
     }
     outer.state.lock().unwrap().sent(1024, RATE);
     tokio::time::advance(Duration::from_secs(9)).await;
+    heartbeat(&outer, &active);
     outer.report();
     assert!(ctl.try_recv().is_err());
     tokio::time::advance(Duration::from_secs(2)).await;
+    heartbeat(&outer, &active);
     outer.report();
+    heartbeat(&outer, &active);
     outer.report();
     assert_eq!(ctl.try_recv().unwrap().0, STALL);
     assert!(ctl.try_recv().is_err());
@@ -315,6 +334,7 @@ async fn one_stall_notification_per_inactive_period_across_both_lane_ticks() {
     outer.disconnect(&other);
     outer.state.lock().unwrap().sent(1024, RATE);
     tokio::time::advance(Duration::from_secs(11)).await;
+    heartbeat(&outer, &active);
     outer.report();
     assert!(ctl.try_recv().is_err());
 }
@@ -322,7 +342,7 @@ async fn one_stall_notification_per_inactive_period_across_both_lane_ticks() {
 #[tokio::test(start_paused = true)]
 async fn pacing_limited_tcp_cannot_expire_a_busy_link_back_to_the_cap() {
     let outer = Outer::new(OuterLimits::default());
-    let active = outer.online(0, sender().await, [1; 16]).unwrap();
+    let active = ready_lane(&outer).await;
     let (relay, _rx, mut control) = connection(&outer);
     assert_eq!(control.recv().await.unwrap().0, HELLO);
     outer
@@ -347,16 +367,11 @@ async fn pacing_limited_tcp_cannot_expire_a_busy_link_back_to_the_cap() {
     }
     {
         let mut state = outer.state.lock().unwrap();
+        let settings = state.settings;
         assert_eq!(state.rate(RATE), 625_000);
         let now = Instant::now();
         assert_eq!(
-            state.full(
-                2,
-                5_000_000,
-                outer.settings,
-                now,
-                now + Duration::from_secs(10)
-            ),
+            state.full(2, 5_000_000, settings, now, now + Duration::from_secs(10)),
             Some(Refusal::Deadline)
         );
     }
@@ -380,3 +395,96 @@ async fn pacing_limited_tcp_cannot_expire_a_busy_link_back_to_the_cap() {
 }
 
 mod admission;
+
+#[tokio::test(start_paused = true)]
+async fn advertise_only_a_live_writer_and_withdraw_the_last_lane() {
+    let outer = Outer::new(Default::default());
+    let (relay, _data, mut messages) = connection(&outer);
+    let hello = |msg: Frame| {
+        assert_eq!(msg.0, HELLO);
+        msg.2[2..] != [0; 16]
+    };
+    assert!(!hello(messages.try_recv().unwrap()));
+    let a = outer.online(0, sender().await, [1; 16]).unwrap();
+    assert!(!outer.report_status().ready);
+    outer
+        .receive(&a, Frame::control(LOAD, 0, &[0; 12]))
+        .unwrap();
+    assert!(hello(messages.try_recv().unwrap()));
+    assert!(outer.report_status().ready);
+    let b = outer.online(1, sender().await, [1; 16]).unwrap();
+    outer
+        .receive(&b, Frame::control(LOAD, 0, &[0; 12]))
+        .unwrap();
+    outer.offline(&a);
+    assert!(outer.report_status().ready);
+    assert!(messages.try_recv().is_err());
+    outer
+        .receive(&b, Frame::control(LOAD, 0, &[255; 12]))
+        .unwrap();
+    assert!(!hello(messages.try_recv().unwrap()));
+    outer
+        .receive(&b, Frame::control(LOAD, 0, &[0; 12]))
+        .unwrap();
+    assert!(hello(messages.try_recv().unwrap()));
+    tokio::time::advance(crate::transport::DEAD).await;
+    outer.report();
+    assert!(!outer.report_status().ready);
+    assert!(!hello(messages.try_recv().unwrap()));
+    outer
+        .receive(&b, Frame::control(LOAD, 0, &[0; 12]))
+        .unwrap();
+    assert!(hello(messages.try_recv().unwrap()));
+    outer.offline(&b);
+    assert!(!hello(messages.try_recv().unwrap()));
+    assert!(!outer.report_status().ready);
+    outer.disconnect(&relay);
+}
+
+#[tokio::test(start_paused = true)]
+async fn registration_between_load_expiry_and_refresh_receives_recovery() {
+    let outer = Outer::new(Default::default());
+    let lane = ready_lane(&outer).await;
+    let (_a, _data, mut first) = connection(&outer);
+    assert_eq!(&first.try_recv().unwrap().2[2..], &[1; 16]);
+    tokio::time::advance(crate::transport::DEAD).await;
+    let (_b, _more, mut second) = connection(&outer);
+    heartbeat(&outer, &lane);
+    outer.report();
+    for rx in [&mut first, &mut second] {
+        for volume in [[0; 16], [1; 16]] {
+            let frame = rx.try_recv().unwrap();
+            assert_eq!(frame.0, HELLO);
+            assert_eq!(frame.2[2..], volume);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_lane_neither_routes_new_uploads_nor_applies_old_pressure() {
+    let outer = Outer::new(Default::default());
+    let a = ready_lane(&outer).await;
+    let b = outer.online(1, sender().await, [1; 16]).unwrap();
+    heartbeat(&outer, &b);
+    let (relay, mut data, mut control) = connection(&outer);
+    assert_eq!(control.try_recv().unwrap().0, HELLO);
+    let tenant = (1i64..)
+        .find(|n| blake3::hash(&n.to_be_bytes()).as_bytes()[0] & 1 == 0)
+        .unwrap();
+    outer.upload(&relay, request(tenant, 1, 100)).await.unwrap();
+    let pressure = [RATE as u32, 192 << 20, 32].map(u32::to_be_bytes).concat();
+    outer.receive(&a, Frame(LOAD, 0, pressure.into())).unwrap();
+    tokio::time::advance(crate::transport::DEAD).await;
+    heartbeat(&outer, &b);
+    outer.upload(&relay, request(tenant, 2, 100)).await.unwrap();
+    {
+        let state = outer.state.lock().unwrap();
+        assert_eq!(state.routes[&1].lane, 0);
+        assert_eq!(state.routes[&2].lane, 1);
+    }
+    tokio::time::advance(crate::transport::DEAD).await;
+    outer.upload(&relay, request(tenant, 3, 100)).await.unwrap();
+    assert_eq!(data.try_recv().unwrap().1, 3);
+    assert!(!outer.report_status().ready);
+}

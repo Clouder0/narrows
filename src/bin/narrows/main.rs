@@ -1,9 +1,7 @@
 //! Select a command before starting a runtime or touching any files or sockets.
 //! Each role owns its runtime and service lifetime.
 #![warn(missing_docs)]
-#[macro_use]
-#[path = "../../logging.rs"]
-mod logging;
+mod admin;
 mod check;
 mod config;
 mod listener;
@@ -14,7 +12,7 @@ const VERSION: &str = match option_env!("NARROWS_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
 };
-const HELP: &str = "usage: narrows <relay|outer|inner|dump|check> [arguments]
+const HELP: &str = "usage: narrows <relay|outer|inner|dump|check|status> [arguments]
 Run narrows <command> --help for command details.";
 const DUMP: &str = "usage: narrows dump < FRAMES
 Reads decrypted and decompressed frames in one direction from stdin.
@@ -26,6 +24,7 @@ fn main() -> Result<(), Error> {
         "--help" | "-h" if rest.is_empty() => HELP,
         "--version" if rest.is_empty() => VERSION,
         "dump" => DUMP,
+        "status" => "usage: narrows status HOST:PORT",
         "check" => check::USAGE,
         "relay" => "usage: narrows relay FILE\nSee examples/relay.toml",
         "outer" => "usage: narrows outer FILE\nSee examples/outer.toml",
@@ -37,6 +36,7 @@ fn main() -> Result<(), Error> {
         (_, [flag]) if matches!(flag.as_str(), "--help" | "-h") => println!("{help}"),
         ("--help" | "-h" | "--version", []) => println!("{help}"),
         ("dump", []) => narrows::dump(std::io::stdin().lock(), std::io::stdout().lock())?,
+        ("status", [addr]) => return admin::status(addr),
         ("check", args) => return check::run(args),
         ("inner", [flag, store, ms, addrs @ ..]) if flag == "--worker" => {
             return worker(narrows::WorkerConfig {
@@ -45,32 +45,48 @@ fn main() -> Result<(), Error> {
                 allowlist: addrs.iter().map(|s| s.parse()).collect::<Result<_, _>>()?,
             });
         }
-        (role @ ("inner" | "outer" | "relay"), [path]) if !path.starts_with('-') => {
-            let text = std::fs::read_to_string(path)?;
-            match role {
-                "relay" => return relay::run(&text),
-                "outer" => return outer(config::outer::parse(&text)?),
-                _ => return inner(config::inner::parse(&text)?),
-            }
-        }
+        (role @ ("inner" | "outer" | "relay"), [path]) if !path.starts_with('-') => match role {
+            "relay" => return relay::run(path),
+            "outer" => return outer(path),
+            _ => return inner(path),
+        },
         _ => return Err(help.into()),
     }
     Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn outer(config: config::outer::Config) -> Result<(), Error> {
+async fn outer(path: &str) -> Result<(), Error> {
     use tokio::net::TcpListener;
+    let (control, config) = admin::Control::open("outer", path, config::outer::parse).await?;
     let relay = TcpListener::bind(config.listen).await?;
     let wan = TcpListener::bind(config.wan_listen).await?;
     println!("{}\n{}", relay.local_addr()?, wan.local_addr()?);
-    Ok(narrows::serve_outer(relay, wan, config.service).await?)
+    control.started()?;
+    let server = narrows::OuterService::new(config.service);
+    let current = server.clone();
+    tokio::select! {
+        result=server.serve(relay,wan)=>result?,
+        _=control.run(move||current.report(),|next,_|{
+            config::unchanged(&[("listen",config.listen!=next.listen),("wan_listen",config.wan_listen!=next.wan_listen)])?;
+            Ok(server.reload(next.service)?)
+        })=>{}
+    }
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn inner(config: narrows::InnerConfig) -> Result<(), Error> {
+async fn inner(path: &str) -> Result<(), Error> {
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
-    Ok(narrows::serve_inner(config, narrows::WorkerMode::Process).await?)
+    let (control, config) = admin::Control::open("inner", path, config::inner::parse).await?;
+    control.started()?;
+    let server = narrows::InnerService::new(config);
+    let current = server.clone();
+    tokio::select! {
+        result=server.serve(narrows::WorkerMode::Process)=>result?,
+        _=control.run(move||current.report(),|next,same|Ok(server.reload(next,same)?))=>{}
+    }
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]

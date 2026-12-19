@@ -1,5 +1,5 @@
 //! Plan and drive one upload, including BASE, MISS and STORED. Connection owns h2 and demultiplexing.
-use super::{Attempt, Connection, Delivery, Error, Head, Meter, Shared, StreamMeter};
+use super::{Attempt, Charge, Connection, Delivery, Error, Head, Meter, Shared, StreamMeter};
 use crate::{
     Body, Volume,
     dedup::{Base, Name, Parts, Plan, Points, read_parts},
@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, atomic::Ordering::Relaxed},
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -28,7 +28,7 @@ struct Pending {
     // The caller's existing retry charge travels with the slices, even
     // while finishing a cancelled upload or a blocking compression job.
     source: Arc<Vec<Bytes>>,
-    _metadata: OwnedSemaphorePermit,
+    _metadata: Charge,
 }
 
 struct Hint {
@@ -56,7 +56,7 @@ impl Pending {
 enum UploadState {
     Resend(Pending),
     StoredEarly(Pending),
-    Released(Hint, OwnedSemaphorePermit),
+    Released(Hint, Charge),
     Complete,
 }
 
@@ -107,6 +107,7 @@ fn prepare(
     size: usize,
     hold: Arc<dyn Send + Sync>,
     shared: &Shared,
+    limit: usize,
 ) -> Result<Pending, Error> {
     let (hash, points, parts) = if size == 0 {
         a.chunks = vec![Bytes::new()];
@@ -143,11 +144,7 @@ fn prepare(
         points,
     };
     let cost = open.encode()?.len() + std::mem::size_of_val(&*parts);
-    let metadata = shared
-        .metadata
-        .clone()
-        .try_acquire_many_owned(cost as u32)
-        .map_err(|_| Error::Full)?;
+    let metadata = shared.budget.metadata.take(limit, cost)?;
     Ok(Pending {
         open,
         parts,
@@ -167,7 +164,7 @@ enum Choice {
     Whole,
 }
 enum Prepared {
-    Small(Upload, OwnedSemaphorePermit),
+    Small(Upload, Charge),
     Large(Plan, u32),
 }
 
@@ -176,6 +173,7 @@ fn prepare_upload(
     choice: Choice,
     id: u64,
     shared: &Shared,
+    limit: usize,
 ) -> Result<(Pending, Prepared), Error> {
     let open = &mut pending.open;
     let plan = match choice {
@@ -208,11 +206,7 @@ fn prepare_upload(
     if plan.base != Base::Ask && bound as usize > DIRECT_UPLOAD {
         return Ok((pending, Prepared::Large(plan, bound)));
     }
-    let permit = shared
-        .encoded
-        .clone()
-        .try_acquire_many_owned(bound)
-        .map_err(|_| Error::Full)?;
+    let permit = shared.budget.encoded.take(limit, bound as usize)?;
     let upload = Upload::encode(id, open, source, plan)?;
     Ok((pending, Prepared::Small(upload, permit)))
 }
@@ -223,7 +217,7 @@ fn prepare_upload(
 fn reserve_body(
     meter: StreamMeter,
     reserve: Frame,
-    grant: oneshot::Receiver<(Open, Arc<Vec<Bytes>>, Plan, OwnedSemaphorePermit)>,
+    grant: oneshot::Receiver<(Open, Arc<Vec<Bytes>>, Plan, Charge)>,
     cancel: CancellationToken,
     stop: CancellationToken,
 ) -> Body {
@@ -247,7 +241,7 @@ pub(super) fn upload_body(
     meter: StreamMeter,
     id: u64,
     upload: Upload,
-    permit: OwnedSemaphorePermit,
+    permit: Charge,
     token: CancellationToken,
     stop: Option<CancellationToken>,
 ) -> Body {
@@ -293,10 +287,12 @@ pub(super) async fn drive(
 ) -> Result<(), Error> {
     let state = shared.clone();
     let size = meter.size;
-    let mut pending =
-        tokio::task::spawn_blocking(move || prepare(method, attempt, size, hold, &state))
-            .await
-            .map_err(|_| invalid("request preparation task failed"))??;
+    let limits = meter.limits;
+    let mut pending = tokio::task::spawn_blocking(move || {
+        prepare(method, attempt, size, hold, &state, limits.metadata)
+    })
+    .await
+    .map_err(|_| invalid("request preparation task failed"))??;
     let volume = shared.hints.lock().unwrap().volume;
     let mut choice = Choice::Local;
     loop {
@@ -308,12 +304,13 @@ pub(super) async fn drive(
         };
         let id = conn.next_id();
         let state = shared.clone();
-        let (next, prepared) =
-            tokio::task::spawn_blocking(move || prepare_upload(pending, choice, id, &state))
-                .await
-                .map_err(|_| invalid("upload preparation task failed"))??;
+        let (next, prepared) = tokio::task::spawn_blocking(move || {
+            prepare_upload(pending, choice, id, &state, limits.encoded)
+        })
+        .await
+        .map_err(|_| invalid("upload preparation task failed"))??;
         pending = next;
-        let hit = matches!(pending.open.base, Base::Named { .. });
+        let mut hit = matches!(pending.open.base, Base::Named { .. });
         let mut rx = conn.register(id, stream.clone())?;
         let mut grant = None;
         let mut encoding = None;
@@ -353,6 +350,7 @@ pub(super) async fn drive(
         let mut acked = false;
         let mut cancelled = false;
         let mut events = None;
+        let mut ready = None;
         let mut state = UploadState::Resend(pending);
         loop {
             let delivery = tokio::select! {
@@ -371,7 +369,7 @@ pub(super) async fn drive(
                 }
                 item=rx.recv()=>item.ok_or_else(|| invalid("upload reply channel closed"))?
             };
-            let Delivery(Frame(tag, _, ref data), _, _) = delivery;
+            let Delivery(Frame(tag, _, ref data), _, _, arrival) = delivery;
             match tag {
                 ADMIT => {
                     let pending = state
@@ -383,11 +381,7 @@ pub(super) async fn drive(
                     if cancel.is_cancelled() {
                         conn.cancel(id, &stream);
                     }
-                    let permit = shared
-                        .encoded
-                        .clone()
-                        .try_acquire_many_owned(bound)
-                        .map_err(|_| Error::Full)?;
+                    let permit = shared.budget.encoded.take(limits.encoded, bound as usize)?;
                     tx.send((pending.open.clone(), pending.source.clone(), plan, permit))
                         .map_err(|_| invalid("ADMIT channel closed"))?;
                 }
@@ -418,7 +412,8 @@ pub(super) async fn drive(
                     } else {
                         shared.stats.misses.fetch_add(1, Relaxed);
                         if whole {
-                            narrows_log!("repeated whole-body verification failure");
+                            shared.stats.verify_failed.fetch_add(1, Relaxed);
+                            narrows_log!(Warn, "repeated whole-body verification failure");
                         }
                         ensure(
                             !whole && !cancel.is_cancelled(),
@@ -429,8 +424,9 @@ pub(super) async fn drive(
                     break;
                 }
                 READY => {
+                    ready.get_or_insert(arrival);
                     state = state.release();
-                    if hit {
+                    if std::mem::take(&mut hit) {
                         shared.stats.hits.fetch_add(1, Relaxed);
                     }
                 }
@@ -446,7 +442,7 @@ pub(super) async fn drive(
                     let _ = reply
                         .take()
                         .ok_or_else(|| invalid("duplicate HEADERS"))?
-                        .send(Ok(response));
+                        .send(Ok((response, ready.unwrap_or(arrival))));
                 }
                 CLOSE | EVENT => {
                     let tx = events

@@ -7,97 +7,146 @@ use http::{
     header::{RETRY_AFTER, UPGRADE},
 };
 use http_body_util::BodyExt;
-use hyper::{
-    body::{Body as _, Incoming},
-    service::service_fn,
-};
+use hyper::service::service_fn;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder,
 };
 use narrows::{
-    Body, Tls,
-    relay::{self, Attempt, Budget, Relay, Traffic},
+    Body,
+    observe::Report,
+    relay::{self, Attempt, Budget, Charge, Pool, Relay, Traffic},
 };
 use std::{
     convert::Infallible,
-    io,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     net::TcpListener,
-    signal::unix::{SignalKind, signal},
-    sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, timeout_at},
 };
 
+use arc_swap::ArcSwap;
+use tokio_rustls::TlsConnector;
+
 #[tokio::main]
-pub async fn run(text: &str) -> Result<(), crate::Error> {
-    let config = Config::parse(text)?;
-    let tls = config.tls.load()?;
+pub async fn run(path: &str) -> Result<(), crate::Error> {
+    let (control, (config, tls)) =
+        crate::admin::Control::open("relay", path, crate::config::relay::parse).await?;
     let listener = TcpListener::bind(config.listen).await?;
-    let proxy = Proxy::start(config, tls)?;
-    let mut term = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
+    let proxy = Arc::new(ArcSwap::from_pointee(Proxy::start(config, tls)?));
     println!("{}", listener.local_addr()?);
+    control.started()?;
+    let current = proxy.clone();
     tokio::select! {
-        _ = proxy.serve(listener) => (),
-        _ = term.recv() => (),
-        _ = interrupt.recv() => (),
+        _ = serve(&proxy,listener) => (),
+        _ = control.run(move|| current.load().report(),|(next,tls),_| {
+            let updated=proxy.load().reload(next,tls)?;
+            proxy.store(Arc::new(updated));
+            Ok(())
+        })=>(),
     }
-    proxy.relay.save().await;
+    proxy.load_full().relay.save().await;
     Ok(())
 }
 
+const WINDOW: usize = 128 << 10;
+#[derive(Default)]
+struct Inbound {
+    bodies: Pool,
+    windows: Pool,
+    timeouts: AtomicU64,
+    refused: AtomicU64,
+}
 struct Proxy {
     config: Config,
     relay: Relay,
-    bodies: Arc<Semaphore>,
+    inbound: Arc<Inbound>,
+}
+
+async fn serve(current: &Arc<ArcSwap<Proxy>>, listener: TcpListener) {
+    loop {
+        let socket = listener::accept(&listener).await;
+        // Reserve even before the HTTP/1 vs h2c preface is known.
+        let Ok(slot) = current.load().window() else {
+            continue;
+        };
+        let current = current.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let service = service_fn(move |request| {
+                let proxy = current.load_full();
+                async move { Ok::<_, Infallible>(proxy.handle(request).await) }
+            });
+            let mut server = Builder::new(TokioExecutor::new());
+            server
+                .http2()
+                .initial_connection_window_size(WINDOW as u32)
+                .initial_stream_window_size(WINDOW as u32)
+                .max_send_buf_size(32 << 10);
+            let _ = server.serve_connection(TokioIo::new(socket), service).await;
+        });
+    }
 }
 
 impl Proxy {
-    fn start(config: Config, tls: Tls) -> io::Result<Arc<Self>> {
-        let memory = config.memory_bytes;
+    fn start(config: Config, tls: TlsConnector) -> Result<Self, crate::Error> {
         let relay = Relay::with_connector(
             config.outer.authority().to_owned(),
             config.outer.host().to_owned(),
-            tls.client()?,
+            tls,
             config.hints.clone(),
             None,
-            &Budget::for_node(memory, 1),
+            &Budget::for_node(config.memory_bytes, 1),
         )?;
-        Ok(Arc::new(Self {
+        Ok(Self {
             config,
             relay,
-            bodies: Arc::new(Semaphore::new(memory / 4)),
-        }))
+            inbound: Default::default(),
+        })
     }
-
-    async fn serve(self: &Arc<Self>, listener: TcpListener) {
-        // Bound live sockets as well as the bodies retained across uploads.
-        let sockets = Arc::new(Semaphore::new(self.config.memory_bytes / (256 << 10)));
-        loop {
-            let slot = sockets.clone().acquire_owned().await.unwrap();
-            let socket = listener::accept(&listener).await;
-            let proxy = self.clone();
-            tokio::spawn(async move {
-                let _slot = slot;
-                let service = service_fn(move |request| {
-                    let proxy = proxy.clone();
-                    async move { Ok::<_, Infallible>(proxy.handle(request).await) }
-                });
-                let _ = Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(socket), service)
-                    .await;
-            });
-        }
+    fn reload(&self, config: Config, tls: TlsConnector) -> Result<Self, crate::Error> {
+        crate::config::unchanged(&[
+            ("listen", self.config.listen != config.listen),
+            ("outer", self.config.outer != config.outer),
+            ("hints", self.config.hints != config.hints),
+        ])?;
+        let relay = self.relay.reconfigure(config.memory_bytes, tls);
+        Ok(Self {
+            config,
+            relay,
+            inbound: self.inbound.clone(),
+        })
     }
-
-    async fn handle(&self, request: Request<Incoming>) -> Response<Body> {
+    fn window(&self) -> Result<Charge, relay::Error> {
+        self.inbound
+            .windows
+            .take(self.config.memory_bytes / 4, WINDOW)
+    }
+    fn report(&self) -> Report {
+        let mut r = self.relay.report();
+        let memory = self.config.memory_bytes;
+        r.budget("bodies", self.inbound.bodies.used(), memory / 4);
+        r.budget("h2_windows", self.inbound.windows.used(), memory / 4);
+        r.gauge("memory_limit_bytes", memory);
+        r.counter(
+            "body_idle_timeouts_total",
+            self.inbound.timeouts.load(Relaxed),
+        );
+        r.counter("body_refusals_total", self.inbound.refused.load(Relaxed));
+        r.status["memory_bytes"] = memory.into();
+        r.status["max_body_bytes"] = self.config.max_body_bytes.into();
+        r
+    }
+    async fn handle<B: hyper::body::Body<Data = Bytes> + Unpin>(
+        &self,
+        request: Request<B>,
+    ) -> Response<Body> {
         let (mut parts, body) = request.into_parts();
         let config = &self.config;
-        let mut log = Access::new(parts.method.clone());
+        let mut log = Access::new(&parts.method, config.log.access);
         if parts.headers.get_all(UPGRADE).iter().any(|v| {
             v.as_bytes()
                 .split(|&c| c == b',')
@@ -127,7 +176,12 @@ impl Proxy {
         };
         let (chunks, charge) = match self.read(body, &mut log).await {
             Ok(upload) => upload,
+            Err(StatusCode::REQUEST_TIMEOUT) => {
+                self.inbound.timeouts.fetch_add(1, Relaxed);
+                return log.reject(StatusCode::REQUEST_TIMEOUT);
+            }
             Err(StatusCode::SERVICE_UNAVAILABLE) => {
+                self.inbound.refused.fetch_add(1, Relaxed);
                 return log.busy("FULL", config.retry_after_seconds);
             }
             Err(status) => return log.reject(status),
@@ -143,6 +197,15 @@ impl Proxy {
         let deadline = Instant::now() + Duration::from_secs(120);
         // Link accounting can finish on either side of the HTTP body. Log
         // once both owners have dropped, including on client cancellation.
+        if !log.enabled {
+            let send =
+                self.relay
+                    .send_http_until(parts.method, attempt, Arc::new(charge), deadline, None);
+            return match timeout_at(deadline, send).await {
+                Ok(Ok(reply)) => reply,
+                _ => log.busy("DOWN", config.retry_after_seconds),
+            };
+        }
         let log = Arc::new(Mutex::new(log));
         let meter = log.clone();
         let send = self.relay.send_http_until(
@@ -174,23 +237,33 @@ impl Proxy {
         })
     }
 
-    async fn read(
+    async fn read<B: hyper::body::Body<Data = Bytes> + Unpin>(
         &self,
-        body: Incoming,
+        body: B,
         log: &mut Access,
-    ) -> Result<(Vec<Bytes>, OwnedSemaphorePermit), StatusCode> {
+    ) -> Result<(Vec<Bytes>, Charge), StatusCode> {
         let limit = self.config.max_body_bytes as u64;
         let size = body.size_hint();
         if size.lower() > limit {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         let max = size.upper().unwrap_or(limit).min(limit) as usize;
-        let mut charge = self.bodies.clone().try_acquire_many_owned(0).unwrap();
+        let ceiling = self.config.memory_bytes / 4;
+        let mut charge = self.inbound.bodies.take(ceiling, 0).unwrap();
+        let idle = Duration::from_secs(self.config.body_idle_timeout_seconds.get().into());
+        let mut deadline = Instant::now() + idle;
         let mut chunks = Vec::new();
         let mut buf = Vec::new();
         let mut stream = body.into_data_stream();
-        while let Some(item) = stream.next().await {
+        while let Some(item) = timeout_at(deadline, stream.next())
+            .await
+            .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        {
             let data = item.map_err(|_| StatusCode::BAD_REQUEST)?;
+            if data.is_empty() {
+                continue;
+            }
+            deadline = Instant::now() + idle;
             log.input += data.len();
             if log.input > max {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
@@ -203,13 +276,10 @@ impl Proxy {
                     if !buf.is_empty() {
                         chunks.push(Bytes::from(buf));
                     }
-                    let size = (max - charge.num_permits()).min(64 << 10);
-                    charge.merge(
-                        self.bodies
-                            .clone()
-                            .try_acquire_many_owned(size as u32)
-                            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-                    );
+                    let size = (max - charge.bytes()).min(64 << 10);
+                    charge
+                        .grow(ceiling, size)
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
                     buf = Vec::with_capacity(size);
                 }
                 let n = left.len().min(buf.capacity() - buf.len());
@@ -223,7 +293,8 @@ impl Proxy {
 }
 
 struct Access {
-    method: Method,
+    enabled: bool,
+    method: &'static str,
     route: usize,
     start: Instant,
     head_us: u128,
@@ -235,9 +306,21 @@ struct Access {
 }
 
 impl Access {
-    fn new(method: Method) -> Self {
+    fn new(method: &Method, enabled: bool) -> Self {
         Self {
-            method,
+            enabled,
+            method: match *method {
+                Method::POST => "POST",
+                Method::GET => "GET",
+                Method::PUT => "PUT",
+                Method::PATCH => "PATCH",
+                Method::DELETE => "DELETE",
+                Method::HEAD => "HEAD",
+                Method::OPTIONS => "OPTIONS",
+                Method::CONNECT => "CONNECT",
+                Method::TRACE => "TRACE",
+                _ => "OTHER",
+            },
             route: 0,
             start: Instant::now(),
             head_us: 0,
@@ -272,6 +355,9 @@ impl Access {
 
 impl Drop for Access {
     fn drop(&mut self) {
+        if !self.enabled {
+            return;
+        }
         let t = self.traffic;
         let outcome = self.outcome.unwrap_or(if t.resend_bytes > 0 {
             "MISS"
@@ -282,8 +368,8 @@ impl Drop for Access {
         } else {
             "LIT"
         });
-        narrows_log!(
-            "method={} route={} status={} request_bytes={} http_response_bytes={} uplink_bytes={} copy_bytes={} lit_bytes={} head_us={} total_us={} outcome={}",
+        eprintln!(
+            "narrows: method={} route={} status={} request_bytes={} http_response_bytes={} uplink_bytes={} copy_bytes={} lit_bytes={} head_us={} total_us={} outcome={}",
             self.method,
             self.route,
             self.status,
@@ -298,3 +384,6 @@ impl Drop for Access {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;

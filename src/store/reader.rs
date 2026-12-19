@@ -124,7 +124,8 @@ impl Reader {
             span.len = (span.len - skip).min(at + len - pos);
             let bytes = self
                 .cache
-                .get(span, || store.log.lock().unwrap().file(span.addr))?;
+                .get(span, || store.log.lock().unwrap().file(span.addr))
+                .inspect_err(|_| store.read_error())?;
             emit(span, bytes)?;
             pos += span.len;
             i += 1;
@@ -151,7 +152,8 @@ impl Reader {
         ensure(
             hash.finalize().as_bytes() == &self.version.key.1,
             "stored body digest mismatch",
-        )?;
+        )
+        .inspect_err(|_| store.read_error())?;
         Ok(parts.finish())
     }
 }

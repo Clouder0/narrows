@@ -7,6 +7,9 @@ use std::{net::SocketAddr, path::PathBuf};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub admin: Option<super::Admin>,
+    #[serde(default)]
+    pub log: super::Log,
     pub listen: SocketAddr,
     #[serde(deserialize_with = "outer")]
     pub outer: Target,
@@ -16,6 +19,8 @@ pub struct Config {
     pub hints: Option<PathBuf>,
     #[serde(default = "default_retry")]
     pub retry_after_seconds: u32,
+    #[serde(default = "default_idle")]
+    pub body_idle_timeout_seconds: std::num::NonZeroU32,
     #[serde(default)]
     pub allow_anonymous: bool,
     pub tenant_header: Option<String>,
@@ -23,6 +28,9 @@ pub struct Config {
     pub routes: Vec<Route>,
 }
 
+fn default_idle() -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::new(30).unwrap()
+}
 fn default_retry() -> u32 {
     5
 }
@@ -162,3 +170,19 @@ impl Config {
 
 #[cfg(test)]
 mod tests;
+
+pub fn parse(
+    text: &str,
+) -> Result<super::Loaded<(Config, tokio_rustls::TlsConnector)>, crate::Error> {
+    let config = Config::parse(text)?;
+    let tls = config
+        .tls
+        .load()?
+        .client()
+        .map_err(|_| "invalid relay TLS certificate or key")?;
+    Ok(super::Loaded {
+        admin: config.admin,
+        log: config.log,
+        value: (config, tls),
+    })
+}

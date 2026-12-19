@@ -64,3 +64,20 @@ fn anonymous_is_opt_in_and_credentials_and_session_are_separate() {
     h.append("x-api-key", "one".parse().unwrap());
     assert_ne!(custom.tenant(&h), Some(both));
 }
+
+#[test]
+fn timeouts_logging_and_admin_defaults() {
+    let text = EXAMPLE
+        .replace("body_idle_timeout_seconds = 30", "")
+        .replace("[log]\nlevel = \"info\"\naccess = false", "");
+    let config = Config::parse(&text).unwrap();
+    assert_eq!(config.body_idle_timeout_seconds.get(), 30);
+    assert!(config.admin.is_none() && !config.log.access);
+    for invalid in [
+        EXAMPLE.replace("seconds = 30", "seconds = 0"),
+        EXAMPLE.replace("info", "trace"),
+        format!("{EXAMPLE}\n[admin]\nlisten='bogus'"),
+    ] {
+        assert!(Config::parse(&invalid).is_err());
+    }
+}

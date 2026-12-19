@@ -21,7 +21,7 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
             let tx = tx.clone();
             let rx = (req.uri().path() == PATH).then(|| down.lock().unwrap().take().unwrap());
             async move {
-                let mut stream = upstream(req.into_body());
+                let mut stream = upstream(req.into_body(), Default::default());
                 let body = if let Some(rx) = rx {
                     hello(&mut stream, RELAY, false).await?;
                     tokio::spawn(async move { while stream.next().await.is_some() {} });
@@ -133,7 +133,7 @@ pub(crate) async fn verify_new_hello(root: std::path::PathBuf, old: Volume) {
     ));
     outer.register(&peer).unwrap();
     control.recv().await.unwrap();
-    let wan = tokio::spawn(listen_wan(listener, None, outer));
+    let wan = tokio::spawn(listen_wan(listener, outer));
     let Frame(tag, id, payload) = timeout(Duration::from_secs(5), control.recv())
         .await
         .unwrap()

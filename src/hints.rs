@@ -60,6 +60,16 @@ impl Hints {
         }
     }
 
+    pub fn usage(&self) -> (usize, usize, usize) {
+        (self.charged, self.limit, self.entries.len())
+    }
+    pub fn resize(&mut self, limit: usize) {
+        self.limit = limit;
+        while self.charged > limit {
+            let key = self.by_age.first().unwrap().2;
+            self.remove(key);
+        }
+    }
     fn expire(&mut self, time: u64) {
         while let Some(&(used, _, key)) = self.by_age.first() {
             if is_fresh(used, time) {

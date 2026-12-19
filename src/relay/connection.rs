@@ -22,11 +22,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    net::TcpStream,
-    sync::{Semaphore, mpsc},
-    time::timeout,
-};
+use tokio::{net::TcpStream, sync::mpsc, time::timeout};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
@@ -48,7 +44,7 @@ impl Connection {
             Route {
                 stream,
                 tx,
-                credit: Arc::new(Semaphore::new(1 << 20)),
+                credit: Default::default(),
             },
         );
         Ok(scopeguard::guard(rx, move |_| {
@@ -78,16 +74,26 @@ impl Connection {
             self.stop.cancel();
         }
     }
-    pub(super) fn receive(&self, frame: Frame, size: usize, shared: &Shared) {
+    pub(super) fn receive(
+        &self,
+        frame: Frame,
+        size: usize,
+        arrival: tokio::time::Instant,
+        shared: &Shared,
+    ) {
         let mut routes = self.routes.lock().unwrap();
         let id = frame.1;
         let Some(route) = routes.get(&id) else { return };
         route.stream.meter.download(frame.0, size);
         let send = || {
-            let n = (frame.len() + 128) as u32;
-            let local = route.credit.clone().try_acquire_many_owned(n).ok()?;
-            let global = shared.responses.clone().try_acquire_many_owned(n).ok()?;
-            route.tx.send(Delivery(frame, local, global)).ok()
+            let n = frame.len() + 128;
+            let local = route.credit.take(1 << 20, n).ok()?;
+            let global = shared
+                .budget
+                .responses
+                .take(route.stream.meter.limits.responses, n)
+                .ok()?;
+            route.tx.send(Delivery(frame, local, global, arrival)).ok()
         };
         if send().is_none() {
             self.cancel(id, &route.stream);
@@ -103,14 +109,17 @@ impl Shared {
         name: ServerName<'static>,
         tls: &TlsConnector,
     ) -> io::Result<()> {
+        let mut stage = 0;
         let (conn, mut frames, mut driver) = timeout(Duration::from_secs(10), async {
             let tcp = TcpStream::connect(addr).await?;
             transport::socket(&tcp)?;
+            stage = 1;
             let stream = tls.connect(name, tcp).await?;
             ensure(
                 stream.get_ref().1.alpn_protocol() == Some(b"h2"),
                 "outer did not negotiate h2",
             )?;
+            stage = 2;
             let (mut client, driver) = Builder::new(TokioExecutor::new())
                 .timer(TokioTimer::new())
                 .initial_stream_window_size(transport::WINDOW)
@@ -140,6 +149,8 @@ impl Shared {
                 .map_err(|_| invalid("relay control POST failed"))?;
             ensure(response.status() == 200, "relay control POST rejected")?;
             let mut frames = transport::decode(
+                tokio::time::Instant::now,
+                self.stats.unknown.clone(),
                 response
                     .into_body()
                     .into_data_stream()
@@ -147,11 +158,12 @@ impl Shared {
                     .boxed(),
             );
             let volume = transport::hello(
-                frames.by_ref().map(|r| r.map(|(frame, _)| frame)),
+                frames.by_ref().map(|r| r.map(|(frame, ..)| frame)),
                 OUTER,
                 true,
             )
             .await?;
+            self.available.store(volume[..] != [0; 16], Relaxed);
             if volume[..] != [0; 16] {
                 self.hints
                     .lock()
@@ -168,10 +180,18 @@ impl Shared {
             });
             Ok::<_, io::Error>((conn, frames, driver))
         })
-        .await??;
+        .await
+        .map_err(io::Error::from)
+        .and_then(|v| v)
+        .inspect_err(|_| {
+            self.stats.connect_errors[stage].fetch_add(1, Relaxed);
+        })?;
+        narrows_log!("outer connected");
         self.live.send_replace(Some(conn.clone()));
         let _closed = scopeguard::guard((), |_| {
             self.live.send_replace(None);
+            self.stats.disconnects.fetch_add(1, Relaxed);
+            narrows_log!("outer disconnected");
             conn.stop.cancel();
             conn.routes.lock().unwrap().clear();
         });
@@ -181,7 +201,7 @@ impl Shared {
                 _=&mut *driver=>None,
                 _=conn.stop.cancelled()=>None
             };
-            let (frame, size) = item.ok_or_else(|| invalid("relay downlink closed"))??;
+            let (frame, size, arrival) = item.ok_or_else(|| invalid("relay downlink closed"))??;
             if frame.0 == STALL {
                 ensure(
                     frame.1 == 0 && frame.2.is_empty(),
@@ -193,12 +213,16 @@ impl Shared {
                     frame.1 == 0 && frame.2.starts_with(OUTER) && frame.2.len() == 18,
                     "invalid outer HELLO",
                 )?;
-                self.hints
-                    .lock()
-                    .unwrap()
-                    .bind(frame.2[2..].try_into().unwrap());
+                let ready = frame.2[2..] != [0; 16];
+                if ready {
+                    self.hints
+                        .lock()
+                        .unwrap()
+                        .bind(frame.2[2..].try_into().unwrap());
+                }
+                self.available.store(ready, Relaxed);
             } else {
-                conn.receive(frame, size, self);
+                conn.receive(frame, size, arrival, self);
             }
         }
     }

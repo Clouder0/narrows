@@ -43,7 +43,7 @@ impl Outer {
             let route = state.routes.get_mut(&id).unwrap();
             if !std::mem::replace(&mut route.cancelled, true) {
                 let (tenant_id, lane, query_size) = (route.tenant, route.lane, route.query_size);
-                let tail = state.tail(self.settings);
+                let tail = route.tail;
                 if query_size > tail || !state.queue.cancel(tenant_id, id, lane, tail) {
                     state.remove(id, true);
                     connection.deliver(Frame::control(CLOSE, local, &[FAILED]));
@@ -97,10 +97,12 @@ impl Outer {
             )?;
             state.last_progress = Some(Instant::now());
             let mut lane = usize::from(blake3::hash(&tenant.to_be_bytes()).as_bytes()[0] & 1);
-            if state.lanes[lane].is_none() {
+            if !state.usable(lane, now) {
                 lane = 1 - lane;
             }
-            if state.lanes[lane].is_none() || cancelled && remaining > state.tail(self.settings) {
+            let settings = state.settings;
+            let tail = state.tail(settings);
+            if !state.usable(lane, now) || cancelled && remaining > tail {
                 connection.deliver(Frame::control(CLOSE, local, &[FAILED]));
                 return Ok(());
             }
@@ -121,7 +123,7 @@ impl Outer {
                 tag == RESERVE || size <= DIRECT_UPLOAD || remaining == 0,
                 "large OPEN without RESERVE",
             )?;
-            if let Some(reason) = state.full(tenant, size, self.settings, now, deadline) {
+            if let Some(reason) = state.full(tenant, size, settings, now, deadline) {
                 state.refuse(connection, local, reason);
                 return Ok(());
             }
@@ -134,13 +136,15 @@ impl Outer {
                     connection: connection.clone(),
                     local,
                     query_size,
+                    tail,
                     cancelled,
                 },
             );
             let mut job = Job {
                 lane,
                 id,
-                timing: (size <= SMALL_UPLOAD).then(|| connection.timing.clone()),
+                tail,
+                timing: (size <= SMALL_UPLOAD).then(|| self.timing.clone()),
                 open: Some(open),
                 stream: futures_util::stream::empty().boxed(),
                 remaining,

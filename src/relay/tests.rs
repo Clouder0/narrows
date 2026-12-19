@@ -40,7 +40,7 @@ impl Peer {
                 let tx = tx.clone();
                 let pause = pause.clone();
                 async move {
-                    let mut stream = transport::upstream(req.into_body());
+                    let mut stream = transport::upstream(req.into_body(), Default::default());
                     let mut received = vec![];
                     while let Some(frame) = stream.next().await {
                         let frame = frame.unwrap();
@@ -83,10 +83,12 @@ impl Peer {
             next: AtomicU64::new(1),
         });
         let shared = Arc::new(Shared::new(None, LIMIT, &Budget::for_node(usize::MAX, 1)));
+        shared.available.store(true, Relaxed);
         shared.live.send_replace(Some(conn.clone()));
         let relay = Arc::new(Relay {
             shared,
-            _stop: CancellationToken::new().drop_guard(),
+            limits: Limits::new(usize::MAX, 1),
+            _stop: Arc::new(CancellationToken::new().drop_guard()),
         });
         Self {
             relay,
@@ -142,7 +144,8 @@ impl Peer {
     fn reply(&self, tag: u8, id: u64, bytes: impl Into<Bytes>) {
         let frame = Frame(tag, id, bytes.into());
         let n = frame.len();
-        self.conn.receive(frame, n, &self.relay.shared);
+        self.conn
+            .receive(frame, n, Instant::now(), &self.relay.shared);
     }
     fn suggest(&self, id: u64) -> u64 {
         let (hash, _, parts) = upload::scan(std::slice::from_ref(&self.data)).unwrap();
@@ -150,7 +153,8 @@ impl Peer {
         write_parts(&parts, &mut buf);
         let frame = Frame(BASE, id, buf.into());
         let n = frame.bytes().len();
-        self.conn.receive(frame, n, &self.relay.shared);
+        self.conn
+            .receive(frame, n, Instant::now(), &self.relay.shared);
         n as u64
     }
     fn headers(&self, id: u64) {
@@ -263,9 +267,9 @@ async fn full_before_compression_does_not_take_encoded_credit_or_send_content() 
     let _all = peer
         .relay
         .shared
+        .budget
         .encoded
-        .clone()
-        .try_acquire_many_owned(256 << 20)
+        .take(256 << 20, 256 << 20)
         .unwrap();
     peer.reply(BASE, id, Bytes::new());
     let mut frames = peer.open.recv().await.unwrap();
@@ -307,7 +311,7 @@ async fn cancellation_under_h2_backpressure_returns_encoded_and_source_credit() 
     peer.reply(ADMIT, id, Bytes::new());
     pause.0.notified().await;
     let shared = &peer.relay.shared;
-    assert!(shared.encoded.available_permits() < 256 << 20);
+    assert!(shared.budget.encoded.used() > 0);
     assert_eq!(source.available_permits(), 0);
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
@@ -322,8 +326,10 @@ async fn cancellation_under_h2_backpressure_returns_encoded_and_source_credit() 
         .acquire_many(MAX_IN_FLIGHT as u32)
         .await
         .unwrap();
-    let _credit = shared.encoded.acquire_many(256 << 20).await.unwrap();
-    assert_eq!(shared.metadata.available_permits(), 64 << 20);
+    while shared.budget.encoded.used() != 0 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(shared.budget.metadata.used(), 0);
     let _source = source.acquire().await.unwrap();
     let t = peer.relay.stats().traffic();
     assert_eq!(t.attempts, 1);
@@ -358,7 +364,7 @@ async fn cancelled_small_query_reports_cancel_on_reservation_and_releases_source
         .await
         .unwrap();
     assert_eq!(Arc::strong_count(&hold), 1);
-    assert_eq!(peer.relay.shared.encoded.available_permits(), 256 << 20);
+    assert_eq!(peer.relay.shared.budget.encoded.used(), 0);
 }
 
 #[tokio::test]
@@ -443,14 +449,13 @@ async fn interleaved_full_charges_only_its_own_attempt() {
     let control = open_bytes(id, &open) + frames.last().unwrap().bytes().len() as u64;
 
     // BASE went out, but the next upload fails locally after ADMIT.
-    let _all = peer
-        .relay
-        .shared
-        .encoded
-        .clone()
-        .acquire_many_owned(256 << 20)
-        .await
-        .unwrap();
+    let pool = &peer.relay.shared.budget.encoded;
+    let _all = loop {
+        if let Ok(held) = pool.take(256 << 20, 256 << 20) {
+            break held;
+        }
+        tokio::task::yield_now().await;
+    };
     peer.reply(BASE, ask, Bytes::new());
     let reserve = peer.open.recv().await.unwrap().remove(0);
     assert_eq!(reserve.0, RESERVE);
@@ -463,6 +468,7 @@ async fn interleaved_full_charges_only_its_own_attempt() {
     let t = peer.relay.stats().traffic();
     assert_eq!(t.attempts, 2);
     assert_eq!(t.before_full_bytes, first + reserve.bytes().len() as u64);
+    assert_eq!(peer.relay.stats().full.load(Relaxed), 0);
     assert_eq!(t.lit_bytes, lit);
     assert_eq!(t.up_control_bytes, control + reserve.bytes().len() as u64);
     assert_eq!(t.ask_bytes, first);
@@ -508,7 +514,7 @@ async fn disconnect_after_ready_never_reopens_a_released_request() {
     }
     assert_eq!(peer.conn.next.load(Relaxed), id + 1);
     assert_eq!(peer.relay.stats().misses.load(Relaxed), 0);
-    assert_eq!(peer.relay.shared.metadata.available_permits(), 64 << 20);
+    assert_eq!(peer.relay.shared.budget.metadata.used(), 0);
     assert!(peer.relay.shared.hints.lock().unwrap().is_empty());
     assert!(peer.open.try_recv().is_err());
 }

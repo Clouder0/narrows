@@ -2,13 +2,14 @@
 //! metering, identity rewriting and retries belong to the embedding application.
 #![warn(missing_docs)]
 #[macro_use]
-mod logging;
+pub mod logging;
 mod dedup;
 mod deltas;
 mod headers;
 mod hints;
 mod inner;
 pub mod ir;
+pub mod observe;
 mod outer;
 mod queue;
 mod rate;
@@ -18,9 +19,9 @@ mod target;
 mod transport;
 mod upload;
 mod wire;
-pub use inner::generation::{InnerConfig, WorkerMode, serve_inner};
+pub use inner::generation::{InnerConfig, InnerService, WorkerMode, serve_inner};
 pub use inner::worker::{WorkerConfig, inner_worker};
-pub use outer::server::{OuterConfig, serve_outer};
+pub use outer::server::{OuterConfig, OuterService, serve_outer};
 pub use transport::{Compression, Tls};
 #[cfg(test)]
 #[path = "../tests/vectors/mod.rs"]

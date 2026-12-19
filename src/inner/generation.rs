@@ -6,8 +6,8 @@ use super::{
 };
 use crate::{
     Compression, Tls, Volume, ensure, invalid,
+    logging::Level,
     transport::{CONNECT, check_wan},
-    wire::VERSION,
 };
 use rustls::pki_types::ServerName;
 use std::{
@@ -15,6 +15,7 @@ use std::{
     net::SocketAddr,
     os::fd::OwnedFd,
     process::{Command, Stdio},
+    sync::{Arc, Mutex},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -27,10 +28,11 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 /// Validated outer endpoint, WAN transport, worker policy and downlink compression.
 pub struct InnerConfig {
-    outer: SocketAddr,
-    tls: Option<(TlsConnector, ServerName<'static>)>,
+    pub(super) outer: SocketAddr,
+    pub(super) tls: Option<(TlsConnector, ServerName<'static>)>,
     worker: WorkerConfig,
-    compression: Compression,
+    pub(super) compression: Compression,
+    policy: bytes::Bytes,
 }
 impl InnerConfig {
     /// Configure the reverse connection to an outer IP and port. Supply a client identity
@@ -41,11 +43,22 @@ impl InnerConfig {
         worker: WorkerConfig,
         compression: Compression,
     ) -> io::Result<Self> {
+        Self::with_log_level(outer, tls, worker, compression, Level::Info)
+    }
+    /// Build the worker policy with the exact level that will be sent over IPC.
+    pub fn with_log_level(
+        outer: SocketAddr,
+        tls: Option<(Tls, String)>,
+        worker: WorkerConfig,
+        compression: Compression,
+        level: Level,
+    ) -> io::Result<Self> {
         check_wan(outer, tls.is_some())?;
         ensure(
             !worker.store.as_os_str().is_empty(),
             "missing store directory",
         )?;
+        let policy = worker.policy(level)?;
         let tls = match tls {
             Some((tls, name)) => Some((
                 tls.client()?,
@@ -55,6 +68,7 @@ impl InnerConfig {
         };
         Ok(Self {
             outer,
+            policy,
             tls,
             worker,
             compression,
@@ -70,7 +84,7 @@ pub enum WorkerMode {
     Process,
 }
 struct Launch {
-    worker: WorkerConfig,
+    config: Arc<InnerConfig>,
     process: bool,
 }
 
@@ -85,19 +99,19 @@ impl Launch {
                     .ok_or_else(|| invalid("missing worker executable name"))?,
             )
             .args(["inner", "--worker"])
-            .arg(&self.worker.store)
-            .arg(self.worker.upstream_write_ms.to_string())
-            .args(self.worker.allowlist.iter().map(ToString::to_string))
+            .arg(&self.config.worker.store)
+            .arg(self.config.worker.upstream_write_ms.to_string())
+            .args(self.config.worker.allowlist.iter().map(ToString::to_string))
             .stdin(Stdio::from(fd))
             .spawn()?;
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
         } else {
-            tokio::spawn(worker(other, self.worker.clone()));
+            tokio::spawn(worker(other, self.config.worker.clone()));
         }
         ensure(
-            timeout(CONNECT, socket.read_u8()).await?? == VERSION,
+            timeout(CONNECT, socket.read_u8()).await?? == super::worker::IPC_VERSION,
             "worker protocol version mismatch",
         )?;
         Ok(socket)
@@ -111,73 +125,186 @@ async fn acquire(socket: &mut UnixStream) -> io::Result<Volume> {
     Ok(volume)
 }
 
-/// Maintain two outbound WAN lanes and one active worker for the volume.
-/// Run inside Tokio. The returned future drives the parent until failure or cancellation.
-pub async fn serve_inner(config: InnerConfig, mode: WorkerMode) -> io::Result<()> {
-    let InnerConfig {
-        outer: addr,
-        tls,
-        worker,
-        compression,
-    } = config;
-    let process = matches!(mode, WorkerMode::Process);
-    if worker.allowlist.is_empty() {
-        narrows_log!("empty allowlist, authenticated relay may select any upstream");
+struct Parent {
+    config: Arc<InnerConfig>,
+    bridge: Option<Bridge>,
+    generation: u64,
+    switching: bool,
+    draining: bool,
+}
+
+/// Long-lived WAN parent. The active worker and its draining predecessor share lanes.
+#[derive(Clone)]
+pub struct InnerService {
+    state: Arc<Mutex<Parent>>,
+    switch: Arc<tokio::sync::Notify>,
+    pub(super) counters: Arc<super::status::Counters>,
+}
+
+impl InnerService {
+    /// Build the parent before opening the store.
+    pub fn new(config: InnerConfig) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(Parent {
+                config: Arc::new(config),
+                bridge: None,
+                generation: 0,
+                switching: false,
+                draining: false,
+            })),
+            switch: Default::default(),
+            counters: Default::default(),
+        }
     }
-    let start = Launch { worker, process };
-    let mut hup = if process {
-        Some(signal(SignalKind::hangup())?)
-    } else {
-        None
-    };
-    loop {
-        let mut socket = start.start().await?;
-        let volume = acquire(&mut socket).await?;
-        let bridge = Bridge::new(volume);
-        let (notice, mut events) = mpsc::channel(4);
-        let mut tasks = JoinSet::new();
-        let tx = bridge.attach(socket, notice.clone(), &mut tasks);
-        let mut pending = None;
-        let mut waiting = Some(tx);
-        let mut since = Instant::now();
-        // Owned by the parent across worker swaps, including while acquire
-        // waits for a new worker. A volume change drops both dialers.
-        let mut lanes = JoinSet::new();
-        for lane in 0..2 {
-            lanes.spawn(dial(addr, tls.clone(), compression, bridge.clone(), lane));
+    pub(super) fn config(&self) -> Arc<InnerConfig> {
+        self.state.lock().unwrap().config.clone()
+    }
+
+    /// Enqueue a typed policy in OPEN order and update future WAN handshakes.
+    /// An unchanged file also requests the existing executable handover.
+    pub fn reload(&self, config: InnerConfig, handover: bool) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let old = &state.config;
+        let changes = [
+            ("outer", old.outer != config.outer),
+            ("worker.store", old.worker.store != config.worker.store),
+            ("tunnel", old.tls.is_some() != config.tls.is_some()),
+            (
+                "server_name",
+                old.tls.as_ref().map(|x| &x.1) != config.tls.as_ref().map(|x| &x.1),
+            ),
+        ];
+        let fields: Vec<_> = changes
+            .iter()
+            .filter_map(|&(name, changed)| changed.then_some(name))
+            .collect();
+        if !fields.is_empty() {
+            return Err(io::Error::other(format!(
+                "restart required: {}",
+                fields.join(", ")
+            )));
+        }
+        ensure(!state.switching, "worker switching")?;
+        let bridge = state
+            .bridge
+            .as_ref()
+            .ok_or_else(|| invalid("worker starting"))?;
+        bridge.configure(config.policy.clone())?;
+        state.config = Arc::new(config);
+        if handover {
+            self.switch.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Capture active worker gauges and counters across all generations.
+    pub fn report(&self) -> crate::observe::Report {
+        let state = self.state.lock().unwrap();
+        let live = state
+            .bridge
+            .as_ref()
+            .map(Bridge::snapshot)
+            .unwrap_or_default();
+        let (generation, draining) = (state.generation, state.draining);
+        drop(state);
+        live.report(&self.counters, generation, draining)
+    }
+
+    /// Drive both dialers and the worker IPC. The CLI owns signals.
+    pub async fn serve(&self, mode: WorkerMode) -> io::Result<()> {
+        let process = matches!(mode, WorkerMode::Process);
+        if self.config().worker.allowlist.is_empty() {
+            narrows_log!(
+                Warn,
+                "empty allowlist, authenticated relay may select any upstream"
+            );
         }
         loop {
-            tokio::select! {
-                _=lanes.join_next()=>return Err(invalid("WAN lane task stopped")),
-                Some(done)=tasks.join_next()=>{if done?? {break;}narrows_log!("drained");}
-                _=async{hup.as_mut().unwrap().recv().await},if process && waiting.is_none() && pending.is_none() && tasks.len()==1=>{
-                    let socket=match start.start().await {
-                        Ok(s)=>s,
-                        Err(_)=>{narrows_log!("replacement failed to start");continue;}
-                    };
-                    since=Instant::now();
-                    let old=bridge.drain()?;
-                    pending=Some((old,socket));
-                    narrows_log!("switching");
-                }
-                event=events.recv()=>match event.ok_or_else(|| invalid("handover event channel closed"))? {
-                    Notice::Aborted=>{
-                        let (old,mut socket)=pending.take().ok_or_else(|| invalid("abort without pending handover"))?;
-                        bridge.activate(old);
-                        let _=socket.write_u8(0).await;
-                        narrows_log!("handover aborted, checkpoint failed");
+            let start = Launch {
+                config: self.config(),
+                process,
+            };
+            let mut socket = start.start().await?;
+            let volume = acquire(&mut socket).await?;
+            let bridge = Bridge::new(volume, self.counters.clone());
+            {
+                let mut state = self.state.lock().unwrap();
+                state.bridge = Some(bridge.clone());
+                state.switching = false;
+                state.draining = false;
+            }
+            let _clean = scopeguard::guard((), |_| self.state.lock().unwrap().bridge = None);
+            let (notice, mut events) = mpsc::channel(4);
+            let mut tasks = JoinSet::new();
+            let tx = bridge.attach(socket, notice.clone(), &mut tasks);
+            let mut pending = None;
+            let mut waiting = Some(tx);
+            let mut since = Instant::now();
+            // Owned by the parent across worker swaps, including while acquire
+            // waits for a new worker. A volume change drops both dialers.
+            let mut lanes = JoinSet::new();
+            for lane in 0..2 {
+                lanes.spawn(dial(self.clone(), bridge.clone(), lane));
+            }
+            loop {
+                tokio::select! {
+                    _=lanes.join_next()=>return Err(invalid("WAN lane task stopped")),
+                    Some(done)=tasks.join_next()=>{if done?? {break;}self.state.lock().unwrap().draining=false;eprintln!("narrows: drained");}
+                    _=self.switch.notified(),if process && waiting.is_none() && pending.is_none() && tasks.len()==1=>{
+                        self.state.lock().unwrap().switching=true;
+                        let next=Launch{config:self.config(),process};
+                        let socket=match next.start().await {
+                            Ok(s)=>s,
+                            Err(_)=>{self.state.lock().unwrap().switching=false;narrows_log!("replacement failed to start");continue;}
+                        };
+                        since=Instant::now();
+                        let old=bridge.drain()?;
+                        pending=Some((old,socket));
+                        self.state.lock().unwrap().draining=true;
+                        eprintln!("narrows: switching");
                     }
-                    Notice::Ready=>{
-                        bridge.activate(waiting.take().ok_or_else(||invalid("unexpected worker READY"))?);
-                        narrows_log!("ready in {} us",since.elapsed().as_micros());
-                    }
-                    Notice::Released=>{
-                        let (_old,mut socket)=pending.take().ok_or_else(|| invalid("release without pending handover"))?;
-                        if acquire(&mut socket).await?!=volume {break;}
-                        waiting=Some(bridge.attach(socket,notice.clone(), &mut tasks));
+                    event=events.recv()=>match event.ok_or_else(|| invalid("handover event channel closed"))? {
+                        Notice::Aborted=>{
+                            let (old,mut socket)=pending.take().ok_or_else(|| invalid("abort without pending handover"))?;
+                            bridge.activate(old,None);
+                            {
+                                let mut state=self.state.lock().unwrap();
+                                state.switching=false;
+                                state.draining=false;
+                            }
+                            let _=socket.write_u8(0).await;
+                            narrows_log!("handover aborted, checkpoint failed");
+                        }
+                        Notice::Ready(sample)=>{
+                            let mut state=self.state.lock().unwrap();
+                            bridge.activate(waiting.take().ok_or_else(||invalid("unexpected worker READY"))?,Some(sample));
+                            if process {bridge.configure(state.config.policy.clone())?;}
+                            state.generation+=1;
+                            state.switching=false;
+                            eprintln!("narrows: ready in {} us generation={}",since.elapsed().as_micros(),state.generation);
+                        }
+                        Notice::Released=>{
+                            let (_old,mut socket)=pending.take().ok_or_else(|| invalid("release without pending handover"))?;
+                            if acquire(&mut socket).await?!=volume {break;}
+                            waiting=Some(bridge.attach(socket,notice.clone(), &mut tasks));
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+/// Maintain two outbound WAN lanes and one active worker for the volume.
+/// Process mode permits SIGHUP executable handover without a file loader.
+pub async fn serve_inner(config: InnerConfig, mode: WorkerMode) -> io::Result<()> {
+    let parent = InnerService::new(config);
+    if matches!(mode, WorkerMode::Embedded) {
+        return parent.serve(mode).await;
+    }
+    let mut hup = signal(SignalKind::hangup())?;
+    tokio::select! {
+        r=parent.serve(mode)=>r,
+        _=async {while hup.recv().await.is_some(){parent.switch.notify_one();}}=>Ok(())
     }
 }

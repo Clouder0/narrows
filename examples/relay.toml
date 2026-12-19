@@ -4,6 +4,7 @@ outer = "127.0.0.1:7443" # host:port, also used to verify the server certificate
 memory_bytes = 1073741824 # node budget, 1/4 for incoming bodies
 max_body_bytes = 67108864 # at most 256 MiB
 hints = "relay.hints" # optional, one file per relay, saved every minute and on exit
+body_idle_timeout_seconds = 30
 retry_after_seconds = 5 # seconds for local 503 responses
 allow_anonymous = false # true shares tenant 0 for unauthenticated requests
 # Multiple credentials are hashed together, including repeated values.
@@ -24,3 +25,12 @@ target = "https://upstream.example.org:443"
 [[routes]]
 prefix = "/"
 target = "http://127.0.0.1:9000" # as seen from the inner
+
+
+# Optional read-only HTTP. Omit [admin] to disable.
+# [admin]
+# listen = "127.0.0.1:9801"
+
+[log]
+level = "info"
+access = false

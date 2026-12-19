@@ -12,7 +12,7 @@ async fn cancel_at_bridge_capacity_still_terminates_both_routes() {
     };
     bridge.routes.lock().unwrap().current = Some(worker);
     let (tx, mut replies) = mpsc::channel(2);
-    let binding = bridge.lane_routes(tx.clone(), tx);
+    let binding = bridge.lane_routes(tx.clone(), tx, 0);
     binding.receive(Frame::control(OPEN, 3, &[])).unwrap();
     binding.receive(Frame::control(CANCEL, 3, &[])).unwrap();
     for tag in [OPEN, CANCEL, END] {
@@ -32,6 +32,7 @@ async fn only_current_worker_load_reaches_both_lanes() {
         peers: HashMap::new(),
         by_remote: HashMap::new(),
         by_local: HashMap::new(),
+        ..Default::default()
     }));
     let (notice, mut markers) = mpsc::channel(1);
     let bridge = Bridge {
@@ -41,9 +42,17 @@ async fn only_current_worker_load_reaches_both_lanes() {
     };
     let (a, mut a_rx) = mpsc::channel(2);
     let (b, mut b_rx) = mpsc::channel(2);
-    let _a = bridge.clone().lane_routes(a.clone(), a);
-    let _b = bridge.lane_routes(b.clone(), b);
+    let _a = bridge.clone().lane_routes(a.clone(), a, 0);
+    let _b = bridge.clone().lane_routes(b.clone(), b, 1);
     let task = tokio::spawn(pump(socket, rx, routes.clone(), notice, tx.downgrade()));
+    let sample = Sample {
+        counts: [7, 1, 0, 0],
+        readers: 2,
+        ..Default::default()
+    };
+    send(&mut worker, Frame(ADMIT, 0, sample.encode()))
+        .await
+        .unwrap();
     send(&mut worker, Frame::control(LOAD, 0, &[1; 12]))
         .await
         .unwrap();
@@ -51,8 +60,26 @@ async fn only_current_worker_load_reaches_both_lanes() {
         let Frame(tag, id, payload) = peer.recv().await.unwrap();
         assert_eq!((tag, id, payload.as_ref()), (LOAD, 0, &[1; 12][..]));
     }
+    assert!(bridge.snapshot().worker);
+    assert_eq!(bridge.snapshot().sample.readers, 2);
+    tokio::time::advance(DEAD).await;
+    assert!(!bridge.snapshot().worker);
     let (replacement, _new) = mpsc::unbounded_channel();
-    routes.lock().unwrap().current = Some(replacement);
+    bridge.activate(replacement, Some(Sample::default()));
+    send(
+        &mut worker,
+        Frame(
+            ADMIT,
+            0,
+            Sample {
+                counts: [8, 1, 0, 0],
+                ..sample
+            }
+            .encode(),
+        ),
+    )
+    .await
+    .unwrap();
     send(&mut worker, Frame::control(LOAD, 0, &[2; 12]))
         .await
         .unwrap();
@@ -61,6 +88,11 @@ async fn only_current_worker_load_reaches_both_lanes() {
         .unwrap();
     assert!(matches!(markers.recv().await, Some(Notice::Released)));
     assert!(a_rx.try_recv().is_err() && b_rx.try_recv().is_err());
+    assert_eq!(bridge.snapshot().sample.readers, 0);
+    assert_eq!(
+        routes.lock().unwrap().counters.store[0].load(std::sync::atomic::Ordering::Relaxed),
+        8
+    );
     task.abort();
 }
 
@@ -72,7 +104,7 @@ async fn small_event_burst_fits_the_lane_byte_budget() {
         routes: Default::default(),
         budget: Arc::new(Semaphore::new(1 << 20)),
     };
-    let binding = bridge.lane_routes(data, control);
+    let binding = bridge.lane_routes(data, control, 0);
     let lane = &binding.lane;
     // Hold the WAN consumer until the whole burst has arrived.
     for seq in 0..4096 {
@@ -123,10 +155,10 @@ async fn slow_lane(slots: usize) {
     drop(tx);
     let (data, mut stalled) = mpsc::channel(slots);
     let (control, mut priority) = mpsc::channel(4);
-    let a = bridge.clone().lane_routes(data, control);
+    let a = bridge.clone().lane_routes(data, control, 0);
     let (data, mut healthy) = mpsc::channel(4);
     let (control, mut load) = mpsc::channel(2);
-    let b = bridge.lane_routes(data, control);
+    let b = bridge.lane_routes(data, control, 0);
     let mut frames = Frames::default();
     for binding in [&a, &b] {
         binding.receive(Frame::control(OPEN, 7, &[])).unwrap();

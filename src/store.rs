@@ -18,6 +18,7 @@ use catalog::Catalog;
 use format::*;
 use log::Log;
 use reader::{Cache, Reader};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::{
     fs::File,
     io,
@@ -34,7 +35,19 @@ const RECLAIM_GRACE_SECS: u64 = 300;
 
 type Key = (i64, Name);
 
+#[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Usage {
+    pub allocated: usize,
+    pub capacity: usize,
+    pub entries: usize,
+    pub segments: usize,
+}
+
 pub struct Store {
+    pub published: AtomicU64,
+    pub publish_errors: AtomicU64,
+    pub read_errors: AtomicU64,
+    pub checkpoint_errors: AtomicU64,
     pub volume: Volume,
     log: Mutex<Log>,
     sequence: Mutex<u64>,
@@ -44,6 +57,20 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn usage(&self) -> Option<Usage> {
+        let log = self.log.try_lock().ok()?;
+        Some(Usage {
+            allocated: log.segments.len() * log.file_bytes as usize,
+            capacity: log.capacity * log.file_bytes as usize,
+            entries: log.index.entries.len(),
+            segments: log.segments.len(),
+        })
+    }
+    pub fn read_error(&self) {
+        self.read_errors.fetch_add(1, Relaxed);
+        narrows_log!("store read failed");
+    }
+
     #[cfg(test)]
     pub fn open(root: &Path) -> io::Result<Self> {
         let store = Self::discover(root)?;
@@ -69,6 +96,10 @@ impl Store {
     fn from_log(volume: Volume, log: Log) -> Self {
         Self {
             volume,
+            published: Default::default(),
+            publish_errors: Default::default(),
+            read_errors: Default::default(),
+            checkpoint_errors: Default::default(),
             log: Mutex::new(log),
             sequence: Mutex::new(0),
             replies: Arc::new(Semaphore::new(16 << 20)),
@@ -78,6 +109,9 @@ impl Store {
     }
 
     fn access(&self, key: Key) -> io::Result<Option<Version>> {
+        self.load_version(key).inspect_err(|_| self.read_error())
+    }
+    fn load_version(&self, key: Key) -> io::Result<Option<Version>> {
         let (file, addr) = {
             let mut log = self.log.lock().unwrap();
             let time = log.now();
@@ -266,7 +300,18 @@ impl Write<'_> {
     }
 
     pub fn commit(self) -> Bytes {
-        self.publish().unwrap_or_default()
+        let store = self.store;
+        match self.publish() {
+            Ok(name) => {
+                store.published.fetch_add(1, Relaxed);
+                name
+            }
+            Err(_) => {
+                store.publish_errors.fetch_add(1, Relaxed);
+                narrows_log!("store publication failed");
+                Bytes::new()
+            }
+        }
     }
 
     fn publish(mut self) -> io::Result<Bytes> {

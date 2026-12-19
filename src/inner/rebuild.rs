@@ -50,6 +50,7 @@ impl Gate {
 }
 
 pub(super) struct Rebuild {
+    pub(super) upstream: super::Upstream,
     pub(super) inner: Arc<Inner>,
     pub(super) open: Open,
     pub(super) id: u64,
@@ -146,7 +147,7 @@ impl Rebuild {
         let queued = self.queued.clone();
         let (connected, pending) = oneshot::channel();
         let mut budget = WriteBudget::Connecting(pending);
-        let upstream = self.inner.upstream.clone();
+        let upstream = self.upstream;
         let task = tokio::spawn(async move {
             tokio::select! {
                 biased;

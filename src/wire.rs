@@ -48,7 +48,7 @@ pub const FAILED: u8 = 2;
 pub const RECOVERING: u8 = 3;
 pub const OUTER: &[u8] = &[VERSION, 1];
 pub const INNER: &[u8] = &[VERSION, 2];
-static UNKNOWN: AtomicU64 = AtomicU64::new(0);
+pub type Unknown = std::sync::Arc<AtomicU64>;
 
 pub fn varint(mut n: u64, buf: &mut Vec<u8>) {
     while n >= 128 {
@@ -143,8 +143,11 @@ impl Frame {
 /// Keep only the tail of an incomplete frame. Copy out small payloads so
 /// that a slow consumer cannot pin an entire decompression buffer per event.
 #[derive(Default, Debug)]
-pub struct Frames(BytesMut);
+pub struct Frames(BytesMut, Option<Unknown>);
 impl Frames {
+    pub fn observed(unknown: Unknown) -> Self {
+        Self(BytesMut::new(), Some(unknown))
+    }
     pub async fn read(
         &mut self,
         socket: &mut (impl tokio::io::AsyncRead + Unpin),
@@ -195,7 +198,9 @@ impl Frames {
             if frame.name().is_some() {
                 return Ok(Some((frame, size)));
             }
-            UNKNOWN.fetch_add(1, Relaxed);
+            if let Some(n) = &self.1 {
+                n.fetch_add(1, Relaxed);
+            }
         }
     }
 }

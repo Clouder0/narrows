@@ -12,7 +12,7 @@ fn charge_the_rewritten_stream_id_on_every_frame() {
 #[tokio::test(start_paused = true)]
 async fn full_is_counted_once_per_cause_including_worker_refusals() {
     let outer = Outer::new(Default::default());
-    let lane = outer.online(0, sender().await, [1; 16]).unwrap();
+    let lane = ready_lane(&outer).await;
     let (relay, _rx, mut control) = connection(&outer);
     assert_eq!(control.try_recv().unwrap().0, HELLO);
     for (id, code) in [(1, FULL), (2, RECOVERING)] {
@@ -42,7 +42,7 @@ async fn full_is_counted_once_per_cause_including_worker_refusals() {
 #[tokio::test(start_paused = true)]
 async fn cancelled_base_query_drops_large_source_without_waiting_for_inner() {
     let outer = Outer::new(Default::default());
-    let _lane = outer.online(0, sender().await, [1; 16]).unwrap();
+    let _lane = ready_lane(&outer).await;
     let (relay, mut data, _ctl) = connection(&outer);
     let bytes = [
         &0u32.to_be_bytes()[..],
@@ -67,7 +67,7 @@ async fn cancelled_base_query_drops_large_source_without_waiting_for_inner() {
 #[tokio::test(start_paused = true)]
 async fn reservation_charged_before_encoding_and_released_on_abort_timeout_or_bad_open() {
     let outer = Outer::new(Default::default());
-    let _lane = outer.online(0, sender().await, [1; 16]).unwrap();
+    let lane = ready_lane(&outer).await;
     let (relay, _rx, mut ctl) = connection(&outer);
     assert_eq!(ctl.try_recv().unwrap().0, HELLO);
     let waiting = || {
@@ -92,6 +92,7 @@ async fn reservation_charged_before_encoding_and_released_on_abort_timeout_or_ba
     outer.upload(&relay, waiting()).await.unwrap();
     assert_eq!(ctl.try_recv().unwrap().0, ADMIT);
     assert_eq!(ctl.try_recv().unwrap().0, REFUSED);
+    heartbeat(&outer, &lane);
     for (key, n) in [(2, 100), (1, 6_000_000)] {
         let bad = request(1, 1, 5_000_000)
             .take(1)
@@ -124,6 +125,7 @@ async fn duplicate_worker_load_and_completion_cap() {
         }
         outer.upload(&relay, request(1, id, 100)).await.unwrap();
     }
+    assert_eq!(ctl.try_recv().unwrap().0, HELLO);
     let frame = ctl.try_recv().unwrap();
     assert_eq!((frame.0, frame.1), (REFUSED, 2));
     assert!(ctl.try_recv().is_err());
@@ -134,14 +136,9 @@ async fn duplicate_worker_load_and_completion_cap() {
     }
     let now = Instant::now();
     let mut state = outer.state.lock().unwrap();
+    let settings = state.settings;
     assert_eq!(
-        state.full(
-            2,
-            100_000_000,
-            outer.settings,
-            now,
-            now + Duration::from_secs(90)
-        ),
+        state.full(2, 100_000_000, settings, now, now + Duration::from_secs(90)),
         Some(Refusal::Deadline)
     );
     assert!(
@@ -149,7 +146,7 @@ async fn duplicate_worker_load_and_completion_cap() {
             .full(
                 2,
                 100_000_000,
-                outer.settings,
+                settings,
                 now,
                 now + Duration::from_secs(119)
             )
@@ -160,7 +157,7 @@ async fn duplicate_worker_load_and_completion_cap() {
 #[tokio::test(start_paused = true)]
 async fn cancel_aborts_long_upload_and_finishes_only_a_bounded_tail() {
     let outer = Outer::new(Default::default());
-    let lane = outer.online(0, sender().await, [1; 16]).unwrap();
+    let lane = ready_lane(&outer).await;
     let (relay, mut data, _ctl) = connection(&outer);
     let next = || {
         let mut buf = vec![];
@@ -170,7 +167,6 @@ async fn cancel_aborts_long_upload_and_finishes_only_a_bounded_tail() {
             &mut buf,
             [true; 2],
             30,
-            1 << 20,
         );
         let mut frames = Frames::default();
         frames.push(&buf);
@@ -212,7 +208,7 @@ async fn cancel_aborts_long_upload_and_finishes_only_a_bounded_tail() {
 #[tokio::test(start_paused = true)]
 async fn measured_rate_download_and_inner_pressure_refuse_at_open() {
     let outer = Outer::new(Default::default());
-    let active = outer.online(0, sender().await, [1; 16]).unwrap();
+    let active = ready_lane(&outer).await;
     let (relay, mut data, mut control) = connection(&outer);
     assert_eq!(control.recv().await.unwrap().0, HELLO);
     outer.sample(&active, crate::rate::Sample::default());
@@ -279,6 +275,9 @@ async fn same_local_id_different_relays_and_disk_change() {
             .is_err()
     );
     let active = replacement;
+    outer
+        .receive(&active, Frame::control(LOAD, 0, &[0; 12]))
+        .unwrap();
     let (a, mut a_rx, mut a_control) = connection(&outer);
     let (b, mut b_rx, mut b_control) = connection(&outer);
     for s in [&a, &b] {
@@ -295,9 +294,12 @@ async fn same_local_id_different_relays_and_disk_change() {
     assert_eq!((left.1, left.2.as_ref()), (7, b"first".as_slice()));
     assert_eq!((right.1, right.2.as_ref()), (7, b"second".as_slice()));
     outer.offline(&active);
-    outer.online(1, sender().await, [2; 16]).unwrap();
+    let lane = outer.online(1, sender().await, [2; 16]).unwrap();
+    outer
+        .receive(&lane, Frame::control(LOAD, 0, &[0; 12]))
+        .unwrap();
     for rx in [&mut a_control, &mut b_control] {
-        for v in [1, 2] {
+        for v in [1, 0, 2] {
             let frame = rx.try_recv().unwrap();
             assert_eq!(frame.0, HELLO);
             assert_eq!(frame.2[2..], [v; 16]);
@@ -312,19 +314,19 @@ fn shared_credit_tracks_payload_until_the_last_slice_or_queue_drop() {
     let (first, mut data, hello) = connection(&outer);
     let (second, other, other_hello) = connection(&outer);
     drop((hello, other_hello));
-    assert_eq!(pool.available_permits(), 64 << 20);
+    assert_eq!(pool.used(), 0);
     first.deliver(Frame::control(EVENT, 200, b"abc"));
     let payload = data.try_recv().unwrap().2;
     let tail = payload.clone().slice(1..);
     drop(payload);
     assert_eq!(tail, "bc");
-    assert_eq!(pool.available_permits(), (64 << 20) - 131);
+    assert_eq!(pool.used(), 131);
     second.deliver(Frame::control(EVENT, 1, b""));
-    assert_eq!(pool.available_permits(), (64 << 20) - 131 - 128);
+    assert_eq!(pool.used(), 131 + 128);
     drop(other);
-    assert_eq!(pool.available_permits(), (64 << 20) - 131);
+    assert_eq!(pool.used(), 131);
     drop(tail);
-    assert_eq!(pool.available_permits(), 64 << 20);
+    assert_eq!(pool.used(), 0);
 }
 
 #[test]

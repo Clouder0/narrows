@@ -9,6 +9,9 @@ use std::net::SocketAddr;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    pub admin: Option<super::Admin>,
+    #[serde(default)]
+    pub log: super::Log,
     listen: SocketAddr,
     wan_listen: SocketAddr,
     tls: Identity,
@@ -27,13 +30,17 @@ pub struct Config {
     pub service: OuterConfig,
 }
 
-pub fn parse(text: &str) -> Result<Config, Error> {
+pub fn parse(text: &str) -> Result<super::Loaded<Config>, Error> {
     let file: File =
         toml::from_str(text).map_err(|_| "invalid outer TOML, see examples/outer.toml")?;
     let tls = wan(file.tunnel, file.wan_tls)?;
-    Ok(Config {
-        listen: file.listen,
-        wan_listen: file.wan_listen,
-        service: OuterConfig::new(file.tls.load()?, tls, file.limits, file.compression)?,
+    Ok(super::Loaded {
+        admin: file.admin,
+        log: file.log,
+        value: Config {
+            listen: file.listen,
+            wan_listen: file.wan_listen,
+            service: OuterConfig::new(file.tls.load()?, tls, file.limits, file.compression)?,
+        },
     })
 }

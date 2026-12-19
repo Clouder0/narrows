@@ -40,11 +40,12 @@ pub struct Job {
     pub at: Instant,
     pub deadline: Instant,
     pub cancelled: bool,
+    pub tail: usize,
     pub timing: Option<Arc<Timings>>,
 }
 
 impl Job {
-    fn poll(&mut self, cx: &mut Context<'_>, out: &mut Vec<u8>, tail: usize) -> Poll<bool> {
+    fn poll(&mut self, cx: &mut Context<'_>, out: &mut Vec<u8>) -> Poll<bool> {
         if self.open.as_ref().is_some_and(|f| f.0 == RESERVE) {
             return Poll::Pending; // Outer::upload wakes us after encoding.
         }
@@ -60,7 +61,7 @@ impl Job {
             if frame.0 == CANCEL {
                 // Inline CANCEL can beat the independent control stream.
                 Frame::control(CANCEL, self.id, &[]).write(out);
-                if self.remaining > tail {
+                if self.remaining > self.tail {
                     Frame::control(END, self.id, &[1]).write(out);
                     return Poll::Ready(true);
                 }
@@ -127,13 +128,7 @@ impl Class {
         }
         Some(job)
     }
-    fn emit(
-        &mut self,
-        cx: &mut Context<'_>,
-        ready: [bool; 2],
-        buf: &mut Vec<u8>,
-        tail: usize,
-    ) -> Option<usize> {
+    fn emit(&mut self, cx: &mut Context<'_>, ready: [bool; 2], buf: &mut Vec<u8>) -> Option<usize> {
         let mut blocked = 0;
         while blocked < self.active.len() {
             let tenant_id = self.active[0];
@@ -149,7 +144,7 @@ impl Class {
             let before = job.pending();
             let offset = buf.len();
             if ready[lane]
-                && let Poll::Ready(done) = job.poll(cx, buf, tail)
+                && let Poll::Ready(done) = job.poll(cx, buf)
             {
                 self.pending -= before - job.pending();
                 a.deficit -= (buf.len() - offset) as isize;
@@ -369,7 +364,6 @@ impl Queue {
         buf: &mut Vec<u8>,
         large_ready: [bool; 2],
         percent: usize,
-        tail: usize,
     ) -> Option<usize> {
         if let Some(i) = self.control.iter().position(|(l, _)| ready[*l]) {
             let (lane, frame) = self.control.remove(i).unwrap();
@@ -380,14 +374,14 @@ impl Queue {
         // send window. Give large uploads owed credit the same credit threshold as small.
         let share = percent as isize;
         let owed = self.debt >= share * QUANTUM as isize;
-        if owed && let Some(lane) = self.large.emit(cx, ready, buf, tail) {
+        if owed && let Some(lane) = self.large.emit(cx, ready, buf) {
             self.debt -= (100 - share) * buf.len() as isize;
             return Some(lane);
         }
         let mut lane = None;
         let mut allowed = ready;
         while buf.len() < QUANTUM {
-            let Some(l) = self.small.emit(cx, allowed, buf, tail) else {
+            let Some(l) = self.small.emit(cx, allowed, buf) else {
                 break;
             };
             lane = Some(l);
@@ -403,7 +397,7 @@ impl Queue {
             }
             return lane;
         }
-        let lane = self.large.emit(cx, large_ready, buf, tail)?;
+        let lane = self.large.emit(cx, large_ready, buf)?;
         self.debt = 0;
         Some(lane)
     }

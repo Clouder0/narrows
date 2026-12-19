@@ -3,6 +3,7 @@ pub(crate) mod bridge;
 pub(crate) mod generation;
 mod lane;
 mod rebuild;
+mod status;
 mod upstream;
 pub(crate) mod worker;
 use crate::{
@@ -31,7 +32,7 @@ pub struct Inner {
     pub store: Store,
     pub ready: AtomicBool,
     pub writes: tokio_util::task::TaskTracker,
-    allowed: HashSet<SocketAddr>,
+    allowed: Arc<HashSet<SocketAddr>>,
     upstream: Upstream,
     uploads: Arc<Semaphore>,
     streams: Arc<Semaphore>,
@@ -39,15 +40,6 @@ pub struct Inner {
 }
 
 impl Inner {
-    fn allows(&self, target: &Target) -> bool {
-        // A configured IP allowlist never authorizes DNS names, even if
-        // they happen to resolve to an allowed address.
-        self.allowed.is_empty()
-            || target
-                .socket()
-                .is_some_and(|addr| self.allowed.contains(&addr))
-    }
-
     #[cfg(test)]
     pub(crate) fn new(targets: Vec<SocketAddr>) -> Self {
         let inner = Self::with_store(targets, Store::default());
@@ -77,7 +69,7 @@ impl Inner {
             // Queued frames have a separate share so a pending reader
             // cannot consume all permits needed to finish an active one.
             readers: Arc::new(Semaphore::new(32)),
-            allowed: targets.into_iter().collect(),
+            allowed: Arc::new(targets.into_iter().collect()),
             upstream: Upstream::new(write_ms),
             uploads: Arc::new(Semaphore::new(32 << 20)),
             streams: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
@@ -97,6 +89,8 @@ struct Upload {
 
 type Active = Arc<Mutex<HashMap<u64, CancellationToken>>>;
 pub struct Receiver {
+    allowed: Arc<HashSet<SocketAddr>>,
+    upstream: Upstream,
     inner: Arc<Inner>,
     uploads: HashMap<u64, Upload>,
     active: Active,
@@ -114,6 +108,15 @@ impl Drop for Receiver {
 
 const DOWN_BYTES: usize = 64 << 20;
 impl Receiver {
+    fn allows(&self, target: &Target) -> bool {
+        // A configured IP allowlist never authorizes DNS names, even if
+        // they happen to resolve to an allowed address.
+        self.allowed.is_empty()
+            || target
+                .socket()
+                .is_some_and(|addr| self.allowed.contains(&addr))
+    }
+
     pub fn load_reports(
         &self,
         control_tx: mpsc::Sender<Frame>,
@@ -149,6 +152,8 @@ impl Receiver {
         control_tx: mpsc::Sender<Frame>,
     ) -> Self {
         Self {
+            allowed: inner.allowed.clone(),
+            upstream: inner.upstream.clone(),
             inner,
             control_tx,
             data_tx,
@@ -179,8 +184,8 @@ impl Receiver {
                     id != 0 && !self.uploads.contains_key(&id),
                     "zero or duplicate OPEN stream id",
                 )?;
-                if !self.inner.allows(&open.target) {
-                    narrows_log!("refused upstream target outside allowlist stream={id}");
+                if !self.allows(&open.target) {
+                    narrows_log!(Warn, "refused upstream target outside allowlist");
                     return self.close(id, FAILED).await;
                 }
                 let Ok(slot) = self.inner.streams.clone().try_acquire_owned() else {
@@ -213,6 +218,7 @@ impl Receiver {
                 }
                 let writing = self.inner.writes.token();
                 let rebuild = Rebuild {
+                    upstream: self.upstream.clone(),
                     inner: self.inner.clone(),
                     open,
                     id,

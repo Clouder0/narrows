@@ -2,7 +2,10 @@
 //! yields and received relay frames, even if the caller has already gone.
 use super::Stats;
 use crate::{upload::Block, wire::*};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
 
 /// Cumulative bytes on the relay hop, before shared downlink zstd.
 /// LIT, COPY, ASK and other upload frames partition the upload. BASE,
@@ -52,9 +55,39 @@ impl Traffic {
 impl Stats {
     /// Snapshot the traffic of all completed attempts on this relay.
     pub fn traffic(&self) -> Traffic {
-        *self.traffic.lock().unwrap()
+        self.traffic.snapshot()
     }
 }
+
+// Keep the public byte snapshot and relaxed counters in one field order.
+macro_rules! counters {
+    ($($field:ident),*) => {
+        #[derive(Default)]
+        pub(super) struct Counters {$( $field:AtomicU64, )*}
+        impl Counters {
+            fn snapshot(&self)->Traffic{
+                Traffic {$( $field:self.$field.load(Relaxed), )*}
+            }
+            fn add(&self,t:&Traffic){
+                $(self.$field.fetch_add(t.$field,Relaxed);)*
+            }
+        }
+    };
+}
+counters!(
+    attempts,
+    request_bytes,
+    raw_lit_bytes,
+    lit_bytes,
+    copy_bytes,
+    ask_bytes,
+    up_control_bytes,
+    base_bytes,
+    response_bytes,
+    down_control_bytes,
+    resend_bytes,
+    before_full_bytes
+);
 
 /// Called once when the last metered producer releases the attempt.
 pub type OnFinish = Box<dyn FnOnce(Traffic) + Send + Sync>;
@@ -63,58 +96,58 @@ pub type OnFinish = Box<dyn FnOnce(Traffic) + Send + Sync>;
 // once, after the last producer has yielded or dropped its pending bytes.
 pub(super) struct Meter {
     pub size: usize,
-    totals: Arc<Mutex<Traffic>>,
+    pub limits: super::Limits,
+    outcomes: Arc<super::status::Outcomes>,
+    totals: Arc<Counters>,
     on_finish: Option<OnFinish>,
-    attempt: Mutex<Traffic>,
+    attempt: Counters,
 }
 
 impl Meter {
-    pub fn new(stats: &Stats, size: usize, on_finish: Option<OnFinish>) -> Arc<Self> {
+    pub fn new(
+        stats: &Stats,
+        size: usize,
+        on_finish: Option<OnFinish>,
+        limits: super::Limits,
+    ) -> Arc<Self> {
         Arc::new(Self {
             size,
+            limits,
+            outcomes: stats.outcomes.clone(),
             on_finish,
             totals: stats.traffic.clone(),
-            attempt: Mutex::default(),
+            attempt: Counters::default(),
         })
     }
 
     pub fn download(&self, tag: u8, n: usize) {
-        let mut t = self.attempt.lock().unwrap();
+        let t = &self.attempt;
         let n = n as u64;
         match tag {
-            BASE => t.base_bytes += n,
-            HEADERS | EVENT | CLOSE => t.response_bytes += n,
-            _ => t.down_control_bytes += n,
+            BASE => &t.base_bytes,
+            HEADERS | EVENT | CLOSE => &t.response_bytes,
+            _ => &t.down_control_bytes,
         }
+        .fetch_add(n, Relaxed);
     }
 
     pub fn full(&self) {
-        let mut t = self.attempt.lock().unwrap();
-        t.before_full_bytes = t.uplink_bytes();
+        let t = &self.attempt;
+        t.before_full_bytes
+            .store(t.snapshot().uplink_bytes(), Relaxed);
     }
 }
 
 impl Drop for Meter {
     fn drop(&mut self) {
-        let t = self.attempt.get_mut().unwrap();
+        let mut t = self.attempt.snapshot();
+        self.outcomes.uplink.observe(t.uplink_bytes());
         t.attempts = 1;
         t.request_bytes = self.size as u64;
         if let Some(report) = self.on_finish.take() {
-            report(*t);
+            report(t);
         }
-        let mut sum = self.totals.lock().unwrap();
-        sum.attempts += t.attempts;
-        sum.request_bytes += t.request_bytes;
-        sum.raw_lit_bytes += t.raw_lit_bytes;
-        sum.lit_bytes += t.lit_bytes;
-        sum.copy_bytes += t.copy_bytes;
-        sum.ask_bytes += t.ask_bytes;
-        sum.up_control_bytes += t.up_control_bytes;
-        sum.base_bytes += t.base_bytes;
-        sum.response_bytes += t.response_bytes;
-        sum.down_control_bytes += t.down_control_bytes;
-        sum.resend_bytes += t.resend_bytes;
-        sum.before_full_bytes += t.before_full_bytes;
+        self.totals.add(&t);
     }
 }
 
@@ -126,25 +159,26 @@ pub(super) struct StreamMeter {
 
 impl StreamMeter {
     pub fn control(&self, n: usize, ask: bool) {
-        let mut t = self.meter.attempt.lock().unwrap();
+        let t = &self.meter.attempt;
         if ask {
-            t.ask_bytes += n as u64;
+            t.ask_bytes.fetch_add(n as u64, Relaxed);
         } else {
-            t.up_control_bytes += n as u64;
+            t.up_control_bytes.fetch_add(n as u64, Relaxed);
         }
         if self.resend {
-            t.resend_bytes += n as u64;
+            t.resend_bytes.fetch_add(n as u64, Relaxed);
         }
     }
 
     pub fn block(&self, b: &Block) {
-        let mut t = self.meter.attempt.lock().unwrap();
-        t.raw_lit_bytes += u64::from(b.raw);
-        t.copy_bytes += u64::from(b.copy);
-        t.up_control_bytes += u64::from(b.end);
-        t.lit_bytes += b.bytes.len() as u64 - u64::from(b.copy + b.end);
+        let t = &self.meter.attempt;
+        t.raw_lit_bytes.fetch_add(u64::from(b.raw), Relaxed);
+        t.copy_bytes.fetch_add(u64::from(b.copy), Relaxed);
+        t.up_control_bytes.fetch_add(u64::from(b.end), Relaxed);
+        t.lit_bytes
+            .fetch_add(b.bytes.len() as u64 - u64::from(b.copy + b.end), Relaxed);
         if self.resend {
-            t.resend_bytes += b.bytes.len() as u64;
+            t.resend_bytes.fetch_add(b.bytes.len() as u64, Relaxed);
         }
     }
 }

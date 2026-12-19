@@ -5,6 +5,7 @@ use crate::{
     Volume, ensure, invalid,
     queue::{DownlinkWindow, MAX_IN_FLIGHT, QUANTUM, Queue, Refusal},
     rate::{Estimate, MIN_RATE},
+    relay::Pool,
     wire::*,
 };
 use bytes::{Buf, Bytes};
@@ -15,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Notify, Semaphore, mpsc},
+    sync::{Notify, mpsc},
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
@@ -23,25 +24,25 @@ use tokio_util::sync::CancellationToken;
 mod admission;
 mod limits;
 pub(crate) mod server;
+mod status;
 pub use limits::OuterLimits;
+const RELAY_QUEUE: usize = 64 << 20;
 pub struct RelayConnection {
     pub stop: CancellationToken,
-    pub timing: Arc<crate::queue::Timings>,
     data_tx: mpsc::Sender<Frame>,
     control_tx: mpsc::Sender<Frame>,
-    credit: Arc<Semaphore>,
+    credit: Pool,
 }
 impl RelayConnection {
     pub fn new(
         data_tx: mpsc::Sender<Frame>,
         control_tx: mpsc::Sender<Frame>,
-        credit: Arc<Semaphore>,
+        credit: Pool,
     ) -> Self {
         Self {
             data_tx,
             control_tx,
             credit,
-            timing: Default::default(),
             stop: CancellationToken::new(),
         }
     }
@@ -51,11 +52,7 @@ impl RelayConnection {
         } else {
             &self.data_tx
         };
-        if let Ok(permit) = self
-            .credit
-            .clone()
-            .try_acquire_many_owned((frame.2.len() + 128) as u32)
-        {
+        if let Ok(permit) = self.credit.take(RELAY_QUEUE, frame.2.len() + 128) {
             frame.2 = crate::held_bytes(frame.2, permit);
             if tx.try_send(frame).is_ok() {
                 return;
@@ -74,6 +71,7 @@ struct Route {
     connection: Arc<RelayConnection>,
     local: u64,
     query_size: usize,
+    tail: usize,
     cancelled: bool,
 }
 // Keep room for priority traffic inside h2 when a loss blocks the socket.
@@ -91,10 +89,23 @@ struct Lane {
     tx: h2::SendStream<Bytes>,
     estimate: Estimate,
     backlog: usize,
+    load: Option<Instant>,
     full: bool,
+}
+impl Lane {
+    fn fresh(&self, now: Instant) -> bool {
+        self.load
+            .is_some_and(|at| now.duration_since(at) < crate::transport::DEAD)
+    }
 }
 #[derive(Default)]
 struct State {
+    settings: OuterLimits,
+    config: Option<server::OuterConfig>,
+    uplink: u64,
+    downlink: u64,
+    disconnects: u64,
+    stalls: u64,
     lanes: [Option<Lane>; 2],
     queue: Queue,
     routes: HashMap<u64, Route>,
@@ -102,6 +113,7 @@ struct State {
     ids: HashMap<(u64, u64), u64>,
     next: u64,
     volume: Option<Volume>,
+    advertised: Option<Volume>,
     download: DownlinkWindow,
     refusals: [u64; 5],
     total_refusals: [u64; 5],
@@ -123,6 +135,23 @@ struct Stall {
 }
 
 impl State {
+    fn usable(&self, lane: usize, now: Instant) -> bool {
+        self.lanes[lane].as_ref().is_some_and(|l| l.fresh(now))
+    }
+    fn available(&self) -> Option<Volume> {
+        let now = Instant::now();
+        self.volume
+            .filter(|_| self.usable(0, now) || self.usable(1, now))
+    }
+    fn advertise(&mut self) {
+        let available = self.available();
+        if available != self.advertised {
+            self.advertised = available;
+            for s in self.connections.values() {
+                s.hello(available.unwrap_or_default());
+            }
+        }
+    }
     // Only true link idleness expires both estimates. A backlogged
     // scheduler can be TCP application-limited precisely because it is
     // pacing correctly. Writes between ticks also reset the idle timer.
@@ -146,6 +175,7 @@ impl State {
             return None;
         }
         self.last_progress = None;
+        self.stalls += 1;
         for connection in self.connections.values() {
             // Best-effort telemetry must not disconnect a slow relay.
             let _ = connection
@@ -225,10 +255,14 @@ impl State {
             .or_else(|| {
                 // One worker broadcasts the same global sample on both lanes.
                 if self.download.recent(now) >= paced
-                    || self.lanes.iter().flatten().any(|l| l.backlog > rate / 10)
+                    || self
+                        .lanes
+                        .iter()
+                        .flatten()
+                        .any(|l| l.backlog > rate / 10 && l.fresh(now))
                 {
                     Some(Refusal::Downlink)
-                } else if self.lanes.iter().flatten().any(|l| l.full) {
+                } else if self.lanes.iter().flatten().any(|l| l.full && l.fresh(now)) {
                     Some(Refusal::Inner)
                 } else {
                     (self.routes.len() >= MAX_IN_FLIGHT).then_some(Refusal::Uplink)
@@ -260,22 +294,32 @@ impl Route {
 }
 
 pub struct Outer {
-    settings: OuterLimits,
+    timing: Arc<crate::queue::Timings>,
+    unknown: Unknown,
+    handshake_errors: std::sync::atomic::AtomicU64,
     state: Mutex<State>,
     pub changed: Notify,
-    pub credit: Arc<Semaphore>,
+    pub credit: Pool,
 }
 impl Outer {
     pub fn new(settings: OuterLimits) -> Self {
         Self {
-            settings,
-            state: Default::default(),
+            unknown: Default::default(),
+            handshake_errors: Default::default(),
+            timing: Default::default(),
+            state: Mutex::new(State {
+                settings,
+                ..Default::default()
+            }),
             changed: Notify::new(),
-            credit: Arc::new(Semaphore::new(64 << 20)),
+            credit: Pool::default(),
         }
     }
     pub fn register(&self, s: &Arc<RelayConnection>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
+        // Register between timer ticks using the same availability observation
+        // as existing relays, even when a LOAD expires during registration.
+        state.advertise();
         ensure(
             state
                 .connections
@@ -283,7 +327,8 @@ impl Outer {
                 .is_none(),
             "duplicate relay connection",
         )?;
-        s.hello(state.volume.unwrap_or_default());
+        s.hello(state.advertised.unwrap_or_default());
+        narrows_log!("relay connected");
         Ok(())
     }
     pub fn disconnect(&self, s: &Arc<RelayConnection>) {
@@ -320,38 +365,45 @@ impl Outer {
             self.changed.notify_one();
         }
         let stop = CancellationToken::new();
-        narrows_log!("WAN lane={lane} online");
+        if lane == 0 {
+            narrows_log!("WAN lane=0 online");
+        } else {
+            narrows_log!("WAN lane=1 online");
+        }
         state.lanes[lane] = Some(Lane {
             stop: stop.clone(),
             tx,
             estimate: Estimate::default(),
             backlog: 0,
+            load: None,
             full: false,
         });
-        if state.volume != Some(volume) {
-            state.volume = Some(volume);
-            for s in state.connections.values() {
-                s.hello(volume);
-            }
-        }
+        state.volume = Some(volume);
+        state.advertise();
         Ok(Active { lane, stop })
     }
     pub fn offline(&self, active: &Active) {
         let mut state = self.state.lock().unwrap();
         if !active.stop.is_cancelled() {
             Self::detach(&mut state, active.lane);
+            state.advertise();
             self.changed.notify_one();
         }
     }
     fn detach(state: &mut State, lane: usize) {
         state.lanes[lane].take().unwrap().stop.cancel();
         state.queue.offline(lane);
+        state.disconnects += 1;
         let ids = state
             .routes
             .iter()
             .filter_map(|(&id, r)| (r.lane == lane).then_some(id))
             .collect::<Vec<_>>();
-        narrows_log!("WAN lane={lane} offline streams={}", ids.len());
+        if lane == 0 {
+            narrows_log!("WAN lane=0 offline streams={}", ids.len());
+        } else {
+            narrows_log!("WAN lane=1 offline streams={}", ids.len());
+        }
         for id in ids {
             let r = state.remove(id, false).unwrap();
             r.connection
@@ -360,12 +412,12 @@ impl Outer {
     }
     pub fn sample(&self, active: &Active, sample: crate::rate::Sample) {
         let mut state = self.state.lock().unwrap();
+        let cap = state.settings.rate_bytes_per_second;
         if !active.stop.is_cancelled()
             && let Some(l) = state.lanes[active.lane].as_mut()
         {
-            l.estimate
-                .observe(Instant::now(), sample, self.settings.rate_bytes_per_second);
-            if state.accelerate(self.settings.rate_bytes_per_second) {
+            l.estimate.observe(Instant::now(), sample, cap);
+            if state.accelerate(cap) {
                 self.changed.notify_one();
             }
         }
@@ -375,7 +427,9 @@ impl Outer {
     pub fn report(&self) {
         let mut state = self.state.lock().unwrap();
         state.expire_idle();
-        let stall = state.stall(self.settings.rate_bytes_per_second);
+        state.advertise();
+        let cap = state.settings.rate_bytes_per_second;
+        let stall = state.stall(cap);
         let full = if state.refusals != [0; 5]
             && state
                 .last_report
@@ -394,17 +448,21 @@ impl Outer {
         }) = stall
         {
             narrows_log!(
+                Warn,
                 "STALL paced_bytes_per_second={paced} small_bytes={small} large_bytes={large} total_uplink_wait={uplink} total_downlink={downlink} total_inner_budget_disk={inner} total_handover_recovery={recovery} total_deadline_size={deadline}"
             );
         }
         if let Some([uplink, downlink, inner, recovery, deadline]) = full {
             narrows_log!(
+                Warn,
                 "FULL uplink_wait={uplink} downlink={downlink} inner_budget_disk={inner} handover_recovery={recovery} deadline_size={deadline}"
             );
         }
     }
     pub fn downloaded(&self, n: usize) {
-        self.state.lock().unwrap().download.add(Instant::now(), n)
+        let mut state = self.state.lock().unwrap();
+        state.downlink += n as u64;
+        state.download.add(Instant::now(), n)
     }
     pub fn receive(&self, active: &Active, mut frame: Frame) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
@@ -419,7 +477,14 @@ impl Outer {
                 .as_mut()
                 .ok_or_else(|| invalid("LOAD on offline lane"))?;
             l.backlog = frame.2.get_u32() as usize;
-            l.full = frame.2.get_u32() >= 192 << 20 || frame.2.get_u32() >= 32;
+            let bytes = frame.2.get_u32();
+            let readers = frame.2.get_u32();
+            if readers == u32::MAX {
+                l.backlog = 0;
+            }
+            l.full = readers != u32::MAX && (bytes >= 192 << 20 || readers >= 32);
+            l.load = (readers != u32::MAX).then(Instant::now);
+            state.advertise();
             return Ok(());
         }
         let id = frame.1;
@@ -486,14 +551,13 @@ impl Outer {
                 let mut buf = Vec::new();
                 let ready = capacity.map(|n| n >= QUANTUM);
                 let large_ready = capacity.map(|n| n >= SEND_WINDOW);
-                let tail = state.tail(self.settings);
+                let settings = state.settings;
                 let Some(lane) = state.queue.batch(
                     cx,
                     ready,
                     &mut buf,
                     large_ready,
-                    self.settings.large_share_percent,
-                    tail,
+                    settings.large_share_percent,
                 ) else {
                     return std::task::Poll::Pending;
                 };
@@ -505,7 +569,8 @@ impl Outer {
                     .send_data(buf.into(), false)
                     .is_ok()
                 {
-                    state.sent(n, self.settings.rate_bytes_per_second);
+                    state.uplink += n as u64;
+                    state.sent(n, settings.rate_bytes_per_second);
                 }
                 std::task::Poll::Ready(())
             });

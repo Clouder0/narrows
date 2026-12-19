@@ -127,7 +127,11 @@ async fn capture_down(name: &str, body: Body) -> Vec<Frame> {
     assert_eq!(step.bytes_read, compressed.len());
     golden(name, &raw[..step.bytes_written]);
     golden(&format!("{name}-zstd"), &compressed);
-    let mut frames = decode(futures_util::stream::iter([Ok(compressed)]).boxed());
+    let mut frames = decode(
+        || (),
+        Default::default(),
+        futures_util::stream::iter([Ok(compressed)]).boxed(),
+    );
     let mut out = vec![];
     while let Some(item) = frames.next().await {
         out.push(item.unwrap().0);
@@ -144,14 +148,21 @@ async fn route(capture: peer::Capture) {
     let (tx, data) = mpsc::channel(64);
     let (priority, control) = mpsc::channel(8);
     let connection = Arc::new(RelayConnection::new(tx, priority, outer.credit.clone()));
+    // A ready worker has reported its LOAD before the relay connects.
+    for lane in &lanes {
+        outer
+            .receive(&lane.active, Frame::control(LOAD, 0, &[0; 12]))
+            .unwrap();
+    }
     outer.register(&connection).unwrap();
     // Real relay ids 6,1..5 become WAN ids 1..6. Then replay the
     // selected COPY with fresh local ids for the error paths.
     let upload = |local: usize| {
         let bytes = &capture.uploads[if local > 6 { 3 } else { local - 1 }];
-        parse(futures_util::stream::iter([Ok(Bytes::copy_from_slice(
-            bytes,
-        ))]))
+        parse(
+            Default::default(),
+            futures_util::stream::iter([Ok(Bytes::copy_from_slice(bytes))]),
+        )
         .map(move |item| {
             item.map(|mut f| {
                 if local > 6 {
@@ -166,6 +177,12 @@ async fn route(capture: peer::Capture) {
     tokio::time::pause();
     outer.upload(&connection, upload(6)).await.unwrap();
     tokio::time::advance(Duration::from_secs(11)).await;
+    // Keep the worker heartbeat live while upload progress alone stalls.
+    for lane in &lanes {
+        outer
+            .receive(&lane.active, Frame::control(LOAD, 0, &[0; 12]))
+            .unwrap();
+    }
     outer.report();
     let scheduler = outer.clone();
     let driver = tokio::spawn(async move { scheduler.schedule().await });
