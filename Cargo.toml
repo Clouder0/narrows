@@ -1,0 +1,56 @@
+[package]
+name = "narrows"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+async-stream = "=0.3.6"
+axum = "=0.8.9"
+blake3 = "=1.8.7"
+bytes = "=1.12.2"
+crc = "=3.4.0"
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+h2 = "=0.4.21"
+http = "=1.6.0"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.1", features = ["server", "http1", "client", "http2"] }
+hyper-util = { version = "=0.1.22", features = ["tokio", "service"] }
+memchr = "=2.8.4"
+rand = "=0.10.5"
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "query", "stream", "http2"] }
+rustix = { version = "=1.1.6", features = ["time", "process", "fs", "net"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std"] }
+scopeguard = "=1.2.0"
+serde = { version = "=1.0.230", features = ["derive"] }
+socket2 = { version = "=0.6.7", features = ["all"] }
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "io-util"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-util = { version = "=0.7.20", features = ["io", "rt"] }
+webpki-roots = "=1.0.12"
+xxhash-rust = { version = "=0.8.19", features = ["xxh3"] }
+zstd = { version = "=0.13.6", default-features = false }
+
+[dev-dependencies]
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "io-util", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.test.package.memchr]
+opt-level = 3
