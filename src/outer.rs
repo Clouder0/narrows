@@ -521,13 +521,12 @@ impl Outer {
     pub async fn schedule(&self) {
         loop {
             let changed = self.changed.notified();
+            // Only pacing may hold a ready upload. Queue::batch polls more
+            // frames on this turn without waiting for a pending relay body.
             let now = Instant::now();
             let at = {
                 let state = self.state.lock().unwrap();
-                state
-                    .queue
-                    .deadline(now)
-                    .map(|at| state.pacing.as_ref().map_or(at, |p| at.max(p.due)))
+                (!state.queue.is_empty()).then(|| state.pacing.as_ref().map_or(now, |p| p.due))
             };
             let Some(at) = at else {
                 changed.await;

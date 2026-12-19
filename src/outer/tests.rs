@@ -172,8 +172,7 @@ async fn shared_floor_never_multiplies_by_lane_or_exceeds_configured_cap() {
     assert_eq!(outer.state.lock().unwrap().paced(RATE), RATE * 9 / 10);
 }
 
-#[tokio::test(start_paused = true)]
-async fn recovery_wakes_pacing_sleep_and_finishes_admitted_body_before_deadline() {
+async fn receiving_lane(outer: &Outer) -> (Active, mpsc::UnboundedReceiver<Frame>) {
     let (io, peer) = tokio::io::duplex(1 << 20);
     let (tx, mut rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -206,12 +205,32 @@ async fn recovery_wakes_pacing_sleep_and_finishes_admitted_body_before_deadline(
             false,
         )
         .unwrap();
-    let outer = Outer::new(Default::default());
     let active = outer.online(0, sender, [1; 16]).unwrap();
-    heartbeat(&outer, &active);
+    heartbeat(outer, &active);
+    assert_eq!(rx.recv().await.unwrap().0, HELLO);
+    (active, rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn lone_small_open_reaches_wan_even_when_body_is_pending() {
+    let outer = Outer::new(Default::default());
+    let (_lane, mut rx) = receiving_lane(&outer).await;
+    let (relay, _data, _ctl) = connection(&outer);
+    let start = Instant::now();
+    outer.upload(&relay, request(1, 1, 100)).await.unwrap();
+    tokio::select! {
+        _=outer.schedule()=>panic!("scheduler stopped"),
+        frame=rx.recv()=>assert_eq!(frame.unwrap().0, OPEN),
+    }
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_wakes_pacing_sleep_and_finishes_admitted_body_before_deadline() {
+    let outer = Outer::new(Default::default());
+    let (active, mut rx) = receiving_lane(&outer).await;
     let (relay, _rx, mut ctl) = connection(&outer);
     assert_eq!(ctl.recv().await.unwrap().0, HELLO);
-    assert_eq!(rx.recv().await.unwrap().0, HELLO);
 
     let mut sample = crate::rate::Sample {
         rate: 1000,

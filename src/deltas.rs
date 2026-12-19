@@ -1,5 +1,5 @@
 //! Pack the repeated SSE delta case only on the two ordered downlinks.
-//! The worker, outer and relay still see ordinary numbered EVENTs.
+//! The relay can deliver same-stream deltas together after checking the first sequence.
 //! A run has three columns: stream gaps, value lengths, raw string interiors.
 //! Their different distributions compress poorly when interleaved.
 use crate::{
@@ -87,6 +87,25 @@ impl Pack {
     }
 }
 
+// Additional same-stream records from a single DELTAS run. The first
+// EVENT carries the sequence and establishes the template check.
+#[derive(Default)]
+pub(crate) struct Tail {
+    pub credit: usize,
+    pub wire: usize,
+    lengths: Box<[u8]>,
+    values: Box<[u8]>,
+}
+
+impl Tail {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        let mut values = self.values.as_ref();
+        self.lengths
+            .iter()
+            .map(move |&n| values.split_off(..n as usize).unwrap())
+    }
+}
+
 #[derive(Default)]
 pub struct Unpack {
     seq: Sequences,
@@ -115,14 +134,46 @@ impl Unpack {
             }
         }
         let (id, overhead) = self.ids[self.at];
-        let len = self.data[self.at] as usize;
-        let end = self.offset + len;
+        let value = self.take_value();
         let next = self.seq.slot(id);
         ensure(*next < u64::MAX, "DELTAS sequence overflow")?;
-        let payload = record(next, DELTA, &self.data[self.offset..end]);
-        self.offset = end;
+        let payload = record(next, DELTA, &self.data[value.clone()]);
+        Ok(Some((Frame(EVENT, id, payload), overhead + value.len())))
+    }
+
+    fn take_value(&mut self) -> std::ops::Range<usize> {
+        let start = self.offset;
+        self.offset += self.data[self.at] as usize;
         self.at += 1;
-        Ok(Some((Frame(EVENT, id, payload), overhead + len)))
+        start..self.offset
+    }
+
+    // Consume only the same-stream suffix of this already decoded run.
+    // Copy the selected columns so a tiny tail cannot pin the whole run.
+    pub fn following(&mut self, stream: u64, limit: usize, per_event: usize) -> io::Result<Tail> {
+        let mut tail = Tail::default();
+        let start = self.at;
+        let offset = self.offset;
+        while tail.credit < limit
+            && let Some(&(id, overhead)) = self.ids.get(self.at)
+        {
+            if id != stream {
+                break;
+            }
+            let len = self.take_value().len();
+            let next = self.seq.slot(id);
+            let payload = width(*next) + 1 + len;
+            *next = next
+                .checked_add(1)
+                .ok_or_else(|| invalid("DELTAS sequence overflow"))?;
+            tail.credit += per_event + Frame::encoded_len(id, payload);
+            tail.wire += overhead + len;
+        }
+        if self.at > start {
+            tail.lengths = self.data[start..self.at].into();
+            tail.values = self.data[offset..self.offset].into();
+        }
+        Ok(tail)
     }
 
     fn open(&mut self, Frame(_, count, payload): Frame, size: usize) -> io::Result<()> {

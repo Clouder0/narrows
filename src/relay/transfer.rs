@@ -1,5 +1,5 @@
 //! Plan and drive one upload, including BASE, MISS and STORED. Connection owns h2 and demultiplexing.
-use super::{Attempt, Charge, Connection, Delivery, Error, Head, Meter, Shared, StreamMeter};
+use super::{Attempt, Charge, Connection, Error, Head, Meter, Shared, StreamMeter};
 use crate::{
     Body, Volume,
     dedup::{Base, Name, Parts, Plan, Points, read_parts},
@@ -369,7 +369,8 @@ pub(super) async fn drive(
                 }
                 item=rx.recv()=>item.ok_or_else(|| invalid("upload reply channel closed"))?
             };
-            let Delivery(Frame(tag, _, ref data), _, _, arrival) = delivery;
+            let Frame(tag, _, ref data) = delivery.first;
+            let arrival = delivery.arrival;
             match tag {
                 ADMIT => {
                     let pending = state

@@ -185,8 +185,21 @@ pub(crate) fn parse(
 pub fn decode<T: Copy + Send + 'static>(
     stamp: fn() -> T,
     unknown: Unknown,
-    mut body: BoxStream<'static, io::Result<Bytes>>,
+    body: BoxStream<'static, io::Result<Bytes>>,
 ) -> BoxStream<'static, io::Result<(Frame, usize, T)>> {
+    decode_with(stamp, unknown, body, |_, frame, n, arrival| {
+        Ok((frame, n, arrival))
+    })
+}
+
+// Group only synchronous decoder output. Polling ahead on the returned
+// stream could consume the cooperative yield between decompression blocks.
+pub(crate) fn decode_with<T: Copy + Send + 'static, U: Send + 'static>(
+    stamp: fn() -> T,
+    unknown: Unknown,
+    mut body: BoxStream<'static, io::Result<Bytes>>,
+    group: fn(&mut crate::deltas::Unpack, Frame, usize, T) -> io::Result<U>,
+) -> BoxStream<'static, io::Result<U>> {
     async_stream::try_stream! {
         let mut unpack=crate::deltas::Unpack::default();
         let mut decoder=Decoder::new()?;
@@ -201,7 +214,7 @@ pub fn decode<T: Copy + Send + 'static>(
                 let step=decoder.run_on_buffers(data,&mut buf)?;
                 data=&data[step.bytes_read..];
                 frames.push(&buf[..step.bytes_written]);
-                while let Some((frame,n))=unpack.next(&mut frames)?{yield (frame,n,arrival)}
+                while let Some((frame,n))=unpack.next(&mut frames)?{yield group(&mut unpack,frame,n,arrival)?}
                 if data.is_empty() && step.bytes_written<buf.len(){break}
                 ensure(step.bytes_read+step.bytes_written>0, "downlink zstd decoder stalled")?;
                 tokio::task::yield_now().await;
@@ -234,6 +247,13 @@ pub(crate) struct Downstream {
     pub(crate) data: mpsc::Receiver<Frame>,
 }
 impl Downstream {
+    pub(crate) fn try_next(&mut self) -> Option<Frame> {
+        self.control
+            .try_recv()
+            .or_else(|_| self.data.try_recv())
+            .ok()
+    }
+
     pub(crate) async fn next(&mut self) -> Option<Frame> {
         // Only independent controls bypass queued events. An upstream's CLOSE
         // always shares the FIFO of that stream's HEADERS and EVENTs.
@@ -242,6 +262,29 @@ impl Downstream {
             Some(frame)=self.control.recv()=>Some(frame),
             Some(frame)=self.data.recv()=>Some(frame),
             else=>None,
+        }
+    }
+
+    // Only wait for the first frame. Both hops pack the ready backlog,
+    // even when it exceeds one Tokio cooperative receive budget.
+    fn batch(&mut self, mut frame: Frame, out: &mut Vec<Frame>) {
+        let mut deadline = None;
+        let mut size = 0;
+        loop {
+            let immediate = matches!(frame.0, REFUSED | HELLO | ADMIT);
+            if deadline.is_none() && matches!(frame.0, HEADERS | EVENT) {
+                deadline = Some(Instant::now() + FLUSH);
+            }
+            size += frame.len();
+            out.push(frame);
+            if immediate
+                || size >= RESPONSE_BATCH
+                || deadline.is_some_and(|at| Instant::now() >= at)
+            {
+                break;
+            }
+            let Some(ready) = self.try_next() else { break };
+            frame = ready;
         }
     }
 }
@@ -256,18 +299,9 @@ pub(crate) fn downstream(mut rx: Downstream, config: Compression, volume: Option
             Frame(HELLO,0,[INNER,&volume].concat().into()).write(&mut buf);
             yield z.compress(&buf)?;
         }
-        while let Some(mut frame)=rx.next().await {
+        while let Some(frame)=rx.next().await {
             buf.clear();
-            let deadline=Instant::now()+FLUSH;
-            let mut size=0;
-            loop {
-                let immediate=matches!(frame.0,REFUSED|HELLO|ADMIT);
-                size+=frame.len();
-                batch.push(frame);
-                if immediate || size>=RESPONSE_BATCH || Instant::now()>=deadline {break}
-                let Ok(Some(ready))=tokio::time::timeout_at(deadline,rx.next()).await else{break};
-                frame=ready;
-            }
+            rx.batch(frame,&mut batch);
             pack.write(&mut batch,&mut buf)?;
             batch.clear();
             yield z.compress(&buf)?;

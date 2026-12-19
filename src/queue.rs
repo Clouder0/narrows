@@ -23,7 +23,6 @@ pub const QUANTUM: usize = if TEST_SMALL_QUEUES { 8192 } else { 16 * 1024 };
 pub const SMALL_UPLOAD: usize = if TEST_SMALL_QUEUES { 4096 } else { 64 * 1024 };
 // Queue::activate looks up every RESERVE in the large class.
 const _: () = assert!(SMALL_UPLOAD <= DIRECT_UPLOAD);
-const FLUSH_BYTES: usize = if TEST_SMALL_QUEUES { 4096 } else { 64 * 1024 };
 
 #[derive(Default)]
 pub struct Timings {
@@ -346,16 +345,8 @@ impl Queue {
     pub fn offline(&mut self, lane: usize) {
         self.control.retain(|(l, _)| *l != lane);
     }
-    pub fn deadline(&self, now: Instant) -> Option<Instant> {
-        if !self.control.is_empty() || self.small.pending + self.large.pending >= FLUSH_BYTES {
-            return Some(now);
-        }
-        self.small
-            .tenants
-            .values()
-            .chain(self.large.tenants.values())
-            .filter_map(|a| a.jobs.front().map(|job| job.at + FLUSH))
-            .min()
+    pub fn is_empty(&self) -> bool {
+        self.control.is_empty() && self.pending() == [0, 0]
     }
     pub fn batch(
         &mut self,
@@ -380,12 +371,16 @@ impl Queue {
         }
         let mut lane = None;
         let mut allowed = ready;
+        let deadline = Instant::now() + FLUSH;
         while buf.len() < QUANTUM {
             let Some(l) = self.small.emit(cx, allowed, buf) else {
                 break;
             };
             lane = Some(l);
             allowed[1 - l] = false;
+            if Instant::now() >= deadline {
+                break;
+            }
         }
         if lane.is_some() {
             if self.large.pending == 0 {

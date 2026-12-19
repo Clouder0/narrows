@@ -133,18 +133,13 @@ pub(super) async fn worker(mut socket: UnixStream, config: WorkerConfig) -> io::
     let (drain, mut draining) = mpsc::channel(1);
     let incoming = dispatch(&mut receiver, &mut read, &inner, drain);
     let outgoing = async {
-        // Drain only frames already queued. No second timer before the
-        // parent's 2 ms batch. Bound the extra copy to one batch + one frame.
+        // Drain only queued frames. Bound the extra copy to one batch + one frame.
         let mut buf = Vec::with_capacity(RESPONSE_BATCH);
         while let Some(frame) = output.next().await {
             buf.clear();
             frame.write(&mut buf);
             while buf.len() < RESPONSE_BATCH {
-                let Ok(ready) = output
-                    .control
-                    .try_recv()
-                    .or_else(|_| output.data.try_recv())
-                else {
+                let Some(ready) = output.try_next() else {
                     break;
                 };
                 ready.write(&mut buf);

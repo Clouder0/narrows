@@ -17,7 +17,7 @@ First/end are client milliseconds to first body byte/completion over fresh HTTP/
 CPU is Linux process core-seconds per 1k calls on that role. Inner listener and worker share cores and appear separately. RSS is a 50 ms sample mean/peak.
 A separate mTLS tap replay counts wire v1 frames, issuing one request at a time in offer order. The relay hop is relay–outer, WAN is outer–inner (two h2c lanes). Up B/req includes control and retries, excluding setup and transport headers.
 Hits count successful COPY requests. BASE and MISS count replies. Full resends count complete literal retries after MISS. The upstream checks request SHA-256 and the driver compares every SSE byte.
-Live down B/token counts compressed h2 DATA including controls during replay. LOAD and 2 ms batching vary with scheduling.
+Live down B/token counts compressed h2 DATA including controls during replay. LOAD and the number of frames ready per batch vary with scheduling.
 Strict IR B/token reorders captured responses by key per connection, renumbers streams, rejoins DELTAS and flushes zstd once per response, excluding controls. Plain uses identical order, flushes, 1 MiB window and level (relay 5, WAN 3).
 Disk B/req counts replay DATA and VERSION journal appends with headers. Live disk measures concurrent rounds, including layout-dependent compaction and time-dependent TOUCH records. Both exclude preallocation, snapshots and filesystem overhead.
 Run `python3 -B bench/test_bench.py` for accounting checks. Short runs on shared cores measure regressions. Capacity planning needs separate sustained runs.

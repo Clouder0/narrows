@@ -61,26 +61,33 @@ async fn ping_after_one_second_and_three_seconds_without_pong_kills_lane() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn two_millisecond_timer_and_batch_threshold() {
-    let (tx, data) = mpsc::channel(10);
-    let (_priority, control) = mpsc::channel(10);
-    let mut response = downstream(
-        Downstream { control, data },
-        Compression::default(),
-        Some([0; 16]),
-    );
-    // HELLO is not a request.
-    response.frame().await.unwrap().unwrap();
-    let now = Instant::now();
-    tx.send(Frame::control(EVENT, 1, b"first")).await.unwrap();
-    response.frame().await.unwrap().unwrap();
-    assert_eq!(Instant::now() - now, FLUSH);
-    let now = Instant::now();
-    for _ in 0..4 {
-        tx.send(Frame(EVENT, 2, Bytes::from(vec![0; MAX_RECORD])))
-            .await
-            .unwrap();
+async fn controls_and_first_data_flush_as_soon_as_ready() {
+    let (tx, data) = mpsc::channel(4);
+    let (priority, control) = mpsc::channel(4);
+    let body = downstream(Downstream { control, data }, Compression::default(), None);
+    let mut frames = decode(|| (), Default::default(), body.into_data_stream().boxed())
+        .map(|item| item.unwrap().0.0);
+    let start = Instant::now();
+    priority.try_send(Frame::control(READY, 1, &[])).unwrap();
+    assert_eq!(frames.next().await.unwrap(), READY);
+    tx.try_send(Frame::control(EVENT, 1, b"\0\0first")).unwrap();
+    assert_eq!(frames.next().await.unwrap(), EVENT);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn continuous_ready_data_fills_one_batch_without_reading_ahead() {
+    let n = RESPONSE_BATCH / 16;
+    let (tx, data) = mpsc::channel(n + 1);
+    let (_priority, control) = mpsc::channel(1);
+    let mut body = downstream(Downstream { control, data }, Compression::default(), None);
+    for _ in 0..=n {
+        tx.try_send(Frame::control(EVENT, 1, &[0; 13])).unwrap();
     }
-    response.frame().await.unwrap().unwrap();
-    assert_eq!(Instant::now(), now);
+    let start = Instant::now();
+    body.frame().await.unwrap().unwrap();
+    assert_eq!(tx.capacity(), n);
+    body.frame().await.unwrap().unwrap();
+    assert_eq!(tx.capacity(), n + 1);
+    assert_eq!(start.elapsed(), Duration::ZERO);
 }

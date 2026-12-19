@@ -61,7 +61,7 @@ async fn cancelled_base_query_drops_large_source_without_waiting_for_inner() {
     assert_eq!(data.try_recv().unwrap().0, CLOSE);
     let state = outer.state.lock().unwrap();
     assert!(state.routes.is_empty() && state.ids.is_empty());
-    assert!(state.queue.deadline(Instant::now()).is_none());
+    assert!(state.queue.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -105,7 +105,7 @@ async fn reservation_charged_before_encoding_and_released_on_abort_timeout_or_ba
         assert_eq!(ctl.try_recv().unwrap().0, ADMIT);
         let state = outer.state.lock().unwrap();
         assert!(state.routes.is_empty() && state.ids.is_empty());
-        assert!(state.queue.deadline(Instant::now()).is_none());
+        assert!(state.queue.is_empty());
     }
 }
 

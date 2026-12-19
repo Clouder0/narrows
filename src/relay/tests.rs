@@ -144,8 +144,13 @@ impl Peer {
     fn reply(&self, tag: u8, id: u64, bytes: impl Into<Bytes>) {
         let frame = Frame(tag, id, bytes.into());
         let n = frame.len();
-        self.conn
-            .receive(frame, n, Instant::now(), &self.relay.shared);
+        self.conn.receive(
+            frame,
+            n,
+            Instant::now(),
+            &self.relay.shared,
+            Default::default(),
+        );
     }
     fn suggest(&self, id: u64) -> u64 {
         let (hash, _, parts) = upload::scan(std::slice::from_ref(&self.data)).unwrap();
@@ -153,8 +158,13 @@ impl Peer {
         write_parts(&parts, &mut buf);
         let frame = Frame(BASE, id, buf.into());
         let n = frame.bytes().len();
-        self.conn
-            .receive(frame, n, Instant::now(), &self.relay.shared);
+        self.conn.receive(
+            frame,
+            n,
+            Instant::now(),
+            &self.relay.shared,
+            Default::default(),
+        );
         n as u64
     }
     fn headers(&self, id: u64) {

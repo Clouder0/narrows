@@ -96,7 +96,10 @@ pub fn width(n: u64) -> usize {
 
 impl Frame {
     pub fn len(&self) -> usize {
-        1 + width(self.1) + width(self.2.len() as u64) + self.2.len()
+        Self::encoded_len(self.1, self.2.len())
+    }
+    pub fn encoded_len(id: u64, payload: usize) -> usize {
+        1 + width(id) + width(payload as u64) + payload
     }
     pub fn bytes(&self) -> Bytes {
         let mut out = Vec::with_capacity(self.2.len() + 16);

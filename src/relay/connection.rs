@@ -22,7 +22,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::TcpStream, sync::mpsc, time::timeout};
+use tokio::{
+    net::TcpStream,
+    sync::mpsc,
+    time::{Instant, timeout},
+};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
@@ -78,22 +82,32 @@ impl Connection {
         &self,
         frame: Frame,
         size: usize,
-        arrival: tokio::time::Instant,
+        arrival: Instant,
         shared: &Shared,
+        following: crate::deltas::Tail,
     ) {
         let mut routes = self.routes.lock().unwrap();
         let id = frame.1;
         let Some(route) = routes.get(&id) else { return };
         route.stream.meter.download(frame.0, size);
         let send = || {
-            let n = frame.len() + 128;
+            let n = frame.len() + EVENT_OVERHEAD + following.credit;
             let local = route.credit.take(1 << 20, n).ok()?;
             let global = shared
                 .budget
                 .responses
                 .take(route.stream.meter.limits.responses, n)
                 .ok()?;
-            route.tx.send(Delivery(frame, local, global, arrival)).ok()
+            route
+                .tx
+                .send(Delivery {
+                    first: frame,
+                    following,
+                    arrival,
+                    _local: local,
+                    _global: global,
+                })
+                .ok()
         };
         if send().is_none() {
             self.cancel(id, &route.stream);
@@ -148,14 +162,15 @@ impl Shared {
                 .await
                 .map_err(|_| invalid("relay control POST failed"))?;
             ensure(response.status() == 200, "relay control POST rejected")?;
-            let mut frames = transport::decode(
-                tokio::time::Instant::now,
+            let mut frames = transport::decode_with(
+                Instant::now,
                 self.stats.unknown.clone(),
                 response
                     .into_body()
                     .into_data_stream()
                     .map(|r| r.map_err(|_| invalid("relay downlink read failed")))
                     .boxed(),
+                ready_events,
             );
             let volume = transport::hello(
                 frames.by_ref().map(|r| r.map(|(frame, ..)| frame)),
@@ -201,7 +216,8 @@ impl Shared {
                 _=&mut *driver=>None,
                 _=conn.stop.cancelled()=>None
             };
-            let (frame, size, arrival) = item.ok_or_else(|| invalid("relay downlink closed"))??;
+            let (frame, size, arrival, following) =
+                item.ok_or_else(|| invalid("relay downlink closed"))??;
             if frame.0 == STALL {
                 ensure(
                     frame.1 == 0 && frame.2.is_empty(),
@@ -222,8 +238,29 @@ impl Shared {
                 }
                 self.available.store(ready, Relaxed);
             } else {
-                conn.receive(frame, size, arrival, self);
+                conn.receive(frame, size, arrival, self, following);
             }
         }
     }
 }
+
+const EVENT_OVERHEAD: usize = 128;
+
+// Keep already packed same-stream deltas together through both relay queues.
+// Limit each delivery by the original credit for the expanded events.
+pub(super) fn ready_events(
+    unpack: &mut crate::deltas::Unpack,
+    first: Frame,
+    wire: usize,
+    arrival: Instant,
+) -> io::Result<(Frame, usize, Instant, crate::deltas::Tail)> {
+    let tail = unpack.following(
+        first.1,
+        transport::RESPONSE_BATCH.saturating_sub(first.len() + EVENT_OVERHEAD),
+        EVENT_OVERHEAD,
+    )?;
+    Ok((first, wire + tail.wire, arrival, tail))
+}
+
+#[cfg(test)]
+mod tests;

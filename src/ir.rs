@@ -223,6 +223,16 @@ pub struct Decoder {
     part: Option<Part>,
 }
 impl Decoder {
+    // A validated DELTAS run has consecutive sequence numbers.
+    pub(crate) fn delta(&mut self, value: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        self.seq += 1;
+        self.part
+            .as_mut()
+            .ok_or_else(|| invalid("EVENT delta without template"))?
+            .render(value, out);
+        Ok(())
+    }
+
     /// Append the bytes represented by one complete record to `out`.
     /// An expanded SSE event also includes the previously saved envelope.
     ///
@@ -235,7 +245,6 @@ impl Decoder {
             number(&mut input, "invalid EVENT sequence")? == self.seq,
             "unexpected EVENT sequence",
         )?;
-        self.seq += 1;
         ensure(input.len() <= MAX_RECORD + 1, "EVENT record too large")?;
         let (&kind, event) = input
             .split_first()
@@ -247,13 +256,10 @@ impl Decoder {
                     Some(Part::parse(event).ok_or_else(|| invalid("invalid EVENT template"))?);
                 out.extend_from_slice(event);
             }
-            DELTA => self
-                .part
-                .as_mut()
-                .ok_or_else(|| invalid("EVENT delta without template"))?
-                .render(event, out),
+            DELTA => return self.delta(event, out),
             _ => return Err(invalid("unknown EVENT record tag")),
         }
+        self.seq += 1;
         Ok(())
     }
 }

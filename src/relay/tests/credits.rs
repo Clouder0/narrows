@@ -255,9 +255,16 @@ async fn dropping_an_unread_response_releases_both_credits() {
     let global = peer.relay.shared.budget.responses.clone();
     peer.headers(id);
     let response = task.await.unwrap().unwrap();
-    peer.reply(EVENT, id, vec![0, 0, b'x']);
+    let mut frames = Frames::default();
+    frames.push(&[DELTAS, 2, 7, id as u8, 0, 1, 2, b'x', b'y', b'z']);
+    let mut unpack = crate::deltas::Unpack::default();
+    let (first, n) = unpack.next(&mut frames).unwrap().unwrap();
+    let (first, wire, arrival, tail) =
+        connection::ready_events(&mut unpack, first, n, Instant::now()).unwrap();
+    peer.conn
+        .receive(first, wire, arrival, &peer.relay.shared, tail);
     peer.reply(CLOSE, id, vec![OK]);
-    // The attempt returns its slot after forwarding both frames.
+    // The attempt returns its slot after forwarding both deliveries.
     let _slots = timeout(
         Duration::from_secs(5),
         peer.relay.shared.slots.acquire_many(MAX_IN_FLIGHT as u32),
@@ -265,7 +272,7 @@ async fn dropping_an_unread_response_releases_both_credits() {
     .await
     .unwrap()
     .unwrap();
-    let cost = 2 * 128 + 6 + 4;
+    let cost = 3 * 128 + 6 + 7 + 4;
     assert_eq!(local.used(), cost);
     assert_eq!(global.used(), cost);
     drop(response);

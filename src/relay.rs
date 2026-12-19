@@ -74,7 +74,13 @@ pub struct Attempt {
 
 type Reply = Result<http::Response<Body>, Error>;
 type Head = Result<(http::Response<mpsc::UnboundedReceiver<Delivery>>, Instant), Error>;
-struct Delivery(Frame, Charge, Charge, Instant);
+struct Delivery {
+    first: Frame,
+    following: crate::deltas::Tail,
+    arrival: Instant,
+    _local: Charge,
+    _global: Charge,
+}
 struct Route {
     stream: StreamMeter,
     tx: mpsc::UnboundedSender<Delivery>,
@@ -375,14 +381,15 @@ fn restore(
         let mut decoder=ir::Decoder::default();
         let mut buf=vec![];
         loop {
-            let Some(Delivery(Frame(tag,_,payload),_local,_global,arrival))=rx.recv().await else {
+            let Some(delivery)=rx.recv().await else {
                 outcome.error();
                 if !buf.is_empty(){yield Bytes::from(buf);}
                 Err(invalid("missing response CLOSE"))?;
                 break
             };
-            if tag==CLOSE {
-                let ok=payload.as_ref()==[OK];
+            let Delivery { first, following, arrival, _local, _global } = delivery;
+            if first.0==CLOSE {
+                let ok=first.2.as_ref()==[OK];
                 if !ok {outcome.error();}
                 if !buf.is_empty(){
                     outcome.data(arrival,buf.len());
@@ -392,8 +399,15 @@ fn restore(
                 outcome.finish(arrival);
                 break
             }
-            decoder.decode(&payload,&mut buf).inspect_err(|_|outcome.error())?;
-            if buf.len()>=RESPONSE_BATCH||rx.is_empty(){
+            decoder.decode(&first.2,&mut buf).inspect_err(|_|outcome.error())?;
+            for value in following.iter() {
+                if buf.len()>=RESPONSE_BATCH {
+                    outcome.data(arrival,buf.len());
+                    yield Bytes::from(std::mem::take(&mut buf));
+                }
+                decoder.delta(value,&mut buf).inspect_err(|_|outcome.error())?;
+            }
+            if buf.len()>=RESPONSE_BATCH || rx.is_empty(){
                 outcome.data(arrival,buf.len());
                 yield Bytes::from(std::mem::take(&mut buf));
             }
