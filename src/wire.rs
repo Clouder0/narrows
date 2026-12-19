@@ -1,10 +1,22 @@
 use crate::dedup::{Base, MAX_BODY, MAX_PARTS, Points, point_count};
 use crate::target::Target;
-use crate::{BATCH, CHUNK, ensure, invalid};
+use crate::{ensure, invalid};
 use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+// v7 limits. BASE has its own larger bound. A BODY includes its tag,
+// while a compressed literal may expand to a full MAX_LITERAL bytes.
+pub const MAX_FRAME: usize = 64 * 1024;
+pub const MAX_BODY_FRAME: usize = 16 * 1024;
+pub const LIT_PREFIX: usize = 16 * 1024;
+pub const MAX_RECORD: usize = 16 * 1024;
+pub const SEQUENCE_SLOTS: usize = 8192;
+// A larger upload requires RESERVE. Reserved jobs enter the large queue.
+pub const DIRECT_UPLOAD: usize = 64 * 1024;
+
+const READ_BUFFER: usize = 16 * 1024;
 
 pub const VERSION: u8 = 7;
 pub const HELLO: u8 = 1;
@@ -136,7 +148,7 @@ impl Frames {
             if let Some(frame) = self.next()? {
                 return Ok(Some(frame));
             }
-            self.0.reserve(CHUNK);
+            self.0.reserve(READ_BUFFER);
             if socket.read_buf(&mut self.0).await? == 0 {
                 return Ok(None);
             }
@@ -164,7 +176,7 @@ impl Frames {
                 n <= if tag == BASE {
                     (32 + MAX_PARTS * 12) as u64
                 } else {
-                    BATCH as u64
+                    MAX_FRAME as u64
                 },
             )?;
             let Some(data) = rest.get(..n as usize) else {
@@ -199,7 +211,7 @@ fn read_headers(mut input: &[u8]) -> io::Result<HeaderMap> {
 pub fn response(status: http::StatusCode, map: &HeaderMap) -> io::Result<Bytes> {
     let mut buf = status.as_u16().to_be_bytes().to_vec();
     headers(map, &mut buf);
-    ensure(buf.len() <= BATCH)?;
+    ensure(buf.len() <= MAX_FRAME)?;
     Ok(buf.into())
 }
 pub fn read_response(input: &[u8]) -> io::Result<(http::StatusCode, HeaderMap)> {
@@ -254,7 +266,7 @@ impl Open {
             buf.extend_from_slice(&point.to_le_bytes());
         }
         headers(&self.headers, &mut buf);
-        ensure(buf.len() <= BATCH)?;
+        ensure(buf.len() <= MAX_FRAME)?;
         Ok(buf.into())
     }
     pub fn decode(mut input: &[u8]) -> io::Result<Self> {
@@ -322,7 +334,7 @@ impl Open {
 /// Read one direction after TLS/h2 and zstd removal. Never print data,
 /// tenant identifiers, target addresses, hashes or HTTP headers.
 pub fn dump(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
-    let mut buf = [0; CHUNK];
+    let mut buf = [0; READ_BUFFER];
     let mut frames = Frames::default();
     let mut unpack = crate::deltas::Unpack::default();
     loop {
@@ -379,7 +391,7 @@ mod tests {
     fn fragmented_future_and_truncated() {
         let mut buf = vec![];
         Frame::control(100, 9, b"skip").write(&mut buf);
-        Frame(BODY, 98765, Bytes::from(vec![5; CHUNK])).write(&mut buf);
+        Frame(BODY, 98765, Bytes::from(vec![5; MAX_BODY_FRAME])).write(&mut buf);
         let mut frames = Frames::default();
         for b in &buf[..buf.len() - 1] {
             frames.push(&[*b]);
@@ -387,7 +399,7 @@ mod tests {
         }
         frames.push(buf.last_chunk::<1>().unwrap());
         let Frame(tag, id, data) = frames.next().unwrap().unwrap();
-        assert_eq!((tag, id, data.len()), (BODY, 98765, CHUNK));
+        assert_eq!((tag, id, data.len()), (BODY, 98765, MAX_BODY_FRAME));
         let mut out = vec![];
         dump(&buf[..], &mut out).unwrap();
         assert_eq!(out, b"BODY stream=98765 bytes=16384\n");

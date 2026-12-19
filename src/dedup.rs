@@ -1,6 +1,6 @@
 //! Segment original bytes only. Neither a checkpoint nor a segment match is
 //! proof of equality: the inner gate always checks the edge's whole digest.
-use crate::{BATCH, CHUNK, ensure, invalid};
+use crate::{ensure, invalid};
 use bytes::Buf;
 use std::{collections::HashMap, io, sync::Arc};
 use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
@@ -8,7 +8,15 @@ use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
 pub type Name = [u8; 32];
 pub type Points = Arc<[u64]>;
 pub const MAX_BODY: usize = 256 << 20;
+pub const MAX_LITERAL: usize = 16 * 1024;
 pub const MAX_PARTS: usize = 65536;
+// OPEN and on-disk versions share these prefix boundaries. Versions
+// infer the start of the span table from the body size alone.
+pub const FIRST_POINT: usize = 4096;
+pub const SECOND_POINT: usize = 16 * 1024;
+pub const POINT_INTERVAL: usize = 64 * 1024;
+const TAIL_PIECE: usize = 64 * 1024;
+const ASK_THRESHOLD: usize = 64 * 1024;
 const PIECE: usize = 1 << 20;
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
@@ -36,7 +44,7 @@ pub fn fingerprint(bytes: &[u8]) -> io::Result<Parts> {
 }
 
 pub fn point_count(size: usize) -> usize {
-    usize::from(size >= 4096) + usize::from(size >= CHUNK) + size / BATCH
+    usize::from(size >= FIRST_POINT) + usize::from(size >= SECOND_POINT) + size / POINT_INTERVAL
 }
 
 // The whole slice is available, so resolve a key's colon in place and
@@ -103,7 +111,7 @@ impl Scanner {
         self.scan(body);
         while self.covered < body.len() {
             let end = if self.fixed {
-                body.len().min(self.covered + BATCH)
+                body.len().min(self.covered + TAIL_PIECE)
             } else {
                 body.len()
             };
@@ -114,7 +122,7 @@ impl Scanner {
 }
 
 fn overflow(parts: usize, start: usize, end: usize) -> bool {
-    parts + 1 + (end - start).div_ceil(PIECE) + (MAX_BODY - end).div_ceil(BATCH) > MAX_PARTS
+    parts + 1 + (end - start).div_ceil(PIECE) + (MAX_BODY - end).div_ceil(TAIL_PIECE) > MAX_PARTS
 }
 
 // BASE reads windows from disk and cannot borrow a complete body. Hash a
@@ -185,13 +193,13 @@ struct Candidate {
 }
 impl StreamingParts {
     fn near_limit(&self) -> bool {
-        self.parts.len() + 1 + MAX_BODY.div_ceil(PIECE) + MAX_BODY.div_ceil(BATCH) > MAX_PARTS
+        self.parts.len() + 1 + MAX_BODY.div_ceil(PIECE) + MAX_BODY.div_ceil(TAIL_PIECE) > MAX_PARTS
     }
     fn consume(&mut self, b: &[u8]) {
         self.pos += b.len();
         self.glue.update(b);
         if self.near_limit() {
-            self.tail.feed(b, BATCH);
+            self.tail.feed(b, TAIL_PIECE);
         }
     }
     fn resolve(&mut self, value: bool) {
@@ -212,7 +220,7 @@ impl StreamingParts {
     pub fn update(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
             if self.fixed {
-                self.tail.feed(data, BATCH);
+                self.tail.feed(data, TAIL_PIECE);
                 return;
             }
             if let Some(c) = &mut self.candidate {
@@ -222,7 +230,7 @@ impl StreamingParts {
                         .position(|b| !b.is_ascii_whitespace())
                         .unwrap_or(data.len());
                     c.after.update(&data[..n]);
-                    c.tail.feed(&data[..n], BATCH);
+                    c.tail.feed(&data[..n], TAIL_PIECE);
                     self.consume(&data[..n]);
                     data = &data[n..];
                     if let Some(b) = data.first() {
@@ -240,7 +248,7 @@ impl StreamingParts {
                     if self.pos + n - c.start >= 64 {
                         c.end = Some(self.pos + n);
                         c.after.update(b"\"");
-                        c.tail.feed(b"\"", BATCH);
+                        c.tail.feed(b"\"", TAIL_PIECE);
                     } else {
                         self.candidate = None;
                     }
@@ -335,7 +343,7 @@ pub enum Op {
 impl Op {
     pub fn decode(data: &[u8]) -> io::Result<Self> {
         match data.first() {
-            Some(0) if (2..=CHUNK + 1).contains(&data.len()) => {
+            Some(0) if (2..=MAX_LITERAL + 1).contains(&data.len()) => {
                 Ok(Self::Lit(1, (data.len() - 1) as u32))
             }
             Some(1) if data.len() == 9 => {
@@ -372,7 +380,7 @@ impl Plan {
             Some((old, base)) => Self::diff(name, parts, old, &base, selected),
             None => Self::full(parts.iter().map(|p| p.len as usize).sum()),
         };
-        if !selected && plan.lit > BATCH {
+        if !selected && plan.lit > ASK_THRESHOLD {
             plan = Self {
                 base: Base::Ask,
                 ops: vec![],
@@ -453,9 +461,9 @@ mod tests {
         let (hash, points, parts) = crate::upload::scan(std::slice::from_ref(&contiguous)).unwrap();
         assert_eq!(hash, *blake3::hash(data).as_bytes());
         assert_eq!(points.len(), point_count(data.len()));
-        let checkpoints = [4096, CHUNK]
+        let checkpoints = [4096, 16384]
             .into_iter()
-            .chain((BATCH..=data.len()).step_by(BATCH));
+            .chain((65536..=data.len()).step_by(65536));
         for (&point, n) in points.iter().zip(checkpoints) {
             assert_eq!(
                 point.to_le_bytes(),
@@ -478,7 +486,7 @@ mod tests {
     #[test]
     fn parts_only_matches_streaming_at_boundaries() {
         assert!(fingerprint(b"").unwrap().is_empty());
-        for n in [64, 4096, CHUNK, BATCH, PIECE] {
+        for n in [64, 4096, 16384, 65536, PIECE] {
             for len in [n - 1, n, n + 1] {
                 let body = format!(r#""{}"  "#, "v".repeat(len));
                 let data = body.as_bytes();
@@ -526,7 +534,7 @@ mod tests {
         // after checkpoint 1. The next string crosses checkpoints 2 and 3.
         let prefix = format!(r#"["{}","{}" "#, "x".repeat(88), "a".repeat(4001));
         assert_eq!(prefix.len(), 4096);
-        let value = format!(r#"{prefix},"{}"]"#, "v".repeat(2 * BATCH));
+        let value = format!(r#"{prefix},"{}"]"#, "v".repeat(2 * 65536));
         let data = value.as_bytes();
         let (points, parts) = check_scan(data);
         let key = format!(r#"{prefix}:0"#);
@@ -534,7 +542,7 @@ mod tests {
         assert_eq!(parts[3].len, 4001);
         assert_eq!(key_parts.len(), 3);
         assert_eq!(points[0], other[0]);
-        for (i, start) in [0, 4096, CHUNK, BATCH].into_iter().enumerate() {
+        for (i, start) in [0, 4096, 16384, 65536].into_iter().enumerate() {
             let mut altered = data.to_vec();
             altered[start + 5] ^= 1;
             let changed = crate::upload::digest_body(&altered).1;
@@ -556,14 +564,14 @@ mod tests {
         let (_, parts) = check_scan(data);
         assert_eq!((parts[1].len, parts[2].len), (PIECE as u32, 8));
         assert!(parts.len() <= MAX_PARTS);
-        assert_eq!(parts[parts.len() - 2].len, BATCH as u32);
+        assert_eq!(parts[parts.len() - 2].len, 65536);
         assert_eq!(
             parts.iter().map(|p| p.len as usize).sum::<usize>(),
             data.len()
         );
         let mut encoded = vec![];
         write_parts(&parts, &mut encoded);
-        assert!(encoded.len() > BATCH);
+        assert!(encoded.len() > 65536);
         assert_eq!(read_parts(&encoded).unwrap(), parts);
         encoded.push(0);
         assert!(read_parts(&encoded).is_err());
@@ -591,18 +599,18 @@ mod tests {
             diff(&[
                 a,
                 Part {
-                    len: BATCH as u32,
+                    len: 65536,
                     hash: 3
                 }
             ])
             .lit,
-            BATCH
+            65536
         );
         assert_eq!(
             diff(&[
                 a,
                 Part {
-                    len: BATCH as u32 + 1,
+                    len: 65536 + 1,
                     hash: 3
                 }
             ])

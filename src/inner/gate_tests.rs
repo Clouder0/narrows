@@ -294,7 +294,7 @@ async fn exercise(case: Case, https: bool) {
     let end = || Frame::control(END, id, b"");
     if case == Case::EarlyMiss {
         assert_eq!(replies.recv().await.unwrap().0, MISS);
-        for b in body.chunks(CHUNK) {
+        for b in body.chunks(MAX_LITERAL) {
             receiver
                 .receive(Frame(BODY, id, [&[0], b].concat().into()))
                 .await
@@ -315,7 +315,7 @@ async fn exercise(case: Case, https: bool) {
     let (tx, rx) = oneshot::channel();
     let relay = tokio::spawn(relay(listener, addr, n, tx, tls));
     if case == Case::Corrupt {
-        for b in body[..n - 2].chunks(CHUNK) {
+        for b in body[..n - 2].chunks(MAX_LITERAL) {
             receiver
                 .receive(Frame(BODY, id, [&[0], b].concat().into()))
                 .await

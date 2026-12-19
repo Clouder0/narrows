@@ -4,6 +4,8 @@ use super::*;
 use bytes::{Buf, BufMut};
 use crc::{CRC_32_ISCSI, Crc};
 
+pub(super) const WINDOW: usize = 1 << 20;
+pub(super) const MAX_SPANS: usize = 8192;
 pub(super) const HEADER: usize = 16;
 pub(super) const DATA: u32 = u32::from_le_bytes(*b"OL1D");
 pub(super) const VERSION: u32 = u32::from_le_bytes(*b"OL1V");

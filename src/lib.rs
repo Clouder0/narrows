@@ -23,11 +23,8 @@ pub use wire::dump;
 
 use std::io;
 use std::time::Duration;
-const CHUNK: usize = 16 * 1024;
-const BATCH: usize = 64 * 1024;
 const FLUSH: Duration = Duration::from_millis(2);
 const RATE: usize = 30_000_000 / 8;
-const STREAMS: usize = 8192;
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()

@@ -25,6 +25,10 @@ Run `rustup toolchain install` in the checkout to install the pinned Rust toolch
 Tests need loopback, signals, `/proc` and a filesystem supporting `fallocate`.
 
 - `just check` runs rustfmt, Clippy and the default test suite.
+- `just vectors` runs only the protocol and disk byte checks from that suite.
+  `just vectors-tuned` repeats them with smaller queues and batches.
+- `just vectors-update` rewrites the fixtures for an intentional format change.
+  Review `git diff -- tests/vectors` and rerun `just vectors` before committing.
 - `just audit` checks sources, licenses, bans and RustSec advisories.
   CI checks the first three on each PR and main push, and advisories weekly.
 

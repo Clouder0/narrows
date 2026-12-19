@@ -1,6 +1,6 @@
 //! One scheduler for both WAN sockets. Only poll a relay's h2 body on
 //! its turn. A stalled upload or socket must not stall the other tenants.
-use crate::{BATCH, CHUNK, FLUSH, wire::*};
+use crate::{FLUSH, wire::*};
 use futures_util::stream::BoxStream;
 use std::sync::{
     Arc,
@@ -13,6 +13,17 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
+
+// "just vectors-tuned" recompiles the tests with smaller local limits.
+pub const TEST_SMALL_QUEUES: bool =
+    cfg!(test) && option_env!("NARROWS_TEST_SMALL_QUEUES").is_some();
+pub const MAX_IN_FLIGHT: usize = if TEST_SMALL_QUEUES { 4096 } else { 8192 };
+pub const UPLOAD_BLOCK: usize = if TEST_SMALL_QUEUES { 512 } else { 16 * 1024 };
+pub const QUANTUM: usize = if TEST_SMALL_QUEUES { 8192 } else { 16 * 1024 };
+pub const SMALL_UPLOAD: usize = if TEST_SMALL_QUEUES { 4096 } else { 64 * 1024 };
+// Queue::activate looks up every RESERVE in the large class.
+const _: () = assert!(SMALL_UPLOAD <= DIRECT_UPLOAD);
+const FLUSH_BYTES: usize = if TEST_SMALL_QUEUES { 4096 } else { 64 * 1024 };
 
 #[derive(Default)]
 pub struct Timings {
@@ -98,7 +109,7 @@ impl Class {
             .or_insert_with(|| {
                 self.active.push_back(key);
                 Tenant {
-                    deficit: CHUNK as isize,
+                    deficit: QUANTUM as isize,
                     ..Default::default()
                 }
             })
@@ -128,7 +139,7 @@ impl Class {
             let key = self.active[0];
             let a = self.tenants.get_mut(&key).unwrap();
             if a.deficit <= 0 {
-                a.deficit += CHUNK as isize;
+                a.deficit += QUANTUM as isize;
                 self.active.rotate_left(1);
                 blocked = 0;
                 continue;
@@ -226,20 +237,20 @@ impl Queue {
         deadline: Instant,
         guaranteed: usize,
     ) -> Option<Refusal> {
-        if self.control.len() >= crate::STREAMS || self.small.pending > limit {
+        if self.control.len() >= MAX_IN_FLIGHT || self.small.pending > limit {
             return Some(Refusal::Uplink);
         }
-        if size <= BATCH {
+        if size <= SMALL_UPLOAD {
             return None;
         }
         // FIFO within a tenant. Each competing tenant can spend only
         // its DRR credit plus one quantum per further round before our OPEN.
         let tenants = &self.large.tenants;
-        let (own, credit) = tenants.get(&key).map_or((0, CHUNK as isize), |a| {
+        let (own, credit) = tenants.get(&key).map_or((0, QUANTUM as isize), |a| {
             (a.jobs.iter().map(Job::pending).sum::<usize>(), a.deficit)
         });
         let needed = (own as isize + 1 - credit).max(0) as usize;
-        let allowance = needed.next_multiple_of(CHUNK);
+        let allowance = needed.next_multiple_of(QUANTUM);
         let mut ahead = self.small.pending + own;
         let mut earliest = deadline;
         for (&other, tenant) in tenants {
@@ -256,7 +267,7 @@ impl Queue {
                     let overshoot = head
                         .open
                         .as_ref()
-                        .map_or(CHUNK, |open| open.len().max(CHUNK));
+                        .map_or(MAX_BODY_FRAME, |open| open.len().max(MAX_BODY_FRAME));
                     ahead += pending.min(share + overshoot);
                 }
             }
@@ -272,7 +283,7 @@ impl Queue {
         }
     }
     pub fn submit(&mut self, key: i64, job: Job) {
-        (if job.pending() <= BATCH {
+        (if job.pending() <= SMALL_UPLOAD {
             &mut self.small
         } else {
             &mut self.large
@@ -340,7 +351,7 @@ impl Queue {
         self.control.retain(|(l, _)| *l != lane);
     }
     pub fn deadline(&self, now: Instant) -> Option<Instant> {
-        if !self.control.is_empty() || self.small.pending + self.large.pending >= BATCH {
+        if !self.control.is_empty() || self.small.pending + self.large.pending >= FLUSH_BYTES {
             return Some(now);
         }
         self.small
@@ -367,14 +378,14 @@ impl Queue {
         // A continuously busy priority lane may never regain the entire
         // send window. Give owed bulk the same credit threshold as small.
         let share = percent as isize;
-        let owed = self.debt >= share * CHUNK as isize;
+        let owed = self.debt >= share * QUANTUM as isize;
         if owed && let Some(lane) = self.large.emit(cx, ready, buf, tail) {
             self.debt -= (100 - share) * buf.len() as isize;
             return Some(lane);
         }
         let mut lane = None;
         let mut allowed = ready;
-        while buf.len() < CHUNK {
+        while buf.len() < QUANTUM {
             let Some(l) = self.small.emit(cx, allowed, buf, tail) else {
                 break;
             };
@@ -405,7 +416,7 @@ mod tests {
 
     fn job(id: u64, lane: usize, n: usize) -> Job {
         let mut frames = vec![];
-        for chunk in vec![1; n].chunks(CHUNK) {
+        for chunk in vec![1; n].chunks(QUANTUM) {
             frames.push(Frame(BODY, id, Bytes::copy_from_slice(chunk)));
         }
         frames.push(Frame::control(END, id, &[]));
@@ -450,7 +461,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn admission_tracks_drr_turns_and_protects_earlier_deadlines() {
         let mut q = Queue::default();
-        let mut huge = job(1, 0, CHUNK * 3);
+        let mut huge = job(1, 0, QUANTUM * 3);
         huge.remaining = 100_000_000;
         q.submit(1, huge);
         assert_eq!(batch(&mut q, [true; 2])[0].0, OPEN);
@@ -499,7 +510,7 @@ mod tests {
         let mut q = Queue::default();
         q.submit(1, job(1, 0, 500_000));
         for id in 2..40 {
-            q.submit(2, job(id, 1, CHUNK - 64));
+            q.submit(2, job(id, 1, QUANTUM - 64));
             assert_eq!(batch(&mut q, [false, true])[0].1, id);
         }
         q.submit(2, job(40, 1, 1000));
@@ -510,7 +521,7 @@ mod tests {
                 break;
             }
             bulk += frames.iter().map(Frame::len).sum::<usize>();
-            assert!(bulk <= 2 * CHUNK);
+            assert!(bulk <= 2 * QUANTUM);
         }
         assert!(bulk > 0);
     }
@@ -522,7 +533,7 @@ mod tests {
         let mut large = 0;
         let mut total = 0;
         for id in 2..202 {
-            if q.small.pending < BATCH {
+            if q.small.pending < SMALL_UPLOAD {
                 q.submit(2, job(id, 0, 21000));
             }
             let mut buf = vec![];
@@ -540,7 +551,7 @@ mod tests {
                 large += buf.len();
             }
         }
-        assert!(large.abs_diff(total * 3 / 10) < 2 * CHUNK);
+        assert!(large.abs_diff(total * 3 / 10) < 2 * QUANTUM);
     }
 
     #[test]
@@ -548,8 +559,8 @@ mod tests {
         let mut q = Queue::default();
         q.submit(1, job(1, 0, 500000));
         assert_eq!(batch(&mut q, [true, true])[0].1, 1);
-        assert!(full(&q, 1, BATCH + 1, 375000));
-        assert!(!full(&q, 1, BATCH, 0));
+        assert!(full(&q, 1, SMALL_UPLOAD + 1, 375000));
+        assert!(!full(&q, 1, SMALL_UPLOAD, 0));
         q.submit(1, job(2, 0, 500));
         q.submit(2, job(3, 1, 500));
         assert_eq!(
@@ -567,7 +578,7 @@ mod tests {
             [2, 2, 2]
         );
         q.remove(1, 1, 0, true);
-        assert!(!full(&q, 1, BATCH + 1, 0));
+        assert!(!full(&q, 1, SMALL_UPLOAD + 1, 0));
         for tag in [CANCEL, END] {
             assert_eq!(batch(&mut q, [true, true])[0].0, tag)
         }
@@ -614,7 +625,7 @@ mod tests {
             for frame in frames {
                 bytes[usize::from(frame.1 > 1600)] += frame.len();
                 if bytes.iter().sum::<usize>() < 1_500_000 {
-                    assert!(bytes[0].abs_diff(bytes[1]) <= 2 * CHUNK);
+                    assert!(bytes[0].abs_diff(bytes[1]) <= 2 * QUANTUM);
                 }
             }
         }
@@ -626,8 +637,8 @@ mod tests {
         let mut q = Queue::default();
         let now = Instant::now();
         q.submit(1, job(1, 0, 240000));
-        assert!(!full(&q, 1, BATCH + 1, 375000));
-        assert!(full(&q, 1, BATCH + 1, 187500));
+        assert!(!full(&q, 1, SMALL_UPLOAD + 1, 375000));
+        assert!(full(&q, 1, SMALL_UPLOAD + 1, 187500));
         let mut traffic = Traffic::default();
         traffic.add(now, 3750000);
         assert_eq!(traffic.recent(now), 3750000);

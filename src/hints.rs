@@ -67,6 +67,10 @@ impl Hints {
     }
 
     pub fn save(cache: &Mutex<Self>, path: &Path) -> io::Result<()> {
+        Self::save_at(cache, path, now)
+    }
+
+    fn save_at(cache: &Mutex<Self>, path: &Path, now: impl FnOnce() -> u64) -> io::Result<()> {
         // Hold the lock only to pin immutable metadata, never during I/O.
         let (volume, mut rows) = {
             let mut hints = cache.lock().unwrap();
@@ -127,6 +131,10 @@ impl Hints {
         Self::read(path, LIMIT)
     }
     pub fn read(path: &Path, limit: usize) -> io::Result<Self> {
+        Self::read_at(path, limit, now)
+    }
+
+    fn read_at(path: &Path, limit: usize, now: impl FnOnce() -> u64) -> io::Result<Self> {
         let mut bytes = Vec::new();
         fs::File::open(path)?
             .take(limit as u64 + 1)
@@ -173,6 +181,32 @@ mod tests {
         store::Store,
         wire::Open,
     };
+
+    #[test]
+    fn hints_vectors() {
+        use crate::carrier::vectors::{VOLUME, golden};
+        let dir = crate::store::Temp::new();
+        let path = dir.0.join("hints");
+        let mut hints = Hints::default();
+        hints.bind(VOLUME);
+        let time = || 1_800_000_000;
+        for (id, tenant) in [(1, 42), (2, 17)] {
+            let bytes = document(id, 0);
+            let (hash, points) = crate::upload::digest_body(&bytes);
+            let parts = crate::fingerprint(&bytes).unwrap();
+            hints
+                .index
+                .insert((tenant, hash), points, parts, 0, time() - id as u64);
+        }
+        let cache = Mutex::new(hints);
+        Hints::save_at(&cache, &path, time).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        golden("hints", &bytes);
+        let restored = Hints::read_at(&path, LIMIT, time).unwrap();
+        assert_eq!(restored.index.entries.len(), 2);
+        Hints::save_at(&Mutex::new(restored), &path, time).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
 
     fn document(id: usize, round: usize) -> Vec<u8> {
         serde_json::to_vec(&(

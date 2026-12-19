@@ -427,7 +427,7 @@ fn hundred_mib_literal_and_copy_stay_windowed() {
     };
     let mut write = store.begin(&o).unwrap().unwrap();
     for _ in 0..100 {
-        for chunk in block.chunks(crate::CHUNK) {
+        for chunk in block.chunks(crate::dedup::MAX_LITERAL) {
             write.append(chunk);
             assert!(write.lit.capacity() <= WINDOW);
         }
@@ -813,4 +813,72 @@ fn shared_range_uses_only_the_newest_bucket_without_extending_other_bytes() {
     store.checkpoint().unwrap();
     assert_eq!(store.read(1, a.hash).unwrap(), common);
     assert!(!contains_x(&dir.0, b"old secret"));
+}
+
+// Keep the real filenames, allocator padding and checksums. Sort directory
+// entries only. Catalog::save iterates a HashMap, so checkpoint exactly one
+// live version per slot. The snapshot itself is compared verbatim.
+fn volume_vector(root: &Path, name: &str) {
+    let mut files: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|f| f.unwrap().file_name())
+        .collect();
+    files.sort();
+    let mut image = vec![];
+    for file in files {
+        let data = fs::read(root.join(&file)).unwrap();
+        image.extend_from_slice(file.as_encoded_bytes());
+        image.push(0);
+        image.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        image.extend(data);
+    }
+    crate::carrier::vectors::golden(name, &image);
+}
+
+impl Store {
+    pub(crate) fn for_vectors() -> Self {
+        let dir = Temp::new();
+        let mut volume = crate::carrier::vectors::VOLUME.to_vec();
+        volume.extend([0; 12]);
+        fs::write(dir.0.join("volume"), volume).unwrap();
+        let mut store = simulated(&dir.0, 0);
+        store.log.lock().unwrap().file_bytes = 1024;
+        store.recover().unwrap();
+        store._scratch = Some(dir);
+        store
+    }
+}
+
+#[test]
+fn store_vectors() {
+    let mut store = Store::for_vectors();
+    let dir = store._scratch.take().unwrap();
+    let root = &dir.0;
+    let reopen = |second| {
+        let store = simulated(root, second);
+        store.log.lock().unwrap().file_bytes = 1024;
+        store.recover().unwrap();
+        store
+    };
+    let bytes = vec![b'x'; 131073];
+    let parent = save(&store, 42, &bytes);
+    store.checkpoint().unwrap();
+    at(&store, 300);
+    let next = child(&store, &parent, b"suffix", true);
+    volume_vector(root, "store-written");
+    // Only the child survives. Move the shared range into a group and
+    // publish the relocation before unlinking the original head.
+    at(&store, 3300);
+    let expected = [&bytes[..], b"suffix"].concat();
+    expect(&store, &next, &expected);
+    at(&store, 3900);
+    store.checkpoint().unwrap();
+    volume_vector(root, "store-reclaimed");
+    drop(store);
+    let restored = reopen(3900);
+    assert_eq!(restored.test_sequence(), 2);
+    assert!(restored.read(42, parent.hash).is_none());
+    expect(&restored, &next, &expected);
+    let base = restored.best(&next).unwrap();
+    crate::carrier::vectors::golden("base", &base);
 }

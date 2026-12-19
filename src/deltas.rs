@@ -3,7 +3,7 @@
 //! A run has three columns: stream gaps, value lengths, raw string interiors.
 //! Their different distributions compress poorly when interleaved.
 use crate::{
-    BATCH, STREAMS, ensure, invalid,
+    ensure, invalid,
     ir::{DELTA, record},
     wire::*,
 };
@@ -15,12 +15,12 @@ use std::io;
 struct Sequences(Vec<u64>);
 impl Default for Sequences {
     fn default() -> Self {
-        Self(vec![0; STREAMS])
+        Self(vec![0; SEQUENCE_SLOTS])
     }
 }
 impl Sequences {
     fn slot(&mut self, id: u64) -> &mut u64 {
-        &mut self.0[id as usize % STREAMS]
+        &mut self.0[id as usize % SEQUENCE_SLOTS]
     }
 }
 
@@ -120,7 +120,7 @@ impl Unpack {
     }
 
     fn open(&mut self, Frame(_, count, payload): Frame, size: usize) -> io::Result<()> {
-        ensure(count > 0 && count <= (BATCH / 2) as u64)?;
+        ensure(count > 0 && count <= (MAX_FRAME / 2) as u64)?;
         let mut bytes = &payload[..];
         let mut id = 0u64;
         self.ids.clear();
@@ -157,13 +157,39 @@ mod tests {
     }
 
     #[test]
+    fn v7_slot_vectors() {
+        // Flush each record separately to preserve order. 8193 advances
+        // slot 1, forcing the next 1 to be explicit. 4097 must not alias.
+        let wire = [
+            15, 1, 3, 1, 1, b'a', // DELTAS, stream 1
+            15, 1, 4, 0x81, 0x40, 1, b'b', // DELTAS, stream 8193
+            10, 1, 3, 1, 2, b'c', // EVENT, explicit sequence 1
+            15, 1, 4, 0x81, 0x20, 1, b'd', // DELTAS, stream 4097
+        ];
+        let mut frames = Frames::default();
+        frames.push(&wire);
+        let mut pack = Pack::default();
+        let mut unpack = Unpack::default();
+        let mut bytes = vec![];
+        for (id, seq, value) in [(1, 0, b'a'), (8193, 1, b'b'), (1, 1, b'c'), (4097, 0, b'd')] {
+            pack.write(&mut [delta(id, seq, &[value])], &mut bytes)
+                .unwrap();
+            let (Frame(tag, stream, data), _) = unpack.next(&mut frames).unwrap().unwrap();
+            assert_eq!((tag, stream), (10, id));
+            assert_eq!(data.as_ref(), [seq as u8, 2, value]);
+        }
+        assert_eq!(bytes, wire);
+        assert!(unpack.next(&mut frames).unwrap().is_none());
+    }
+
+    #[test]
     fn fragmented_batches_keep_stream_order_collisions_gaps_and_controls() {
         let mut pack = Pack::default();
         let mut unpack = Unpack::default();
         let mut frames = Frames::default();
         let mut expected = BTreeMap::<_, Vec<_>>::new();
         let mut actual = BTreeMap::<_, Vec<_>>::new();
-        let alias = STREAMS as u64 + 1;
+        let alias = 8193;
         for mut batch in [
             vec![
                 delta(13, 0, b"hi"),

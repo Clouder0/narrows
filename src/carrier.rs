@@ -1,10 +1,11 @@
 mod generation;
 use crate::{
-    BATCH, FLUSH, ensure,
+    FLUSH, ensure,
     index::Volume,
     inner::{Inner, Receiver},
     invalid, io_stream,
     outer::{Outer, Session, Settings},
+    queue::{MAX_IN_FLIGHT, TEST_SMALL_QUEUES},
     wire::*,
 };
 use axum::body::Body;
@@ -34,6 +35,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zstd::stream::raw::{Decoder, Operation};
 
 pub const PATH: &str = "/link/v7";
+pub const RESPONSE_BATCH: usize = if TEST_SMALL_QUEUES { 4096 } else { 64 * 1024 };
+
 const WINDOW: u32 = 2 << 20;
 const CONNECT: Duration = Duration::from_secs(10);
 
@@ -176,7 +179,7 @@ pub fn decode(
         let mut unpack=crate::deltas::Unpack::default();
         let mut decoder=Decoder::new()?;
         decoder.set_parameter(zstd::stream::raw::DParameter::WindowLogMax(23))?;
-        let mut buf=vec![0;BATCH];
+        let mut buf=vec![0;RESPONSE_BATCH];
         let mut frames=Frames::default();
         while let Some(bytes)=body.next().await {
             let bytes=bytes?;
@@ -234,7 +237,7 @@ fn downstream(mut rx: Downstream, config: Compression, volume: Option<Volume>) -
         let mut z=config.encoder()?;
         let mut pack=crate::deltas::Pack::default();
         let mut batch=Vec::new();
-        let mut buf=Vec::with_capacity(BATCH*2);
+        let mut buf=Vec::with_capacity(RESPONSE_BATCH*2);
         if let Some(volume)=volume{
             Frame(HELLO,0,[INNER,&volume].concat().into()).write(&mut buf);
             yield z.compress(&buf)?;
@@ -247,7 +250,7 @@ fn downstream(mut rx: Downstream, config: Compression, volume: Option<Volume>) -
                 let immediate=matches!(frame.0,REFUSED|HELLO|ADMIT);
                 size+=frame.len();
                 batch.push(frame);
-                if immediate || size>=BATCH || Instant::now()>=deadline {break}
+                if immediate || size>=RESPONSE_BATCH || Instant::now()>=deadline {break}
                 let Ok(Some(ready))=tokio::time::timeout_at(deadline,rx.next()).await else{break};
                 frame=ready;
             }
@@ -537,7 +540,7 @@ fn edge_server() -> hyper::server::conn::http2::Builder<TokioExecutor> {
     server()
         // Leave headroom above the global admission limit so the next
         // attempt can receive 503 instead of queuing in the h2 client.
-        .max_concurrent_streams((crate::STREAMS * 2) as u32)
+        .max_concurrent_streams((MAX_IN_FLIGHT * 2) as u32)
         .initial_stream_window_size(256 * 1024)
         .initial_connection_window_size(4 * 1024 * 1024)
         .clone()
@@ -632,7 +635,7 @@ async fn listen_relays(
             let Some(cert) = peer.peer_certificates().and_then(|chain| chain.first()) else {
                 return;
             };
-            let (priority, control) = mpsc::channel(2 * crate::STREAMS);
+            let (priority, control) = mpsc::channel(2 * MAX_IN_FLIGHT);
             let (tx, data) = mpsc::channel(8192);
             let down = Arc::new(std::sync::Mutex::new(Some(Downstream { control, data })));
             let session = Arc::new(Session::new(tx, priority, outer.credit.clone()));
@@ -773,7 +776,7 @@ mod tests {
         assert_eq!(Instant::now() - now, FLUSH);
         let now = Instant::now();
         for _ in 0..4 {
-            tx.send(Frame(EVENT, 2, Bytes::from(vec![0; crate::CHUNK])))
+            tx.send(Frame(EVENT, 2, Bytes::from(vec![0; MAX_RECORD])))
                 .await
                 .unwrap();
         }
@@ -907,3 +910,7 @@ mod tests {
         };
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/vectors/mod.rs"]
+pub(crate) mod vectors;

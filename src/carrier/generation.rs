@@ -184,7 +184,7 @@ impl Session {
         let mut routes = self.bridge.routes.lock().unwrap();
         let id = if tag == OPEN {
             ensure(!routes.by_remote.contains_key(&key))?;
-            if routes.by_local.len() >= crate::STREAMS {
+            if routes.by_local.len() >= MAX_IN_FLIGHT {
                 return Ok(Some(FULL));
             }
             routes.next += 1;
@@ -310,7 +310,7 @@ async fn worker(mut socket: UnixStream, root: PathBuf, targets: Vec<SocketAddr>)
     }
     let inner = Arc::new(inner);
     let (tx, data) = mpsc::channel(2048);
-    let (priority, control) = mpsc::channel(2 * crate::STREAMS);
+    let (priority, control) = mpsc::channel(2 * MAX_IN_FLIGHT);
     let mut receiver = Receiver::new(inner.clone(), tx, priority.clone());
     let load = receiver.load_reports(priority.clone());
     let mut output = Downstream { control, data };
@@ -320,11 +320,11 @@ async fn worker(mut socket: UnixStream, root: PathBuf, targets: Vec<SocketAddr>)
     let outgoing = async {
         // Drain only frames already queued. No second timer before the
         // parent's 2 ms batch. Bound the extra copy to one batch + one frame.
-        let mut buf = Vec::with_capacity(BATCH);
+        let mut buf = Vec::with_capacity(RESPONSE_BATCH);
         while let Some(frame) = output.next().await {
             buf.clear();
             frame.write(&mut buf);
-            while buf.len() < BATCH {
+            while buf.len() < RESPONSE_BATCH {
                 let Ok(ready) = output
                     .control
                     .try_recv()

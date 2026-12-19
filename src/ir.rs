@@ -3,8 +3,8 @@
 //! A Delta carries just the JSON string interior. All other events, including
 //! new upstream extensions, are literals. Never round-trip via a JSON Value.
 use crate::{
-    CHUNK, ensure, invalid,
-    wire::{number, varint},
+    ensure, invalid,
+    wire::{MAX_RECORD, number, varint},
 };
 use bytes::Bytes;
 use memchr::{memchr2, memmem};
@@ -133,6 +133,12 @@ pub(crate) fn record(seq: &mut u64, tag: u8, value: &[u8]) -> Bytes {
     buf.into()
 }
 
+/// Encodes one response into ordered, individually numbered records.
+///
+/// Start a new encoder for each response. Supply chunks of any size with
+/// [`push`](Self::push), then call [`flush`](Self::flush) at end of input.
+/// Decoding preserves every byte, including escapes, line endings, invalid
+/// UTF-8 and unfinished events. Input chunk boundaries are not preserved.
 #[derive(Default)]
 pub struct Encoder {
     seq: u64,
@@ -154,10 +160,20 @@ impl Encoder {
             record(&mut self.seq, RAW, &self.pending)
         }
     }
-    // Process at most CHUNK incoming bytes per call. Split oversized events
-    // into raw records. A cut, CR-only stream or a malformed line is lossless.
+    /// Append records to `out`. Use the same `sse` mode for the whole response.
+    /// SSE mode may buffer a partial event and compact matching envelopes.
+    /// Other input is literal, including an empty non-SSE chunk.
+    ///
+    /// Each payload is at most 16,384 bytes, plus a tag and a sequence
+    /// varint. One call can produce many records. For bounded memory, feed
+    /// bounded chunks and drain `out` between calls.
     pub fn push(&mut self, mut input: &[u8], sse: bool, out: &mut Vec<Bytes>) {
         if !sse {
+            while input.len() > MAX_RECORD {
+                let (chunk, rest) = input.split_at(MAX_RECORD);
+                out.push(record(&mut self.seq, RAW, chunk));
+                input = rest;
+            }
             out.push(record(&mut self.seq, RAW, input));
             return;
         }
@@ -165,7 +181,7 @@ impl Encoder {
         // buffering when the entire envelope matches, including the blank
         // line. A chunk can also contain multiple events, or just a tail.
         if self.pending.is_empty()
-            && input.len() <= CHUNK
+            && input.len() <= MAX_RECORD
             && let Some(line) = input.strip_suffix(b"\n\n")
             && line.starts_with(b"data: ")
             && memchr2(b'\n', b'\r', line).is_none()
@@ -175,7 +191,7 @@ impl Encoder {
             return;
         }
         while !input.is_empty() {
-            let limit = input.len().min(CHUNK - self.pending.len());
+            let limit = input.len().min(MAX_RECORD - self.pending.len());
             let n = memchr2(b'\n', b'\r', &input[..limit]).map_or(limit, |i| i + 1);
             self.pending.extend_from_slice(&input[..n]);
             input = &input[n..];
@@ -185,12 +201,13 @@ impl Encoder {
             {
                 out.push(self.encode());
                 self.pending.clear();
-            } else if self.pending.len() == CHUNK {
+            } else if self.pending.len() == MAX_RECORD {
                 self.flush(out);
             }
         }
     }
 
+    /// Emit any pending SSE bytes as a literal, even for a truncated event.
     pub fn flush(&mut self, out: &mut Vec<Bytes>) {
         if !self.pending.is_empty() {
             out.push(record(&mut self.seq, RAW, &self.pending));
@@ -199,16 +216,24 @@ impl Encoder {
     }
 }
 
+/// Decodes the records of one [`Encoder`], in order, starting at sequence zero.
 #[derive(Default)]
 pub struct Decoder {
     seq: u64,
     part: Option<Part>,
 }
 impl Decoder {
+    /// Append the bytes represented by one complete record to `out`.
+    /// An expanded SSE event also includes the previously saved envelope.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::InvalidData`] for a sequence mismatch, payload
+    /// over 16,384 bytes, invalid tag or missing/invalid template. Discard
+    /// this decoder after an error.
     pub fn decode(&mut self, mut input: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         ensure(number(&mut input)? == Some(self.seq))?;
         self.seq += 1;
-        ensure(input.len() <= CHUNK + 1)?;
+        ensure(input.len() <= MAX_RECORD + 1)?;
         let (&kind, event) = input.split_first().ok_or_else(invalid)?;
         match kind {
             RAW => out.extend_from_slice(event),
@@ -269,7 +294,7 @@ mod tests {
             assert_eq!(roundtrip(responses.as_bytes(), n), 257);
             roundtrip(&responses.as_bytes()[..responses.len() / 2], n);
         }
-        roundtrip(&vec![0xff; CHUNK * 4 + 1], 501);
+        roundtrip(&vec![0xff; MAX_RECORD * 4 + 1], 501);
         roundtrip(b"data: split\r\rdata: next\r\r", 1);
     }
 
@@ -310,7 +335,7 @@ mod tests {
             input.push_str(
                 "event: response.failed\ndata: {\"type\":\"response.failed\",\"error\":{}}\n\n",
             );
-            for fragment in [1, 79, CHUNK] {
+            for fragment in [1, 79, MAX_RECORD] {
                 assert_eq!(roundtrip(input.as_bytes(), fragment), 5, "{kind}");
             }
         }

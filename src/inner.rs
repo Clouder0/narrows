@@ -1,8 +1,8 @@
-use crate::{CHUNK, STREAMS, ensure, invalid, io_stream, ir, relay, wire::*};
 use crate::{
-    dedup::{Base, Op},
+    dedup::{Base, MAX_LITERAL, Op},
     store::Store,
 };
+use crate::{ensure, invalid, io_stream, ir, queue::MAX_IN_FLIGHT, relay, wire::*};
 use axum::body::Body;
 use bytes::Bytes;
 use http::Request;
@@ -40,6 +40,8 @@ pub struct Inner {
 
 #[derive(Clone)]
 struct Upstream {
+    #[cfg(test)]
+    dial: Option<SocketAddr>,
     tls: TlsConnector,
     remote_write: Duration,
 }
@@ -90,6 +92,15 @@ impl Inner {
         inner.ready.store(true, Ordering::Release);
         inner
     }
+    #[cfg(test)]
+    pub(crate) fn for_vectors(dial: SocketAddr, store: Store) -> (Arc<Self>, Arc<Semaphore>) {
+        let mut inner = Self::with_store(vec!["127.0.0.1:8123".parse().unwrap()], store);
+        inner.upstream.dial = Some(dial);
+        inner.ready.store(true, Ordering::Release);
+        let uploads = inner.uploads.clone();
+        (Arc::new(inner), uploads)
+    }
+
     pub fn with_store(targets: Vec<SocketAddr>, store: Store) -> Self {
         Self {
             store,
@@ -101,13 +112,15 @@ impl Inner {
             readers: Arc::new(Semaphore::new(32)),
             allowed: targets.into_iter().collect(),
             upstream: Upstream {
+                #[cfg(test)]
+                dial: None,
                 tls: upstream_tls(RootCertStore::from_iter(
                     webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
                 )),
                 remote_write: Duration::from_secs(1),
             },
             uploads: Arc::new(Semaphore::new(32 << 20)),
-            streams: Arc::new(Semaphore::new(STREAMS)),
+            streams: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         }
     }
 }
@@ -134,7 +147,7 @@ impl Gate {
     }
 
     fn literal(&mut self, mut bytes: Bytes) -> io::Result<Bytes> {
-        ensure(!bytes.is_empty() && bytes.len() <= CHUNK && bytes.len() <= self.remaining)?;
+        ensure(!bytes.is_empty() && bytes.len() <= MAX_LITERAL && bytes.len() <= self.remaining)?;
         self.hash.update(&bytes);
         self.remaining -= bytes.len();
         if self.remaining == 0 {
@@ -439,7 +452,7 @@ impl Worker {
         };
         let abort = scopeguard::guard(self.stop.clone(), |token| token.cancel());
         let mut gate = Gate::new(&self.open);
-        let mut prefix = std::collections::VecDeque::with_capacity(CHUNK);
+        let mut prefix = std::collections::VecDeque::with_capacity(LIT_PREFIX);
         let mut failure = None;
         let mut send = |bytes: Bytes| {
             if bytes.is_empty() || self.stop.is_cancelled() {
@@ -489,15 +502,15 @@ impl Worker {
             };
             // Only the tail of a long COPY can be referenced by the next LIT.
             let mut skip = match op {
-                Op::Copy(_, n) => (n as usize).saturating_sub(CHUNK),
+                Op::Copy(_, n) => (n as usize).saturating_sub(LIT_PREFIX),
                 Op::Lit(..) => 0,
             };
             let mut emit = |b: &[u8]| -> io::Result<()> {
                 let tail = &b[skip.min(b.len())..];
                 skip = skip.saturating_sub(b.len());
-                prefix.drain(..(prefix.len() + tail.len()).saturating_sub(CHUNK));
+                prefix.drain(..(prefix.len() + tail.len()).saturating_sub(LIT_PREFIX));
                 prefix.extend(tail);
-                for chunk in b.chunks(CHUNK) {
+                for chunk in b.chunks(MAX_LITERAL) {
                     if let Err(code) = send(gate.literal(Bytes::copy_from_slice(chunk))?) {
                         failure = Some(code);
                         return Err(invalid());
@@ -633,6 +646,10 @@ async fn gpu(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let host = open.target.host();
     let socket = tokio::time::timeout_at(deadline, async {
+        #[cfg(test)]
+        if let Some(addr) = upstream.dial {
+            return TcpStream::connect(addr).await;
+        }
         match open.target.socket() {
             Some(addr) => TcpStream::connect(addr).await,
             None => TcpStream::connect((host, open.target.port())).await,
@@ -747,7 +764,7 @@ async fn forward(
                 let Ok(data) = frame.into_data() else {
                     continue;
                 };
-                for chunk in data.chunks(CHUNK) {
+                for chunk in data.chunks(MAX_RECORD) {
                     encoder.push(chunk, sse, &mut records);
                     for bytes in records.drain(..) {
                         enqueue(output, queued, Frame(EVENT, id, bytes)).await?;
@@ -937,8 +954,10 @@ mod differential {
         while let Some(Frame(tag, _, data)) = frames.next()? {
             match tag {
                 BODY => {
-                    let data =
-                        crate::upload::expand(data, &output[output.len().saturating_sub(CHUNK)..])?;
+                    let data = crate::upload::expand(
+                        data,
+                        &output[output.len().saturating_sub(LIT_PREFIX)..],
+                    )?;
                     copies += usize::from(data[0] == 1);
                     let mut bytes = match Op::decode(&data)? {
                         Op::Copy(at, len) => {
@@ -948,7 +967,7 @@ mod differential {
                         Op::Lit(..) => data.slice(1..),
                     };
                     while !bytes.is_empty() {
-                        let next = bytes.split_to(bytes.len().min(CHUNK));
+                        let next = bytes.split_to(bytes.len().min(MAX_LITERAL));
                         output.extend_from_slice(&gate.literal(next)?);
                         assert!(output.len() < open.size);
                     }
@@ -1134,7 +1153,8 @@ mod lookup {
         let suffix = &body[80000..85000];
         let expected = [&prefix[..], suffix].concat();
         let mut ctx = zstd::zstd_safe::CCtx::default();
-        ctx.ref_prefix(&prefix[prefix.len() - CHUNK..]).unwrap();
+        ctx.ref_prefix(&prefix[prefix.len() - LIT_PREFIX..])
+            .unwrap();
         let mut lit = vec![2; 256];
         let n = ctx.compress2(&mut lit[1..], suffix).unwrap();
         lit.truncate(n + 1);

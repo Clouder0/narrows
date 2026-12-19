@@ -1,0 +1,119 @@
+//! Replay the captured WAN frames through the inner one request at a time.
+//! The test dial address never appears in OPEN or the HTTP Host field.
+use super::*;
+use crate::store::Store;
+use std::sync::atomic::Ordering::Release;
+
+async fn gpu(listener: &TcpListener, expected: &[u8]) {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut socket = tokio::io::BufReader::new(socket);
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.unwrap());
+    }
+    let head = str::from_utf8(&head).unwrap().to_ascii_lowercase();
+    assert!(head.contains("\r\nhost: 127.0.0.1:8123\r\n"));
+    assert!(head.contains(&format!("\r\ncontent-length: {}\r\n", expected.len())));
+    let mut request = vec![0; expected.len()];
+    socket.read_exact(&mut request).await.unwrap();
+    assert!(request == expected);
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{SSE}",
+        SSE.len()
+    );
+    socket.write_all(reply.as_bytes()).await.unwrap();
+}
+
+pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let new_inner = || Inner::for_vectors(listener.local_addr().unwrap(), Store::for_vectors());
+    let (mut inner, mut budget) = new_inner();
+    let (tx, priority, queues) = generation::wan_queues();
+    let mut frames = Frames::default();
+    frames.push(input);
+    let hello = frames.next().unwrap().unwrap();
+    assert_eq!(&hello.bytes()[..], [1, 0, 2, 7, 1]);
+    while let Some(open) = frames.next().unwrap() {
+        assert_eq!(open.0, OPEN);
+        let id = open.1;
+        let ask = matches!(id, 2 | 4);
+        // Reuse a selected COPY after eviction, during recovery, then
+        // under memory pressure. All three errors must reach the outer.
+        if id == 7 {
+            (inner, budget) = new_inner();
+        }
+        inner.ready.store(id != 8, Release);
+        let (output, mut replies) = mpsc::channel(32);
+        let mut worker = Receiver::new(inner.clone(), output.clone(), output);
+        let _held = if id == 9 {
+            let held = budget.try_acquire_many((32 << 20) - 1).unwrap();
+            tokio::time::pause();
+            let (report, mut sample) = mpsc::channel(1);
+            let load = tokio::select! {
+                _ = worker.load_reports(report) => unreachable!(),
+                r = sample.recv() => r.unwrap(),
+            };
+            tokio::time::resume();
+            assert_eq!(
+                load.bytes().as_ref(),
+                [14, 0, 12, 0, 0, 0, 0, 1, 255, 255, 255, 0, 0, 0, 0]
+            );
+            priority.try_send(load).unwrap();
+            Some(held)
+        } else {
+            None
+        };
+        worker.receive(open).await.unwrap();
+        if !ask {
+            loop {
+                let f = frames.next().unwrap().unwrap();
+                let end = f.0 == END;
+                worker.receive(f).await.unwrap();
+                if end {
+                    break;
+                }
+            }
+        }
+        if id == 1 {
+            let cancel = frames.next().unwrap().unwrap();
+            assert_eq!(cancel.0, CANCEL);
+            worker.receive(cancel).await.unwrap();
+        }
+        loop {
+            let frame = replies.recv().await.unwrap();
+            assert_eq!(frame.1, id);
+            let tag = frame.0;
+            if tag == CLOSE {
+                let expected = match id {
+                    1 => 2, // Target outside the allowlist.
+                    8 => 3, // Recovery.
+                    9 => 1, // Upload budget exhausted.
+                    _ => 0,
+                };
+                assert_eq!(frame.2.as_ref(), [expected]);
+            }
+            match tag {
+                READY | STORED | BASE | MISS => priority.try_send(frame).unwrap(),
+                HEADERS | EVENT | CLOSE => tx.try_send(frame).unwrap(),
+                _ => panic!("unexpected worker frame {tag}"),
+            }
+            // Hold the response until STORED so the order cannot depend on disk speed.
+            if tag == STORED {
+                gpu(
+                    &listener,
+                    if id == 3 {
+                        &capture.first
+                    } else {
+                        &capture.next
+                    },
+                )
+                .await;
+            }
+            if matches!(tag, BASE | MISS | CLOSE) {
+                break;
+            }
+        }
+    }
+    drop((tx, priority));
+    downstream(queues, Compression::default(), Some(inner.store.volume))
+}

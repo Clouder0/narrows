@@ -141,7 +141,7 @@ fn sessions() {
                             }
                             let payload = upload::expand(
                                 frame.2,
-                                &data[offset.saturating_sub(crate::CHUNK)..offset],
+                                &data[offset.saturating_sub(crate::wire::LIT_PREFIX)..offset],
                             )
                             .unwrap();
                             let bytes = match Op::decode(&payload).unwrap() {

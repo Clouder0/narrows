@@ -2,12 +2,12 @@
 //! payloads are interpreted here. Every relay and WAN connection has its own
 //! stream-id namespace and compression context.
 use crate::{
-    BATCH, CHUNK, RATE, STREAMS,
+    RATE,
     carrier::{self, Compression},
     ensure,
     index::Volume,
     invalid,
-    queue::{Job, Queue, Refusal, Traffic},
+    queue::{Job, MAX_IN_FLIGHT, QUANTUM, Queue, Refusal, SMALL_UPLOAD, Traffic},
     rate::{Estimate, MIN_RATE},
     wire::*,
 };
@@ -106,7 +106,7 @@ struct Route {
 // Keep room for priority traffic inside h2 when a loss blocks the socket.
 // Excess bulk requires an empty send buffer. The guaranteed share can
 // use priority credit, one frame at a time.
-pub const SEND_WINDOW: usize = BATCH + 2 * CHUNK;
+pub const SEND_WINDOW: usize = MAX_FRAME + 2 * QUANTUM;
 
 pub struct Active {
     lane: usize,
@@ -256,7 +256,7 @@ impl State {
                 } else if self.lanes.iter().flatten().any(|l| l.full) {
                     Some(Refusal::Inner)
                 } else {
-                    (self.routes.len() >= STREAMS).then_some(Refusal::Uplink)
+                    (self.routes.len() >= MAX_IN_FLIGHT).then_some(Refusal::Uplink)
                 }
             })
     }
@@ -298,7 +298,7 @@ fn checked(
             ensure(
                 frame.1 == local
                     && matches!(frame.0, BODY | CANCEL | END)
-                    && frame.2.len() <= CHUNK,
+                    && frame.2.len() <= MAX_BODY_FRAME,
             )?;
             Ok(frame)
         })
@@ -524,7 +524,7 @@ impl Outer {
         let now = Instant::now();
         let mut cancelled = false;
         let budget = if tag == RESERVE {
-            ensure(data.len() == 13 && remaining > BATCH)?;
+            ensure(data.len() == 13 && remaining > DIRECT_UPLOAD)?;
             let ms = (&data[8..]).get_u32();
             cancelled = data[12] != 0;
             Duration::from_millis(ms.min(120000) as u64)
@@ -559,7 +559,7 @@ impl Outer {
             } else {
                 remaining + open.len()
             };
-            ensure(tag == RESERVE || size <= BATCH || remaining == 0)?;
+            ensure(tag == RESERVE || size <= DIRECT_UPLOAD || remaining == 0)?;
             if let Some(reason) = state.full(tenant, size, self.settings, now, deadline) {
                 state.refuse(session, local, reason);
                 return Ok(());
@@ -579,7 +579,7 @@ impl Outer {
             let mut job = Job {
                 lane,
                 id,
-                timing: (size <= BATCH).then(|| session.timing.clone()),
+                timing: (size <= SMALL_UPLOAD).then(|| session.timing.clone()),
                 open: Some(open),
                 stream: futures_util::stream::empty().boxed(),
                 remaining,
@@ -663,7 +663,7 @@ impl Outer {
                     lane.tx.capacity()
                 });
                 let mut buf = Vec::new();
-                let ready = capacity.map(|n| n >= CHUNK);
+                let ready = capacity.map(|n| n >= QUANTUM);
                 let bulk = capacity.map(|n| n >= SEND_WINDOW);
                 let tail = state.tail(self.settings);
                 let Some(lane) =
@@ -734,7 +734,7 @@ mod tests {
         bytes.extend_from_slice(&(if n == 0 { 100u32 } else { 2 }).to_be_bytes());
         bytes.extend_from_slice(&tenant.to_be_bytes());
         let mut frames = vec![];
-        if n as usize > BATCH {
+        if n as usize > DIRECT_UPLOAD {
             let reserve = [
                 &(n + 32).to_be_bytes()[..],
                 &tenant.to_be_bytes(),
@@ -825,7 +825,7 @@ mod tests {
             assert_eq!(state.paced(RATE), 112500);
             let now = Instant::now();
             // Even the largest batch must leave time for the next turn.
-            state.sent(BATCH + CHUNK + 16, RATE);
+            state.sent(MAX_FRAME + QUANTUM + 16, RATE);
             assert!(state.pacing.as_ref().unwrap().due - now < Duration::from_secs(1));
             assert_eq!(
                 state.full(1, 200000, outer.settings, now, now + Duration::from_secs(2)),
@@ -895,7 +895,7 @@ mod tests {
         // Reserve a 128 KiB upload with 280 ms after the 1 s safety margin.
         let deadline = Instant::now() + Duration::from_millis(280);
         let mut frames = (0..8)
-            .map(|_| Frame(BODY, 1, vec![0; CHUNK].into()))
+            .map(|_| Frame(BODY, 1, vec![0; MAX_BODY_FRAME].into()))
             .collect::<Vec<_>>();
         frames.push(Frame::control(END, 1, &[]));
         let n = frames.iter().map(Frame::len).sum::<usize>() as u32;
@@ -1286,7 +1286,7 @@ mod tests {
         }
         let start = Instant::now();
         outer
-            .upload(&relay, request(0, 2, BATCH as u32 + 1))
+            .upload(&relay, request(0, 2, DIRECT_UPLOAD as u32 + 1))
             .await
             .unwrap();
         assert_eq!(control.try_recv().unwrap().1, 2);

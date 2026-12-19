@@ -27,8 +27,6 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-const WINDOW: usize = 1 << 20;
-const MAX_SPANS: usize = 8192;
 type Key = (i64, Name);
 
 pub struct Store {
@@ -348,10 +346,10 @@ fn compact(log: &mut Log, spans: Vec<Span>, group: Option<u64>) -> io::Result<Ve
 }
 
 #[cfg(test)]
-struct Temp(std::path::PathBuf);
+pub(crate) struct Temp(pub(crate) std::path::PathBuf);
 #[cfg(test)]
 impl Temp {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::under(&std::path::PathBuf::from(
             std::env::var_os("BADJACK_TEST_DIR").unwrap_or_else(|| "/var/tmp".into()),
         ))

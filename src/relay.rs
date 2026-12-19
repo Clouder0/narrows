@@ -1,13 +1,14 @@
 //! In-process gateway relay. Only the final scatter/gather bytes participate
 //! in dedup. One mTLS connection per tunnel, across all gateway runtimes.
 use crate::{
-    BATCH, STREAMS, Tls,
-    carrier::{self, PATH, UPLOAD},
+    Tls,
+    carrier::{self, PATH, RESPONSE_BATCH, UPLOAD},
     dedup::{Base, Name, Parts, Plan, Points, read_parts},
     ensure,
     hints::{Hints, LIMIT},
     index::{Volume, now},
     invalid, ir,
+    queue::{MAX_IN_FLIGHT, UPLOAD_BLOCK},
     upload::{self, Upload},
     wire::*,
 };
@@ -300,7 +301,7 @@ impl Shared {
             snapshot: path,
             saving: Default::default(),
             live: watch::channel(None).0,
-            slots: Arc::new(Semaphore::new(STREAMS)),
+            slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             metadata: budget.metadata.clone(),
             encoded: budget.encoded.clone(),
             responses: budget.responses.clone(),
@@ -347,7 +348,7 @@ impl Shared {
                 .await
                 .map_err(|_| invalid())?;
             let driver = scopeguard::guard(tokio::spawn(driver), |d| d.abort());
-            let (control, mut rx) = mpsc::channel::<(Bytes, StreamMeter)>(STREAMS);
+            let (control, mut rx) = mpsc::channel::<(Bytes, StreamMeter)>(MAX_IN_FLIGHT);
             let body = Body::from_stream(crate::io_stream(async_stream::try_stream! {
                 yield Frame::control(HELLO,0,RELAY).bytes();
                 while let Some((bytes,meter))=rx.recv().await{
@@ -694,7 +695,7 @@ fn prepare_upload(
     open.base = plan.base;
     let source = &pending.source;
     let bound = upload::bound(open, source.len(), &plan)?;
-    if plan.base != Base::Ask && bound as usize > BATCH {
+    if plan.base != Base::Ask && bound as usize > DIRECT_UPLOAD {
         return Ok((pending, Prepared::Large(plan, bound)));
     }
     let permit = shared
@@ -745,7 +746,7 @@ fn upload_body(
         let stopped = || stop.as_ref().is_some_and(CancellationToken::is_cancelled);
         if stopped() {return}
         meter.control(upload.open.len(),upload.body.is_empty());
-        if upload.body.len()==1 && upload.open.len()+upload.body[0].bytes.len()<crate::CHUNK && !token.is_cancelled(){
+        if upload.body.len()==1 && upload.open.len()+upload.body[0].bytes.len()<UPLOAD_BLOCK && !token.is_cancelled(){
             // A typical hit fits in one DATA. Do not make the tunnel
             // wait for a second TLS record to finish that request.
             meter.block(&upload.body[0]);
@@ -973,7 +974,7 @@ fn restore(
                 break
             }
             decoder.decode(&payload,&mut buf)?;
-            if buf.len()>=BATCH||rx.is_empty(){yield Bytes::from(std::mem::take(&mut buf));}
+            if buf.len()>=RESPONSE_BATCH||rx.is_empty(){yield Bytes::from(std::mem::take(&mut buf));}
         }
     };
     reqwest::Body::wrap_stream(crate::io_stream(stream))
@@ -1295,7 +1296,11 @@ mod tests {
         );
         peer.reply(CLOSE, id, vec![FAILED]);
         pause.1.notify_one();
-        let _slots = shared.slots.acquire_many(STREAMS as u32).await.unwrap();
+        let _slots = shared
+            .slots
+            .acquire_many(MAX_IN_FLIGHT as u32)
+            .await
+            .unwrap();
         let _credit = shared.encoded.acquire_many(256 << 20).await.unwrap();
         assert_eq!(shared.metadata.available_permits(), 64 << 20);
         let _source = source.acquire().await.unwrap();
@@ -1328,7 +1333,7 @@ mod tests {
             .relay
             .shared
             .slots
-            .acquire_many(STREAMS as u32)
+            .acquire_many(MAX_IN_FLIGHT as u32)
             .await
             .unwrap();
         assert_eq!(Arc::strong_count(&hold), 1);
@@ -1373,8 +1378,8 @@ mod tests {
         let mut raw = vec![];
         for frame in frames {
             if frame.0 == BODY {
-                let data = upload::expand(frame.2, &raw[raw.len().saturating_sub(crate::CHUNK)..])
-                    .unwrap();
+                let data =
+                    upload::expand(frame.2, &raw[raw.len().saturating_sub(LIT_PREFIX)..]).unwrap();
                 assert_eq!(data[0], 0);
                 raw.extend_from_slice(&data[1..]);
             }
@@ -1451,7 +1456,7 @@ mod tests {
             .relay
             .shared
             .slots
-            .acquire_many(STREAMS as u32)
+            .acquire_many(MAX_IN_FLIGHT as u32)
             .await
             .unwrap();
         assert_eq!(
@@ -1602,7 +1607,7 @@ mod tests {
             .relay
             .shared
             .slots
-            .acquire_many(STREAMS as u32)
+            .acquire_many(MAX_IN_FLIGHT as u32)
             .await
             .unwrap();
         assert_eq!(peer.conn.next.load(Relaxed), 3);
@@ -1722,7 +1727,7 @@ mod tests {
         let slow = task.await.unwrap().unwrap();
         for seq in 0..70 {
             let mut data = vec![seq, 0];
-            data.resize(crate::CHUNK, 1);
+            data.resize(MAX_RECORD, 1);
             peer.reply(EVENT, id, data);
         }
         assert_eq!(
