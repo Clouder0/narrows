@@ -316,6 +316,7 @@ mod tests {
         let (hash, points, _) = scan(&chunks).unwrap();
         let size = bytes.len() + 511;
         let open = Open {
+            method: http::Method::POST,
             tenant: 1,
             session: None,
             target: "127.0.0.1:1".parse().unwrap(),
@@ -363,6 +364,7 @@ mod tests {
         assert_eq!(points, contiguous.1);
         assert_eq!(parts, contiguous.2);
         let open = Open {
+            method: http::Method::POST,
             tenant: 1,
             target: "127.0.0.1:1".parse().unwrap(),
             path: "/".parse().unwrap(),

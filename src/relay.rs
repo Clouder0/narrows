@@ -38,10 +38,38 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
 mod traffic;
+pub use crate::dedup::MAX_BODY;
 use traffic::{Meter, StreamMeter};
-pub use traffic::{Traffic, Uplink};
+pub use traffic::{OnFinish, Traffic, Uplink};
 
 pub use crate::target::{Destination, Target, target};
+
+/// Remove both the standard hop-by-hop fields and every field nominated
+/// by Connection, including in separate header lines.
+pub fn strip_hop_headers(headers: &mut HeaderMap) {
+    let names: Vec<_> = headers
+        .get_all("connection")
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&b| b == b','))
+        .filter_map(|name| http::HeaderName::from_bytes(name.trim_ascii()).ok())
+        .collect();
+    for name in names {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
 
 pub(crate) fn is_sse(headers: &HeaderMap) -> bool {
     headers
@@ -475,16 +503,42 @@ impl Relay {
     }
     pub async fn send_until(
         &self,
-        attempt: Attempt,
+        mut attempt: Attempt,
         hold: Arc<dyn Send + Sync>,
         deadline: Instant,
         uplink: Option<Arc<dyn Uplink>>,
     ) -> Reply {
+        attempt
+            .headers
+            .retain(|name, _| !name.as_str().starts_with("x-bj-link-"));
+        self.send_http_until(
+            http::Method::POST,
+            attempt,
+            hold,
+            deadline,
+            uplink.map(|sink| Box::new(move |t: Traffic| sink.add(t.uplink_bytes())) as OnFinish),
+        )
+        .await
+    }
+
+    /// The standalone relay also carries non-POST methods and empty bodies.
+    /// Report per-attempt traffic after the last upload producer has finished.
+    pub async fn send_http_until(
+        &self,
+        method: http::Method,
+        attempt: Attempt,
+        hold: Arc<dyn Send + Sync>,
+        deadline: Instant,
+        on_finish: Option<OnFinish>,
+    ) -> Reply {
+        if method == http::Method::CONNECT {
+            return Err(Error::Disconnected);
+        }
         let shared = self.shared.clone();
         let meter = Meter::new(
             &shared.stats,
             attempt.chunks.iter().map(Bytes::len).sum(),
-            uplink,
+            on_finish,
         );
         let conn = shared.live.borrow().clone().ok_or(Error::Disconnected)?;
         let slot = shared
@@ -501,7 +555,7 @@ impl Relay {
             let result = drive(
                 shared,
                 conn,
-                (attempt, hold),
+                (method, attempt, hold),
                 meter.clone(),
                 cancel,
                 deadline,
@@ -532,12 +586,22 @@ impl AsRef<[u8]> for Retained {
 }
 
 fn prepare(
+    method: http::Method,
     mut a: Attempt,
     size: usize,
     hold: Arc<dyn Send + Sync>,
     shared: &Shared,
 ) -> Result<Pending, Error> {
-    let (hash, points, parts) = upload::scan(&a.chunks)?;
+    let (hash, points, parts) = if size == 0 {
+        a.chunks = vec![Bytes::new()];
+        (
+            *blake3::hash(b"").as_bytes(),
+            Points::default(),
+            Parts::default(),
+        )
+    } else {
+        upload::scan(&a.chunks)?
+    };
     a.headers.retain(|name, _| {
         !matches!(
             name.as_str(),
@@ -548,9 +612,10 @@ fn prepare(
                 | "connection"
                 | "upgrade"
                 | "te"
-        ) && !name.as_str().starts_with("x-bj-link-")
+        )
     });
     let open = Open {
+        method,
         tenant: a.tenant,
         session: a.session,
         target: a.target,
@@ -709,7 +774,7 @@ fn upload_body(
 async fn drive(
     shared: Arc<Shared>,
     conn: Arc<Connection>,
-    (attempt, hold): (Attempt, Arc<dyn Send + Sync>),
+    (method, attempt, hold): (http::Method, Attempt, Arc<dyn Send + Sync>),
     meter: Arc<Meter>,
     cancel: CancellationToken,
     deadline: Instant,
@@ -717,9 +782,10 @@ async fn drive(
 ) -> Result<(), Error> {
     let state = shared.clone();
     let size = meter.size;
-    let mut pending = tokio::task::spawn_blocking(move || prepare(attempt, size, hold, &state))
-        .await
-        .map_err(|_| invalid())??;
+    let mut pending =
+        tokio::task::spawn_blocking(move || prepare(method, attempt, size, hold, &state))
+            .await
+            .map_err(|_| invalid())??;
     let volume = shared.hints.lock().unwrap().volume;
     let mut choice = Choice::Local;
     loop {
@@ -1072,6 +1138,91 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn colliding_part_misses_once_and_the_repaired_hint_copies() {
+        use crate::inner::{Inner, Receiver};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let (seen, mut requests) = mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(move |body: Bytes| async move {
+            seen.send(body).unwrap();
+            "ok"
+        });
+        tokio::spawn(axum::serve(listener, app).into_future());
+        let (tx, mut replies) = mpsc::channel(16);
+        let mut inner = Receiver::new(Arc::new(Inner::new(vec![target])), tx.clone(), tx);
+        let mut peer = Peer::new().await;
+        peer.data = Bytes::from(format!(r#"["{}"]"#, "a".repeat(12000)));
+        let tenant = 12;
+        let old = *blake3::hash(&peer.data).as_bytes();
+        for turn in 0..3 {
+            if turn == 1 {
+                let mut changed = peer.data.to_vec();
+                changed[9000] = b'b';
+                peer.data = changed.into();
+                // Only falsify the cached fingerprint of the large JSON string.
+                // Leave the whole digest, common 4 KiB prefix and store intact.
+                let new = crate::fingerprint(&peer.data).unwrap();
+                let mut hints = peer.relay.shared.hints.lock().unwrap();
+                let entry = hints.index.entries.get_mut(&(tenant, old)).unwrap();
+                let part = &mut Arc::make_mut(&mut entry.value)[1];
+                assert_eq!(part.len, new[1].len);
+                assert_ne!(part.hash, new[1].hash);
+                part.hash = new[1].hash;
+            }
+            let before = peer.relay.stats().traffic();
+            let task = peer.attempt(tenant, Arc::new(()));
+            let mut missed = false;
+            loop {
+                // Bridge actual relay frames into the real inner and HTTP gate.
+                let (id, mut open, body) = peer.next().await;
+                assert_eq!(
+                    matches!(open.base, Base::Named { .. }),
+                    turn != 0 && !missed
+                );
+                open.target = target.into();
+                inner
+                    .receive(Frame(OPEN, id, open.encode().unwrap()))
+                    .await
+                    .unwrap();
+                for frame in body {
+                    inner.receive(frame).await.unwrap();
+                }
+                let terminal = loop {
+                    let Frame(tag, stream, data) = timeout(Duration::from_secs(5), replies.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(stream, id);
+                    peer.reply(tag, id, data);
+                    if matches!(tag, MISS | CLOSE) {
+                        break tag;
+                    }
+                };
+                if terminal == CLOSE {
+                    break;
+                }
+                assert_eq!(turn, 1);
+                assert!(!missed && requests.try_recv().is_err());
+                missed = true;
+            }
+            assert_eq!(missed, turn == 1);
+            assert_eq!(task.await.unwrap().unwrap().bytes().await.unwrap(), "ok");
+            assert_eq!(requests.recv().await.unwrap(), peer.data);
+            assert!(requests.try_recv().is_err());
+            let after = peer.relay.stats().traffic();
+            assert_eq!(after.copy_bytes > before.copy_bytes, turn != 0);
+            assert_eq!(after.resend_bytes > before.resend_bytes, turn == 1);
+            assert_eq!(
+                after.raw_lit_bytes - before.raw_lit_bytes,
+                if turn == 2 { 0 } else { peer.data.len() as u64 }
+            );
+        }
+        assert_eq!(peer.relay.stats().misses.load(Relaxed), 1);
+        assert_eq!(peer.relay.stats().hits.load(Relaxed), 1);
+    }
+
     fn open_bytes(id: u64, open: &Open) -> u64 {
         let data = [&[0; 8][..], &open.encode().unwrap()].concat();
         Frame(OPEN, id, data.into()).bytes().len() as u64
@@ -1380,6 +1531,7 @@ mod tests {
         let data = Bytes::from(raw);
         let (hash, points, _) = upload::scan(std::slice::from_ref(&data)).unwrap();
         let open = Open {
+            method: http::Method::POST,
             tenant: 1,
             session: None,
             target: "127.0.0.1:1".parse().unwrap(),

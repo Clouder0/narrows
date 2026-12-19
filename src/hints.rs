@@ -201,6 +201,7 @@ mod tests {
         let candidate = cache.index.best(42, &points, now());
         let mut plan = Plan::choose(hash, &parts, candidate, false);
         let mut open = Open {
+            method: http::Method::POST,
             tenant: 42,
             session: Some(1),
             target: "127.0.0.1:1".parse().unwrap(),

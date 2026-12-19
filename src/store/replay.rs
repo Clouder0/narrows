@@ -61,6 +61,7 @@ impl Conversation {
         body[size - 2..].copy_from_slice(b"\"]");
         let (hash, points) = digest_body(&body);
         let open = Open {
+            method: http::Method::POST,
             tenant,
             session: None,
             target: "127.0.0.1:1".parse().unwrap(),
@@ -286,6 +287,7 @@ fn lifecycle() {
         let mut bytes = vec![0; len - 142];
         bytes.truncate(bytes.len() - point_count(bytes.len()) * 8);
         let mut open = Open {
+            method: http::Method::POST,
             tenant: 1,
             session: None,
             target: "127.0.0.1:1".parse().unwrap(),

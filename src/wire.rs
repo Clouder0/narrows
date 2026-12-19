@@ -212,6 +212,7 @@ pub fn read_response(input: &[u8]) -> io::Result<(http::StatusCode, HeaderMap)> 
 
 #[derive(Clone)]
 pub struct Open {
+    pub method: http::Method,
     pub tenant: i64,
     pub session: Option<u64>,
     pub target: Target,
@@ -231,7 +232,7 @@ impl Open {
             buf.extend_from_slice(&s.to_be_bytes());
         }
         put(self.target.to_string().as_bytes(), &mut buf);
-        put(b"POST", &mut buf);
+        put(self.method.as_str().as_bytes(), &mut buf);
         put(self.path.as_str().as_bytes(), &mut buf);
         varint(self.size as u64, &mut buf);
         buf.extend_from_slice(&self.hash);
@@ -268,11 +269,12 @@ impl Open {
             .map_err(|_| invalid())?
             .parse()
             .map_err(|_| invalid())?;
-        ensure(take(&mut input)? == b"POST")?;
+        let method = http::Method::from_bytes(take(&mut input)?).map_err(|_| invalid())?;
+        ensure(method != http::Method::CONNECT)?;
         let path = http::uri::PathAndQuery::try_from(take(&mut input)?).map_err(|_| invalid())?;
         ensure(path.as_str().starts_with('/'))?;
         let size = number(&mut input)?.ok_or_else(invalid)? as usize;
-        ensure(input.len() >= 33 && size > 0)?;
+        ensure(input.len() >= 33)?;
         let mut hash = [0; 32];
         input.copy_to_slice(&mut hash);
         let base = match input.get_u8() {
@@ -291,6 +293,7 @@ impl Open {
             }
             _ => return Err(invalid()),
         };
+        ensure(size != 0 || (base == Base::None && hash == *blake3::hash(b"").as_bytes()))?;
         let count = number(&mut input)?.ok_or_else(invalid)? as usize;
         ensure(size <= MAX_BODY && count == point_count(size) && input.len() >= count * 8)?;
         let points: Points = (0..count).map(|_| input.get_u64_le()).collect();
@@ -302,6 +305,7 @@ impl Open {
             value.set_sensitive(true);
         }
         Ok(Self {
+            method,
             tenant,
             session,
             target,
@@ -343,8 +347,9 @@ pub fn dump(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn missing_digest_or_empty_body_is_not_an_open() {
+    fn empty_body_requires_its_digest_and_no_base() {
         let mut open = Open {
+            method: http::Method::POST,
             tenant: 1,
             session: None,
             target: "127.0.0.1:1".parse().unwrap(),
@@ -360,7 +365,14 @@ mod tests {
         // Digest, base tag and checkpoint count are the last 34 bytes.
         assert!(Open::decode(&bytes[..bytes.len() - 34]).is_err());
         open.size = 0;
+        assert!(Open::decode(&open.encode().unwrap()).is_err());
         open.hash = *blake3::hash(b"").as_bytes();
+        open.method = http::Method::GET;
+        assert_eq!(
+            Open::decode(&open.encode().unwrap()).unwrap().method,
+            http::Method::GET
+        );
+        open.base = Base::Ask;
         assert!(Open::decode(&open.encode().unwrap()).is_err());
     }
     #[test]

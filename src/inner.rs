@@ -85,7 +85,7 @@ impl Inner {
     }
 
     #[cfg(test)]
-    fn new(targets: Vec<SocketAddr>) -> Self {
+    pub(crate) fn new(targets: Vec<SocketAddr>) -> Self {
         let inner = Self::with_store(targets, Store::default());
         inner.ready.store(true, Ordering::Release);
         inner
@@ -391,13 +391,26 @@ impl Worker {
         if self.open.base == Base::Ask {
             return suggest();
         }
-        let mut write = match self.inner.store.begin(&self.open) {
-            Err(_) => return miss(),
-            Ok(None) if matches!(self.open.base, Base::Named { selected: true, .. }) => {
+        // An empty request has no final byte to withhold. Verify END before
+        // even starting HTTP, and never put an empty entry in the store.
+        let write = if self.open.size == 0 {
+            if !self
+                .rx
+                .blocking_recv()
+                .is_some_and(|p| p.end && p.data.is_empty())
+            {
                 return miss();
             }
-            Ok(None) => return suggest(),
-            Ok(Some(write)) => write,
+            None
+        } else {
+            match self.inner.store.begin(&self.open) {
+                Err(_) => return miss(),
+                Ok(None) if matches!(self.open.base, Base::Named { selected: true, .. }) => {
+                    return miss();
+                }
+                Ok(None) => return suggest(),
+                Ok(Some(write)) => Some(write),
+            }
         };
         let (tx, rx) = mpsc::channel(16);
         let (stop, output, open, id) = (
@@ -417,6 +430,13 @@ impl Worker {
                 done=gpu(open,id,rx,&output,&queued,upstream,connected)=>Some(done),
             }
         });
+        let Some(mut write) = write else {
+            drop(tx);
+            let _ = self
+                .control
+                .blocking_send(Frame::control(READY, self.id, &[]));
+            return ResultFrame::Gpu(task);
+        };
         let abort = scopeguard::guard(self.stop.clone(), |token| token.cancel());
         let mut gate = Gate::new(&self.open);
         let mut prefix = std::collections::VecDeque::with_capacity(CHUNK);
@@ -650,24 +670,44 @@ async fn http1(
         .handshake(TokioIo::new(socket))
         .await
         .map_err(|_| invalid())?;
-    let mut request = Request::post(open.path.as_str())
-        .body(Body::from_stream(io_stream(async_stream::try_stream! {
+    let body = if open.size == 0 {
+        Body::empty()
+    } else {
+        Body::from_stream(io_stream(async_stream::try_stream! {
             let mut left=open.size;
             while let Some(bytes)=rx.recv().await{
                 left-=bytes.len();
                 yield bytes;
             }
             ensure(left==0)?;
-        })))
+        }))
+    };
+    let mut request = Request::builder()
+        .method(open.method)
+        .uri(open.path.as_str())
+        .body(body)
         .map_err(|_| invalid())?;
     *request.headers_mut() = open.headers;
     request.headers_mut().insert(
         "host",
         open.target.authority().parse().map_err(|_| invalid())?,
     );
-    request
-        .headers_mut()
-        .insert("content-length", open.size.into());
+    if open.size == 0
+        && matches!(
+            *request.method(),
+            http::Method::GET
+                | http::Method::HEAD
+                | http::Method::DELETE
+                | http::Method::OPTIONS
+                | http::Method::TRACE
+        )
+    {
+        request.headers_mut().remove("content-length");
+    } else {
+        request
+            .headers_mut()
+            .insert("content-length", open.size.into());
+    }
     // Poll the driver and its single consumer together. A completed driver
     // may still have queued response bytes or a body error to deliver.
     let response = async {
@@ -689,9 +729,7 @@ async fn forward(
     queued: &Arc<Semaphore>,
 ) -> io::Result<()> {
     let (mut parts, mut body) = reply.into_parts();
-    for name in ["transfer-encoding", "connection", "keep-alive", "upgrade"] {
-        parts.headers.remove(name);
-    }
+    relay::strip_hop_headers(&mut parts.headers);
     let sse = parts.status.is_success() && relay::is_sse(&parts.headers);
     enqueue(
         output,
@@ -799,6 +837,7 @@ mod cancellation {
         let (control, mut replies) = mpsc::channel(8);
         let mut receiver = Receiver::new(inner, tx, control);
         let open = Open {
+            method: http::Method::POST,
             tenant: 12,
             session: None,
             target: target.into(),
@@ -831,6 +870,7 @@ mod cancellation {
         let (control, mut replies) = mpsc::channel(8);
         let mut receiver = Receiver::new(inner, tx, control);
         let open = Open {
+            method: http::Method::POST,
             tenant: 12,
             session: None,
             target: target.into(),
@@ -976,6 +1016,7 @@ mod differential {
                 plan = Plan::choose(hash, &parts, candidate, true);
             }
             let open = Open {
+                method: http::Method::POST,
                 tenant,
                 session: None,
                 target: "127.0.0.1:1".parse().unwrap(),
@@ -1035,7 +1076,7 @@ mod differential {
             let old_parts=crate::fingerprint(&base).unwrap();
             let plan=Plan::choose(hash,&parts,Some((*blake3::hash(&base).as_bytes(),old_parts)),false);
             prop_assert!(plan.lit<body.len()-17000);
-            let open=Open{tenant:1,session:None,target:"127.0.0.1:1".parse().unwrap(),path:"/".parse().unwrap(),headers:Default::default(),hash,size:body.len(),points,base:plan.base};
+            let open=Open{method:http::Method::POST,tenant:1,session:None,target:"127.0.0.1:1".parse().unwrap(),path:"/".parse().unwrap(),headers:Default::default(),hash,size:body.len(),points,base:plan.base};
             let upload=Upload::encode(1,&open,&[body.slice(..13),body.slice(13..)],plan).unwrap();
             let mut buf=Frame(OPEN,1,open.encode().unwrap()).bytes().to_vec();
             for block in upload.body {buf.extend_from_slice(&block.bytes);}
@@ -1071,6 +1112,7 @@ mod lookup {
         blake3::Hasher::new().finalize_xof().fill(&mut body);
         let (hash, points) = digest_body(&body);
         let mut open = Open {
+            method: http::Method::POST,
             tenant: 1,
             session: Some(9),
             target: target.into(),
@@ -1147,6 +1189,7 @@ mod lookup {
         let body = vec![42; 90000];
         let (hash, points) = digest_body(&body);
         let mut open = Open {
+            method: http::Method::POST,
             tenant: 1,
             session: Some(9),
             target: target.into(),

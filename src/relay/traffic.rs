@@ -41,20 +41,22 @@ impl Stats {
     }
 }
 
+pub type OnFinish = Box<dyn FnOnce(Traffic) + Send + Sync>;
+
 // The h2 body and the cancellation channel can outlive drive(). Publish
 // once, after the last producer has yielded or dropped its pending bytes.
 pub(super) struct Meter {
     pub size: usize,
     totals: Arc<Mutex<Traffic>>,
-    uplink: Option<Arc<dyn Uplink>>,
+    on_finish: Option<OnFinish>,
     attempt: Mutex<Traffic>,
 }
 
 impl Meter {
-    pub fn new(stats: &Stats, size: usize, uplink: Option<Arc<dyn Uplink>>) -> Arc<Self> {
+    pub fn new(stats: &Stats, size: usize, on_finish: Option<OnFinish>) -> Arc<Self> {
         Arc::new(Self {
             size,
-            uplink,
+            on_finish,
             totals: stats.traffic.clone(),
             attempt: Mutex::default(),
         })
@@ -79,12 +81,14 @@ impl Meter {
 impl Drop for Meter {
     fn drop(&mut self) {
         let t = self.attempt.get_mut().unwrap();
-        if let Some(uplink) = &self.uplink {
-            uplink.add(t.uplink_bytes());
+        t.attempts = 1;
+        t.request_bytes = self.size as u64;
+        if let Some(report) = self.on_finish.take() {
+            report(*t);
         }
         let mut sum = self.totals.lock().unwrap();
-        sum.attempts += 1;
-        sum.request_bytes += self.size as u64;
+        sum.attempts += t.attempts;
+        sum.request_bytes += t.request_bytes;
         sum.raw_lit_bytes += t.raw_lit_bytes;
         sum.lit_bytes += t.lit_bytes;
         sum.copy_bytes += t.copy_bytes;

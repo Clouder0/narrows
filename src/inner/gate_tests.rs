@@ -197,6 +197,7 @@ async fn wrong_name_or_untrusted_ca_fails_before_http() {
             inner.upstream.tls = tls;
         }
         let mut open = Open {
+            method: http::Method::POST,
             tenant: 1,
             session: None,
             target: format!("https://localhost:{port}").parse().unwrap(),
@@ -237,6 +238,7 @@ async fn exercise(case: Case, https: bool) {
     let n = body.len();
     let (hash, points) = digest_body(&body);
     let mut open = Open {
+        method: http::Method::POST,
         tenant: 2,
         session: None,
         target: target.into(),
@@ -394,6 +396,7 @@ async fn recovering_and_busy_readers_refuse_immediately() {
     let (control, mut replies) = mpsc::channel(8);
     let mut receiver = Receiver::new(inner.clone(), tx, control);
     let open = Open {
+        method: http::Method::POST,
         tenant: 2,
         session: None,
         target: target.into(),
@@ -441,6 +444,7 @@ async fn failed_append_still_delivers_and_does_not_retire_the_base() {
     let body = format!(r#"{{"field":"{}"}}"#, "x".repeat(5000)).into_bytes();
     let (hash, points) = digest_body(&body);
     let mut open = Open {
+        method: http::Method::POST,
         tenant: 2,
         session: None,
         target: target.into(),
@@ -551,6 +555,7 @@ async fn writer_stalls_use_the_connected_address_or_tls_and_the_configured_limit
 async fn plain_http_reports_connection_and_local_budget() {
     let (addr, mut requests) = upstream().await;
     let open = Open {
+        method: http::Method::POST,
         tenant: 1,
         session: None,
         target: format!("http://localhost:{}", addr.port()).parse().unwrap(),
@@ -611,6 +616,7 @@ async fn json_and_http_errors_are_literal_even_with_template_fields() {
             server.write_all(reply.as_bytes()).await.unwrap();
         };
         let open = Open {
+            method: http::Method::POST,
             tenant: 1,
             session: None,
             target: "127.0.0.1:1".parse().unwrap(),

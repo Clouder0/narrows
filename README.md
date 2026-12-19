@@ -3,3 +3,17 @@
 Narrows carries LLM API requests and streaming responses over bandwidth-limited links. A Rust relay library, an outer server and an inner server work together to reuse repeated request data and compress SSE responses while preserving the original bytes.
 
 Docs coming.
+
+## Run a relay
+
+Start `origin-outer` and `origin-inner` from this checkout. See their `--help` for mTLS and store arguments.
+Use a matching inner for non-POST methods and empty bodies. Older inners only accept nonempty POST requests.
+Copy [examples/relay.toml](examples/relay.toml) and set your outer address, client identity and routes.
+
+```sh
+cargo run --release --bin narrows -- relay --config relay.toml
+```
+
+The listener accepts HTTP/1.1 and cleartext HTTP/2 with prior knowledge.
+The relay forwards credentials and streams upstream responses unchanged. A full or disconnected link returns 503 with Retry-After.
+WebSocket upgrades receive 426. Codex CLI 0.179.0 then switches to HTTP immediately.

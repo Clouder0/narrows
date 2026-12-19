@@ -86,6 +86,7 @@ fn sessions() {
         scan_time += start.elapsed();
         assert!(name == *blake3::hash(&data).as_bytes());
         let mut open = Open {
+            method: http::Method::POST,
             tenant: 1,
             session: None,
             target: "127.0.0.1:1".parse().unwrap(),

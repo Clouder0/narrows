@@ -897,6 +897,7 @@ mod tests {
             async move { dispatch(&mut receiver, &mut socket, &state, drain).await }
         });
         let open = Open {
+            method: http::Method::POST,
             tenant: 1,
             session: None,
             target: target.into(),

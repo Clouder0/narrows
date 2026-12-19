@@ -5,6 +5,7 @@ use std::{fs, os::unix::fs::FileExt};
 fn open(tenant: i64, body: &[u8]) -> Open {
     let (hash, points) = digest_body(body);
     Open {
+        method: http::Method::POST,
         tenant,
         session: None,
         target: "127.0.0.1:1".parse().unwrap(),
@@ -413,6 +414,7 @@ fn hundred_mib_literal_and_copy_stay_windowed() {
     let (hash, points) =
         crate::upload::digest(std::iter::repeat_n(block.as_slice(), 100), None).unwrap();
     let mut o = Open {
+        method: http::Method::POST,
         tenant: 9,
         session: None,
         target: "127.0.0.1:1".parse().unwrap(),
