@@ -14,3 +14,8 @@ vectors-tuned:
 
 vectors-update:
     NARROWS_UPDATE_VECTORS=1 cargo test --locked --lib vectors
+
+[positional-arguments]
+bench scenario='quick' *options:
+    cargo build --locked --release --bins
+    python3 -B bench/run.py "$@"

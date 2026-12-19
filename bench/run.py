@@ -1,0 +1,380 @@
+"""Reproducible Narrows benchmark. Run via just bench."""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import math
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from compression import zstd
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from datetime import UTC, datetime
+from http.client import HTTPConnection
+from itertools import chain
+from pathlib import Path
+
+import machine
+from corpus import SHAPES, TOKENS, session
+from machine import HOST, LOCK
+from stack import HERE, manifest, running
+from wire import measure, require
+
+
+def now():
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def call(port, case):
+    conn = HTTPConnection(HOST, port, timeout=20)
+    headers = {
+        "Host": HOST,
+        "Connection": "close",
+        "Content-Type": "application/json",
+        "x-tenant": "test",
+        "x-session": case.session,
+        "x-bench": case.key,
+    }
+    try:
+        start = time.monotonic()
+        conn.request("POST", case.path, case.body, headers)
+        response = conn.getresponse()
+        require(
+            response.status == 200 and response.getheader("Content-Type") == "text/event-stream",
+            f"{case.key}: HTTP {response.status}",
+        )
+        first = response.read(1)
+        head = time.monotonic()
+        data = response.read()
+        end = time.monotonic()
+        require(first + data == b"".join(case.bursts), f"{case.key}: wrong response")
+        return start, head - start, end - start, end
+    finally:
+        conn.close()
+
+
+async def drive(ports, sessions, rpm, replay=None):
+    # Fixed offer times. A dependent turn must wait for its own predecessor.
+    epoch = time.monotonic()
+    if replay:
+        first = min(call[0] for calls in replay for call in calls)
+
+    async def stream(index, cases):
+        relay = index % len(ports)
+        samples = []
+        for i, case in enumerate(cases):
+            due = epoch + (i * len(sessions) + index) * 60 / (rpm * len(ports))
+            if replay:
+                due = epoch + (replay[index][i][0] - first)
+            await asyncio.sleep(max(0, due - time.monotonic()))
+            samples.append(await asyncio.to_thread(call, ports[relay], case))
+        return samples
+
+    async with asyncio.TaskGroup() as group:
+        jobs = [group.create_task(stream(j, cases)) for j, cases in enumerate(sessions)]
+    return [task.result() for task in jobs]
+
+
+def quantiles(data):
+    data = sorted(data)
+    return [round(1000 * data[math.ceil(p * len(data)) - 1], 3) for p in (0.5, 0.99)]
+
+
+def timing(samples, direct, roles, logs, size):
+    calls = list(chain.from_iterable(samples))
+    baseline = list(chain.from_iterable(direct))
+    count = len(logs)
+
+    def duration(batch):
+        return max(s[3] for s in batch) - min(s[0] for s in batch)
+
+    elapsed = duration(calls)
+    relays = []
+    for i, log in enumerate(logs):
+        batch = list(chain.from_iterable(samples[i::count]))
+        relays.append(
+            dict(rpm=60 * len(batch) / duration(batch), hit_rate=log["hits"] / len(batch))
+        )
+    offsets = [b[0] - a[0] for a, b in zip(calls, baseline, strict=True)]
+    skew = quantiles(abs(x - offsets[0]) for x in offsets)
+    result = dict(
+        replay_start_skew_ms=skew,
+        elapsed_s=elapsed,
+        rpm=60 * len(calls) / elapsed,
+        relays=relays,
+        roles=roles,
+        rebuild_MiB_s=size / 2**20 / elapsed,
+    )
+    for i, name in ((1, "first"), (2, "end")):
+        result[name + "_direct_ms"] = quantiles(b[i] for b in baseline)
+        result[name + "_path_ms"] = quantiles(a[i] for a in calls)
+        result[name + "_added_ms"] = quantiles(
+            a[i] - b[i] for a, b in zip(calls, baseline, strict=True)
+        )
+    return result
+
+
+async def timed(stack, sessions, rpm):
+    n = sum(map(len, sessions))
+    size = sum(len(c.body) for c in chain.from_iterable(sessions))
+    samples = []
+    monitor = asyncio.create_task(machine.monitor(stack.pids, samples))
+    start = {r: machine.cpu_time(pid) for r, pid in stack.pids.items()}
+    try:
+        path = await drive(stack.relays, sessions, rpm)
+    finally:
+        monitor.cancel()
+        with suppress(asyncio.CancelledError):
+            await monitor
+    roles = machine.resources(stack.pids, start, samples, n, stack.count)
+    logs = await stack.logs(n)
+    disk, touches = machine.journal(stack.store, n)
+    # Match the actual call schedule, including backpressure on long turns.
+    direct = await drive([stack.upstream] * stack.count, sessions, rpm, path)
+    run = timing(path, direct, roles, logs, size)
+    run.update(data_version_bytes=disk, touch_bytes=touches, live_disk_B_req=(disk + touches) / n)
+    return run, logs
+
+
+async def capture(stack, sessions, rpm, plan):
+    cases = {c.key: c for c in chain.from_iterable(sessions)}
+    n = len(cases)
+    # A competing write between two DATA records changes the seek count,
+    # which can move compaction by a whole turn. Serialize the counter
+    # pass, preserving offer order, session placement and exact bytes.
+    epoch = time.monotonic()
+    for turn, batch in enumerate(zip(*sessions, strict=True)):
+        for index, case in enumerate(batch):
+            due = epoch + (turn * len(sessions) + index) * 60 / (rpm * stack.count)
+            await asyncio.sleep(max(0, due - time.monotonic()))
+            await asyncio.to_thread(call, stack.relays[index % stack.count], case)
+    logs = await stack.logs(n)
+    disk, _ = machine.journal(stack.store, n)
+    require(
+        len(stack.taps["edge"]) == stack.count and len(stack.taps["wan"]) == 2, "link reconnected"
+    )
+    stable, live = {}, {}
+    for leg, streams in stack.taps.items():
+        stable[leg], live[leg] = measure(streams, stack.baseline[leg], cases, leg == "edge")
+    for metric in ("hits", "up_bytes", "full_resends"):
+        require(
+            stable["edge"][metric] == sum(r[metric] for r in logs), f"relay log mismatch: {metric}"
+        )
+    for metric in ("hits", "full_resends", "base", "miss", "delta_tokens"):
+        require(stable["edge"][metric] == stable["wan"][metric], f"hop mismatch: {metric}")
+    stable.update(
+        logs=logs,
+        disk_bytes=disk,
+        disk_B_req=disk / n,
+        requests=n,
+        request_bytes=sum(len(c.body) for c in cases.values()),
+        tokens=n * TOKENS,
+        plan_sha256=hashlib.sha256(plan.read_bytes()).hexdigest(),
+    )
+    return stable, live
+
+
+async def run_case(args, root, cores, bins, count, shaping, shapes, rpm):
+    sessions = [
+        list(session(args.seed, i, shape, matched=args.scenario == "protocols"))
+        for shape in shapes
+        for i in range(count)
+    ]
+    plan = manifest(root, chain.from_iterable(sessions))
+    rounds = 3 if args.scenario == "quick" else 1
+    results = {
+        name: dict(variant=name, shapes=shapes, relays=count, target_rpm_each=rpm, rounds=[])
+        for name in bins
+    }
+    totals = {name: [] for name in bins}
+    for i in range(rounds + 1):
+        for name, path in bins.items():
+            result = results[name]
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                async with running(
+                    plan, Path(tmp), cores, path, count, shaping, i == rounds
+                ) as stack:
+                    if i < rounds:
+                        run, values = await timed(stack, sessions, rpm)
+                        result["rounds"].append(run)
+                        totals[name].append(values)
+                    else:
+                        stable, live = await capture(stack, sessions, rpm, plan)
+                        require(
+                            all(logs == stable["logs"] for logs in totals[name]),
+                            f"timed and captured relay logs differ for {name}: {totals[name]}, capture={stable}",
+                        )
+                        result.update(counters=stable, live_down_B_tok=live)
+    return list(results.values())
+
+
+def command(*cmd):
+    return subprocess.check_output(cmd, text=True).strip()
+
+
+async def bench(args, cores, cpus, bins, shaping):
+    # One blocking HTTP client per session plus the CPU sampler, even
+    # when the driver is pinned to one logical CPU.
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=16))
+    facts = dict(
+        utc=now(),
+        scenario=args.scenario,
+        counter_replay="serial",
+        seed=args.seed,
+        git=command("git", "rev-parse", "HEAD"),
+        kernel=platform.release(),
+        cpu=next(
+            line.split(":")[1].strip()
+            for line in Path("/proc/cpuinfo").read_text().splitlines()
+            if line.startswith("model name")
+        ),
+        ram_KiB=int(Path("/proc/meminfo").read_text().split()[1]),
+        python=platform.python_version(),
+        zstd=zstd.zstd_version,
+        binaries={
+            v: {
+                b: hashlib.sha256((path / b).read_bytes()).hexdigest()
+                for b in ("origin-outer", "origin-inner", "narrows")
+            }
+            for v, path in bins.items()
+        },
+        cores=cores,
+        shaping=shaping,
+        busy_cpus=cpus,
+        busy=[],
+        cases=[],
+    )
+    if LOCK.exists():
+        lock = await asyncio.to_thread(
+            subprocess.run, [LOCK, "status"], capture_output=True, text=True, check=False
+        )
+        require(lock.returncode == 1 and "held by" in lock.stdout, "missing load lock")
+        facts["lock"] = lock.stdout.strip()
+
+    configs = [(1, list(SHAPES), 2400)]
+    if args.scenario == "scale":
+        configs = [(count, list(SHAPES), 3600) for count in (1, 2, 4)]
+    if args.scenario == "protocols":
+        configs = [(1, [shape], 1800) for shape in ("chat", "cc", "codex")]
+    if args.scenario == "link":
+        configs = [(1, list(SHAPES), 300)]
+    done = threading.Event()
+    sampler = asyncio.create_task(asyncio.to_thread(machine.sample, cpus, facts["busy"], done))
+    await asyncio.sleep(0)
+    try:
+        for count, shapes, rate in configs:
+            print(
+                f"{count} relay(s), {shapes}, target {args.rpm or rate} RPM each",
+                file=sys.stderr,
+                flush=True,
+            )
+            with tempfile.TemporaryDirectory(dir=args.scratch) as root:
+                data = await run_case(
+                    args, Path(root), cores, bins, count, shaping, shapes, args.rpm or rate
+                )
+                facts["cases"].extend(data)
+    finally:
+        done.set()
+        await sampler
+    if args.baseline:
+        a, b = facts["cases"]
+        facts["equal_counters"] = a["counters"] == b["counters"]
+    facts["end_utc"] = now()
+    return facts
+
+
+def summary(facts):
+    if "equal_counters" in facts:
+        print("A/B equal counters", facts["equal_counters"])
+    print(
+        "variant shape relays RPM/relay hits%  ↑B/req(edge WAN) ↓IR B/tok(edge WAN) ↓plain(edge WAN) disk B/req BASE MISS resend"
+    )
+    for result in facts["cases"]:
+        counters = result["counters"]
+        e, w = counters["edge"], counters["wan"]
+        names = {"cc": "Messages", "codex": "Responses", "chat": "Chat"}
+        label = names[result["shapes"][0]] if len(result["shapes"]) == 1 else "mix"
+        relays = result["rounds"][0]["relays"]
+        print(
+            result["variant"],
+            label,
+            len(relays),
+            "/".join(f"{r['rpm']:.0f}" for r in relays),
+            "/".join(f"{r['hit_rate']:.1%}" for r in relays),
+            f"{e['up_B_req']:.1f} {w['up_B_req']:.1f}  {e['ir_B_tok']:.3f} {w['ir_B_tok']:.3f}  {e['plain_B_tok']:.3f} {w['plain_B_tok']:.3f}  {counters['disk_B_req']:.1f} {e['base']} {e['miss']} {e['full_resends']}",
+        )
+        down = result["live_down_B_tok"]
+        print(f"  live down B/token edge {down['edge']:.3f} WAN {down['wan']:.3f}")
+        for run in result["rounds"]:
+            print(
+                f"  added first/end ms p50,p99 {run['first_added_ms']} {run['end_added_ms']}  RPM {run['rpm']:.1f}  rebuild MiB/s {run['rebuild_MiB_s']:.1f}  live disk B/req {run['live_disk_B_req']:.1f}"
+            )
+            print(
+                "  CPU s/1k, RSS avg/peak MiB",
+                " ".join(
+                    f"{role} {v['cpu_s_1k']:.3f},{v['rss_mean_MiB']:.1f}/{v['rss_peak_MiB']:.1f}"
+                    for role, v in run["roles"].items()
+                ),
+            )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scenario", choices=["quick", "scale", "protocols", "link"])
+    parser.add_argument(
+        "--baseline", type=Path, help="quick only, directory with compatible release binaries"
+    )
+    parser.add_argument("--seed", type=int, default=335)
+    parser.add_argument("--rpm", type=int)
+    parser.add_argument(
+        "--cores",
+        action="append",
+        default=[],
+        metavar="ROLE=LIST",
+        help="driver, upstream, outer, inner or relay0..3",
+    )
+    args = parser.parse_args()
+    require(args.rpm is None or args.rpm > 0, "invalid RPM")
+    if LOCK.exists():
+        sys.path.insert(0, str(LOCK.parent))
+        import load_lock
+
+        if not load_lock.inherited():
+            os.execv(
+                LOCK, [str(LOCK), "run", "narrows-bench", "--", sys.executable, "-B", *sys.argv]
+            )
+    args.scratch = machine.SCRATCH
+    args.scratch.mkdir(mode=0o700, exist_ok=True)
+    target = json.loads(command("cargo", "metadata", "--format-version", "1", "--no-deps"))[
+        "target_directory"
+    ]
+    bins = {}
+    if args.baseline:
+        require(args.scenario == "quick", "--baseline requires quick")
+        bins["A"] = args.baseline.resolve()
+    bins["B"] = Path(target) / "release"
+    cores, cpus = machine.placement(args.cores, 4 if args.scenario == "scale" else 1)
+    shaping = None
+    if args.scenario == "link":
+        shaping = "netem" if machine.netem() else "pacer"
+        if shaping == "netem":
+            machine.isolate()
+    facts = asyncio.run(bench(args, cores, cpus, bins, shaping))
+    path = HERE / "results" / (facts["utc"][:10] + "-" + facts["git"][:12] + ".jsonl")
+    path.parent.mkdir(exist_ok=True)
+    row = json.dumps(facts, separators=(",", ":"), allow_nan=False)
+    with path.open("a") as out:
+        print(row, file=out)
+    print(row)
+    summary(facts)
+    print(f"{path}  {facts['utc']} – {facts['end_utc']}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
