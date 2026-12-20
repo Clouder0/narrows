@@ -43,8 +43,8 @@ async fn full_is_counted_once_per_cause_including_worker_refusals() {
     let lane = ready_lane(&outer).await;
     let (relay, _rx, mut control) = connection(&outer);
     assert_eq!(control.try_recv().unwrap().0, HELLO);
-    let refused = |control: &mut mpsc::Receiver<Frame>, id| {
-        let Frame(tag, local, data) = control.try_recv().unwrap();
+    let refused = |control: &mut mpsc::Receiver<Queued>, id| {
+        let Frame(tag, local, data) = control.try_recv().unwrap().frame;
         assert_eq!((tag, local), (REFUSED, id));
         Reason::from_code(data[0]).unwrap()
     };
@@ -464,7 +464,7 @@ fn shared_credit_tracks_payload_until_the_last_slice_or_queue_drop() {
     drop((hello, other_hello));
     assert_eq!(pool.used(), 0);
     first.deliver(Frame::control(EVENT, 200, b"abc"));
-    let payload = data.try_recv().unwrap().2;
+    let payload = data.try_recv().unwrap().frame.2;
     let tail = payload.clone().slice(1..);
     drop(payload);
     assert_eq!(tail, "bc");

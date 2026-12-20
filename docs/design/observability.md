@@ -1,12 +1,11 @@
 # Observability design for 0.1.0
 
-Status: S1 and S2 implemented (T-424, base main e9e8b16); S3 and S4 open.
+Status: S1 and S2 implemented in T-424, S3 and S4 in T-438.
 T-410 removed `inner_handoff` (code 0x25 stays unused) and added
 `outer_first_frame`. T-424 added `relay_internal`, the CLOSE value
 `CANCELLED`, and names a pool's reason at each charge site instead of in
-the pool (D3). Once S3 and S4 are implemented,
-[metrics.md](../metrics.md) and [operations.md](../operations.md) become the
-reference. This page keeps the reasoning and the slice plan.
+the pool (D3). [Metrics](../metrics.md) and [operations](../operations.md)
+are the operator references. This page keeps the reasoning and the slice plan.
 
 Goal: during an incident like T-391, an operator or badjack can tell from
 metrics and logs what failed, where it was decided and roughly where the time
@@ -153,7 +152,7 @@ batching and outer downlink regrouping. No metric shows a per-hop duration.
 | `inner_ipc` | 0x22 | full | bridge IPC credit | `ipc` pool |
 | `inner_streams` | 0x23 | full | worker stream slots | `worker_streams` |
 | `inner_uploads` | 0x24 | full | uploads credit for OPEN or BODY | `uploads` pool |
-| `inner_readers` | 0x26 | full | all 32 readers in use | `readers` |
+| `inner_readers` | 0x26 | full | all 32 readers in use or large-upload share exhausted | `readers`, [per-tenant limits](uplink.md#7--readers-of-large-uploads-by-tenant) |
 | `inner_rebuild_memory` | 0x27 | full | `store.reserve` for scratch or a batch | `rebuild` pool (new gauge) |
 | `inner_replies` | 0x28 | full | BASE reply credit | `replies` pool (new gauge) |
 | `inner_upstream_stall` | 0x29 | full | upstream took no body bytes within `upstream_write_ms` | inner `connect` stage, the upstream |
@@ -187,9 +186,12 @@ can count up to three uploads per relay attempt. The attempt id joins them.
 
 ## 2 · Where the time goes
 
-- **D7. Each process measures only its own stages, with its own monotonic
+- **D7. Each role measures only its own stages, with its local monotonic
   clock.** No timing crosses a hop, and the stages are not required to add
-  up. An operator compares the stage quantiles of the three roles over the
+  up. The inner worker and parent share the host monotonic clock. READY
+  carries the release time on local IPC and ADMIT with a nonzero stream id
+  marks the first response body byte. Neither timestamp leaves the inner.
+  An operator compares the stage quantiles of the three roles over the
   same window, which is enough to locate the hop that grew.
 - No cross-hop number is added. The existing relay `added_first_byte_seconds`
   estimate (READY → first EVENT subtracted) matched paired direct replay
@@ -205,7 +207,7 @@ resolve the 2 ms FLUSH against the observed 3.2 ms):
 | | `admit` | RESERVE yielded → ADMIT (large uploads only) | outer large-queue position |
 | | `remote` | last upload byte yielded → first EVENT arrives | everything beyond the relay. Compare with the outer and inner stages. |
 | `narrows_outer_stage_seconds{stage,class}` | `queue` | admission → first byte written to the lane | scheduler wait, head-of-line blocking (HOL) behind large uploads (the T-391 small-request signal) |
-| | `drain` | last upload byte received → last byte written to the lane | uplink FLUSH deadline, pacing |
+| | `drain` | first OPEN write to the lane → END write for the same upload | pacing, back-pressure, transfer time and waits for GRANT |
 | | `hold` | first EVENT from the lane → handed to the relay stream | downlink regrouping |
 | `narrows_inner_stage_seconds{stage}` | `rebuild` | END received → last byte released to the upstream writer | store reads, verification, waiting on connect |
 | | `connect` | upstream DNS+TCP+TLS | upstream reachability |
@@ -303,7 +305,7 @@ roles.
 |---|---|---|
 | **S1 · Relay reasons** (1 d) | `reason.rs`, `Full { pool, oversize }`, explicit reasons on route removal, new `Error` and `AttemptId` (no wire change yet), body errors, `attempts_total{outcome,reason}`, removal of `From<io::Error>`, `Relay::snapshot()` | Table-driven: one fixture per relay-local reason triggers that site only, for example a pool one byte short, a charge one byte over a limit, slots exhausted, no outer, zero volume, CONNECT, oversized body, a corrupt frame, and response credit exhausted before and after READY. Each fixture asserts `Error.reason` and that exactly that series rose by 1. `cargo mutants --in-diff` on the reason sites: swapping a reason fails a test. |
 | **S2 · Reasons across hops and attempt id** (1 d) | REFUSED and CLOSE reason byte, outer `Refusal` and inner codes split per §1.1, `failures_total` on outer and inner, attempt id in OPEN/RESERVE, failure lines with the global limit, `worker lost` line, connect `step`, store `kind`, §4 renames, golden vectors | `tests/link.rs` case per outer and inner reason with tuned limits: the relay's `Error.reason` equals the deciding site's reason, and both hops' counters agree. Vectors cover each new frame form, and a test rejects an unknown code. A limiter test under virtual time: 1,000 failures in one second produce 20 lines, and the next line carries `suppressed=980`. |
-| **S3 · Stages, rules, docs** (1 d) | §2 histograms, the two new inner pools, `prometheus-rules.yml`, dashboard panels, metrics.md and operations.md | Virtual time with one injected delay per stage (the upstream sleeps, outer pacing is held, inner IPC is delayed): only that stage's histogram moves, by the delay ± one timer tick. Golden metric list, dashboard and rules reference only existing families. `just bench quick` before and after under the load lock: wire bytes +8 per upload exactly, CPU per request within 1%. |
-| **S4 · Drill** (0.5 d) | five CLI cases in the style of `tests/observability.rs` (real processes, private ports) | **Stop outer**: in-flight attempts end `relay_link_lost`, new ones `relay_no_outer`. **Kill worker** (SIGKILL by recorded PID): a `worker lost code=signal` line, the inner exits, and in-flight attempts end `outer_lane_lost` with matching `attempt=` lines on the relay and outer. **Version mismatch** (test build with another `VERSION`): `connect_errors_total{step="version"}` on both ends. **Target outside allowlist**: `refused/inner_target`, with the same id on all three hops. **Inner saturation** (more than 32 concurrent large cold uploads): `full/inner_readers`, `readers` at 32. Each case asserts only on `/metrics` and stderr. |
+| **S3 · Stages, rules, docs** (1 d) | §2 histograms, the two new inner pools, `prometheus-rules.yml`, dashboard panels, metrics.md and operations.md | Virtual time with one injected delay per stage (the upstream sleeps, outer pacing is held, inner IPC is delayed): only that stage's histogram moves, by the delay ± one timer tick. Golden metric list, dashboard and rules reference only existing families. `just bench quick` before and after under the load lock: unchanged wire bytes vs 5790ea0e (T-424 already added the attempt id), CPU per request within 1%. |
+| **S4 · Drill** (0.5 d) | five CLI cases in the style of `tests/observability.rs` (real processes, private ports) | **Stop outer**: in-flight attempts before END end `relay_link_lost`, new ones `relay_no_outer`. **Kill worker** (SIGKILL by recorded PID): a `worker lost code=signal` line, the inner exits, and in-flight attempts before END end with `outer_lane_lost` with matching `attempt=` lines on the relay and outer. **Version mismatch** (test build with another wire fingerprint): `connect_errors_total{step="version"}` on relay and inner, version logs for both peers on outer. **Target outside allowlist**: `refused/inner_target`, with the same id on all three hops. **Inner saturation** (one tenant with more than 32 concurrent large cold uploads): `full/inner_readers`, `readers` at 14 per [uplink §7](uplink.md#7--readers-of-large-uploads-by-tenant). Each case asserts only on `/metrics` and stderr. |
 
 Total: about 3.5 days.

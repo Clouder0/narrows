@@ -190,7 +190,7 @@ pub(crate) fn parse(
 }
 
 // Timestamp the h2 input once, before decompression. A DELTAS run can
-// yield hundreds of events at the same arrival time. The outer needs no clock.
+// yield hundreds of events at the same arrival time.
 pub fn decode<T: Copy + Send + 'static>(
     stamp: fn() -> T,
     unknown: Unknown,
@@ -268,7 +268,6 @@ const MISMATCH: &str =
     "peer speaks a different narrows wire format; run the same version on relay, outer and inner";
 
 // Check the format fingerprint before anything else, so a peer of another
-
 // version gets one clear refusal. Return the volume, if any.
 pub(crate) fn hello_fields(frame: &Frame, role: &[u8], volume: bool) -> io::Result<Bytes> {
     ensure(frame.0 == HELLO && frame.1 == 0, "expected HELLO first")?;
@@ -282,7 +281,7 @@ pub(crate) fn hello_fields(frame: &Frame, role: &[u8], volume: bool) -> io::Resu
                 .collect::<String>()
         };
         narrows_log!(
-            Error,
+            Error[role[FORMAT.len()] as usize; 4],
             "connect failed peer={} step=version local={} remote={}: {MISMATCH}",
             peer_name(role),
             hex(&FORMAT),
@@ -308,19 +307,52 @@ fn peer_name(role: &[u8]) -> &'static str {
     }
 }
 
-pub(crate) struct Downstream {
-    pub(crate) control: mpsc::Receiver<Frame>,
-    pub(crate) data: mpsc::Receiver<Frame>,
+// Only first EVENTs have a timer. Keep it with the queued frame, then
+// with its compressed batch until the actual handoff to h2.
+pub(crate) struct Hold {
+    start: Instant,
+    histogram: Arc<crate::observe::Histogram>,
 }
-impl Downstream {
-    pub(crate) fn try_next(&mut self) -> Option<Frame> {
+impl Hold {
+    pub fn new(start: Instant, histogram: &Arc<crate::observe::Histogram>) -> Self {
+        Self {
+            start,
+            histogram: histogram.clone(),
+        }
+    }
+    pub fn written(self) {
+        self.histogram.interval(self.start, Instant::now());
+    }
+}
+pub(crate) struct Queued {
+    pub frame: Frame,
+    pub hold: Option<Hold>,
+}
+impl From<Frame> for Queued {
+    fn from(frame: Frame) -> Self {
+        Self { frame, hold: None }
+    }
+}
+#[cfg(test)]
+impl std::ops::Deref for Queued {
+    type Target = Frame;
+    fn deref(&self) -> &Frame {
+        &self.frame
+    }
+}
+pub(crate) struct Downstream<T = Frame> {
+    pub(crate) control: mpsc::Receiver<T>,
+    pub(crate) data: mpsc::Receiver<T>,
+}
+impl<T> Downstream<T> {
+    pub(crate) fn try_next(&mut self) -> Option<T> {
         self.control
             .try_recv()
             .or_else(|_| self.data.try_recv())
             .ok()
     }
 
-    pub(crate) async fn next(&mut self) -> Option<Frame> {
+    pub(crate) async fn next(&mut self) -> Option<T> {
         // Only independent controls bypass queued events. An upstream's CLOSE
         // always shares the FIFO of that stream's HEADERS and EVENTs.
         tokio::select! {
@@ -333,10 +365,17 @@ impl Downstream {
 
     // Only wait for the first frame. Both hops pack the ready backlog,
     // even when it exceeds one Tokio cooperative receive budget.
-    fn batch(&mut self, mut frame: Frame, out: &mut Vec<Frame>) {
+    fn batch(&mut self, mut item: T, out: &mut Vec<Frame>, holds: &mut Vec<Hold>)
+    where
+        T: Into<Queued>,
+    {
         let mut deadline = None;
         let mut size = 0;
         loop {
+            let Queued { frame, hold } = item.into();
+            if let Some(hold) = hold {
+                holds.push(hold);
+            }
             let immediate = matches!(frame.0, REFUSED | HELLO | ADMIT);
             if deadline.is_none() && matches!(frame.0, HEADERS | EVENT) {
                 deadline = Some(Instant::now() + FLUSH);
@@ -350,12 +389,17 @@ impl Downstream {
                 break;
             }
             let Some(ready) = self.try_next() else { break };
-            frame = ready;
+            item = ready;
         }
     }
 }
 
-pub(crate) fn downstream(rx: Downstream, config: Compression, volume: Option<Volume>) -> Body {
+#[cfg(test)]
+pub(crate) fn downstream<T: Into<Queued> + Send + Sync + 'static>(
+    rx: Downstream<T>,
+    config: Compression,
+    volume: Option<Volume>,
+) -> Body {
     send_batches(rx, config, volume, None)
 }
 
@@ -364,13 +408,29 @@ pub(crate) struct RelayOutput {
     pub packed: crate::budget::WaitingPool,
 }
 
-pub(crate) fn send_batches(
-    mut rx: Downstream,
+pub(crate) fn send_batches<T: Into<Queued> + Send + Sync + 'static>(
+    rx: Downstream<T>,
     config: Compression,
     volume: Option<Volume>,
     relay: Option<RelayOutput>,
 ) -> Body {
-    stream_body(async_stream::try_stream! {
+    stream_body(batches(rx, config, volume, relay).map(|item| {
+        item.map(|(bytes, holds)| {
+            for hold in holds {
+                hold.written();
+            }
+            bytes
+        })
+    }))
+}
+
+pub(crate) fn batches<T: Into<Queued> + Send + Sync + 'static>(
+    mut rx: Downstream<T>,
+    config: Compression,
+    volume: Option<Volume>,
+    relay: Option<RelayOutput>,
+) -> impl futures_util::Stream<Item = io::Result<(Bytes, Vec<Hold>)>> + Send + Sync {
+    async_stream::try_stream! {
         let mut z=config.encoder()?;
         let mut pack=crate::deltas::Pack::default();
         let mut batch=Vec::new();
@@ -378,11 +438,12 @@ pub(crate) fn send_batches(
         // The WAN HELLO precedes compression, so the outer reads it
         // before it spends a decoder on an unauthenticated peer.
         if let Some(volume)=volume{
-            yield Frame(HELLO,0,[INNER,&volume].concat().into()).bytes();
+            yield (Frame(HELLO,0,[INNER,&volume].concat().into()).bytes(), Vec::new());
         }
         while let Some(frame)=rx.next().await {
             buf.clear();
-            rx.batch(frame,&mut batch);
+            let mut holds=Vec::new();
+            rx.batch(frame,&mut batch, &mut holds);
             // Dequeued frames still own their queue permits. Cover
             // packing, sort scratch and compressed output before copying.
             let charge = if let Some(link) = &relay {
@@ -399,12 +460,12 @@ pub(crate) fn send_batches(
                 if batch.capacity()>1024 {batch=Vec::new();}
                 let wire=permit.split(bytes.len()*2+64).unwrap();
                 drop(permit);
-                yield crate::held_bytes(bytes, (wire,relay.as_ref().unwrap().connection.clone()));
+                yield (crate::held_bytes(bytes, (wire,relay.as_ref().unwrap().connection.clone())),holds);
             } else {
-                yield z.compress(&buf)?;
+                yield (z.compress(&buf)?,holds);
             }
         }
-    })
+    }
 }
 
 pub(crate) trait Transport:

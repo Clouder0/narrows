@@ -115,7 +115,7 @@ async fn dispatch(
             let (allowed, ms, level): (Vec<SocketAddr>, _, crate::logging::Level) =
                 serde_json::from_slice(&frame.2).map_err(|_| invalid("invalid worker policy"))?;
             receiver.allowed = Arc::new(allowed.into_iter().collect());
-            receiver.upstream = super::Upstream::new(ms);
+            receiver.upstream.set_write_timeout(ms);
             level.install();
         } else if frame.0 == HELLO {
             deadline = Some(Instant::now() + Duration::from_secs(5));

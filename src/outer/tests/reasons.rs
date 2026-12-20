@@ -10,15 +10,16 @@ fn failures(outer: &Outer, reason: Reason) -> u64 {
 // The relay's reply for `local`: on control for REFUSED, on data otherwise.
 fn decided(
     outer: &Outer,
-    data: &mut mpsc::Receiver<Frame>,
-    control: &mut mpsc::Receiver<Frame>,
+    data: &mut mpsc::Receiver<Queued>,
+    control: &mut mpsc::Receiver<Queued>,
     local: u64,
     reason: Reason,
 ) {
     let full = reason.outcome() == crate::reason::Outcome::Full;
     let Frame(tag, id, payload) = if full { control } else { data }
         .try_recv()
-        .unwrap_or_else(|_| panic!("no reply for {}", reason.as_str()));
+        .unwrap_or_else(|_| panic!("no reply for {}", reason.as_str()))
+        .frame;
     let tag_expected = if full { REFUSED } else { CLOSE };
     assert_eq!(
         (tag, id, payload.as_ref()),
@@ -33,8 +34,8 @@ async fn setup(
     outer: &Outer,
 ) -> (
     Arc<RelayConnection>,
-    mpsc::Receiver<Frame>,
-    mpsc::Receiver<Frame>,
+    mpsc::Receiver<Queued>,
+    mpsc::Receiver<Queued>,
 ) {
     let (relay, data, mut control) = connection(outer);
     assert_eq!(control.try_recv().unwrap().0, HELLO);
@@ -114,6 +115,8 @@ async fn every_route_in_use_is_full() {
                 connection: relay.clone(),
                 local: 1 << 40 | id,
                 query_size: 0,
+                first_event: Some(0),
+                opened: None,
                 tail: 0,
                 cancelled: false,
             };

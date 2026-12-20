@@ -1,0 +1,35 @@
+groups:
+  - name: narrows
+    rules:
+      - alert: NarrowsFailures
+        expr: |
+          sum by (job, instance, reason) (rate(narrows_relay_attempts_total{outcome!~"complete|cancelled"}[5m]))
+          / on (job, instance) group_left
+          sum by (job, instance) (rate(narrows_relay_attempts_total[5m])) > 0.02
+        for: 5m
+        annotations:
+          summary: 'More than 2% of attempts on {{ $labels.instance }} failed with {{ $labels.reason }}'
+      - alert: NarrowsRestart
+        expr: |
+          resets(narrows_relay_uptime_seconds[15m]) > 0
+          or resets(narrows_outer_uptime_seconds[15m]) > 0
+          or resets(narrows_inner_uptime_seconds[15m]) > 0
+        annotations:
+          summary: 'Narrows restarted on {{ $labels.instance }}'
+      - alert: NarrowsDown
+        expr: |
+          narrows_relay_ready == 0 or narrows_outer_ready == 0
+          or narrows_inner_ready == 0 or narrows_outer_lane_online == 0
+        for: 2m
+        annotations:
+          summary: 'Check readiness and WAN lanes on {{ $labels.instance }}'
+      - alert: NarrowsPeerVersion
+        expr: |
+          increase(narrows_relay_connect_errors_total{step="version"}[5m]) > 0
+          or increase(narrows_inner_connect_errors_total{step="version"}[5m]) > 0
+        annotations:
+          summary: 'Incompatible wire formats on {{ $labels.instance }} and its outer'
+      - alert: NarrowsStore
+        expr: increase(narrows_inner_store_errors_total[10m]) > 0
+        annotations:
+          summary: 'Store {{ $labels.op }} failed on {{ $labels.instance }} ({{ $labels.kind }})'

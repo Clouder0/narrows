@@ -26,7 +26,7 @@ async fn cancel_at_bridge_capacity_still_terminates_both_routes() {
     }
     let drained = bridge.snapshot();
     assert_eq!((drained.streams, drained.ipc), (0, 0));
-    let Frame(tag, id, code) = replies.try_recv().unwrap();
+    let Frame(tag, id, code) = replies.try_recv().unwrap().frame;
     assert_eq!((tag, id, code.as_ref()), (CLOSE, 3, &[CANCELLED][..]));
 }
 
@@ -66,7 +66,7 @@ async fn only_current_worker_load_reaches_both_lanes() {
         .await
         .unwrap();
     for peer in [&mut a_rx, &mut b_rx] {
-        let Frame(tag, id, payload) = peer.recv().within("peer.recv()").await.unwrap();
+        let Frame(tag, id, payload) = peer.recv().within("peer.recv()").await.unwrap().frame;
         assert_eq!((tag, id, payload.as_ref()), (LOAD, 0, &[1; 12][..]));
     }
     assert!(bridge.snapshot().worker);
@@ -174,7 +174,7 @@ async fn worker_ipc_charges_expanded_bodies_and_full_aborts_only_opened_streams(
         [(OPEN, local), (BODY, local), (CANCEL, local), (END, local)]
     );
     for id in [5, 3] {
-        let Frame(tag, got, code) = replies.try_recv().unwrap();
+        let Frame(tag, got, code) = replies.try_recv().unwrap().frame;
         assert_eq!(
             (tag, got, code.as_ref()),
             (CLOSE, id, &[crate::reason::Reason::InnerIpc.code()][..])
@@ -229,7 +229,7 @@ async fn small_event_burst_fits_the_lane_byte_budget() {
         READY
     );
     for seq in 0..4096 {
-        let Frame(tag, id, bytes) = output.next().within("output.next()").await.unwrap();
+        let Frame(tag, id, bytes) = output.next().within("output.next()").await.unwrap().frame;
         assert_eq!((tag, id), (EVENT, 1));
         assert_eq!(
             number(&mut &bytes[..], "invalid EVENT sequence").unwrap(),
@@ -315,14 +315,17 @@ async fn slow_lane(slots: usize) {
 
     // Fill A's data queue exactly. A control must still fit.
     for tag in [HEADERS, EVENT, READY] {
-        send(&mut worker, Frame::control(tag, first, &[1]))
-            .await
-            .unwrap();
+        send(
+            &mut worker,
+            Frame::control(tag, first, if tag == READY { &[0; 8] } else { &[1] }),
+        )
+        .await
+        .unwrap();
     }
     let ready = priority.recv().within("priority.recv()").await.unwrap();
     assert_eq!(ready.0, READY);
     if held.is_some() {
-        assert_eq!(limit - credit.used(), reserve - cost);
+        assert_eq!(limit - credit.used(), reserve - cost + 1);
     }
     drop(ready);
     assert_eq!(stalled.len(), 2);
@@ -413,8 +416,8 @@ async fn the_bridge_names_routes_recovering_and_oversize() {
     let count = |bridge: &Bridge, reason: Reason| {
         bridge.routes.lock().unwrap().counters.failures.get(reason)
     };
-    let close = |replies: &mut mpsc::Receiver<Frame>, id, reason: Reason| {
-        let Frame(tag, got, code) = replies.try_recv().unwrap();
+    let close = |replies: &mut mpsc::Receiver<Queued>, id, reason: Reason| {
+        let Frame(tag, got, code) = replies.try_recv().unwrap().frame;
         assert_eq!(
             (tag, got, code.as_ref()),
             (CLOSE, id, &[reason.code()][..]),
@@ -456,4 +459,81 @@ async fn the_bridge_names_routes_recovering_and_oversize() {
     binding.receive(Frame::control(OPEN, 3, &[0; 17])).unwrap();
     close(&mut replies, 3, Reason::InnerOversize);
     assert_eq!(count(&small, Reason::InnerOversize), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stages_join_worker_marks_across_ipc_and_wait_for_lane_write() {
+    use crate::transport::{Compression, batches};
+    use std::time::Duration;
+    for (rebuild, upstream, hold) in [(13, 0, 0), (0, 23, 0), (0, 0, 31)] {
+        let c = Arc::new(Counters::default());
+        let memory = InnerMemory::default();
+        let bridge = Bridge::new([1; 16], c.clone(), memory);
+        let (mut worker, socket) = UnixStream::pair().unwrap();
+        let (notice, _rx) = mpsc::channel(1);
+        let mut tasks = tokio::task::JoinSet::new();
+        let tx = bridge.attach(socket, notice, &mut tasks);
+        bridge.activate(tx, None);
+        let (data, control, queues) = wan_queues(memory);
+        let binding = bridge.lane_routes(data, control, 0);
+        binding.receive(Frame::control(OPEN, 5, &[0; 16])).unwrap();
+        tokio::time::advance(Duration::from_millis(59)).await;
+        binding.receive(Frame::control(END, 5, &[])).unwrap();
+        let mut frames = Frames::default();
+        let id = frames
+            .read(&mut worker)
+            .within("IPC OPEN")
+            .await
+            .unwrap()
+            .unwrap()
+            .1;
+        tokio::time::advance(Duration::from_millis(rebuild)).await;
+        let stamp = || bytes::Bytes::copy_from_slice(&super::super::status::micros().to_le_bytes());
+        let ready = Frame(READY, id, stamp());
+        tokio::time::advance(Duration::from_millis(upstream)).await;
+        let first = Frame(ADMIT, id, stamp());
+        tokio::time::advance(Duration::from_millis(hold)).await;
+        // Both orders are legal on the worker socket.
+        let mut marks = [ready, first];
+        if upstream > 0 {
+            marks.reverse();
+        }
+        for f in marks.into_iter().chain([
+            Frame::control(EVENT, id, b"\0\0x"),
+            Frame::control(EVENT, id, b"\x01\0y"),
+        ]) {
+            send(&mut worker, f).within("worker reply").await.unwrap();
+        }
+        let mut body = Box::pin(batches(queues, Compression::default(), None, None));
+        loop {
+            let (_, holds) = body
+                .next()
+                .within("compressed EVENT")
+                .await
+                .unwrap()
+                .unwrap();
+            if !holds.is_empty() {
+                assert_eq!(holds.len(), 1);
+                assert_eq!(c.hold.count(), 0);
+                tokio::time::advance(Duration::from_millis(hold)).await;
+                for timer in holds {
+                    timer.written();
+                }
+                break;
+            }
+        }
+        for (h, delay) in [
+            (&c.rebuild, rebuild),
+            (&c.upstream, upstream),
+            (&*c.hold, hold * 2),
+        ] {
+            assert_eq!(h.count(), 1);
+            assert!(
+                h.snapshot()[13].abs_diff(delay * 1000) <= 1,
+                "expected {delay} ms, got {} us",
+                h.snapshot()[13]
+            );
+        }
+        assert_eq!(c.connect.count(), 0);
+    }
 }

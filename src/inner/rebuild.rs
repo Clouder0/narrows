@@ -226,6 +226,8 @@ impl Rebuild {
         let (connected, pending) = oneshot::channel();
         let mut budget = WriteBudget::Connecting(pending);
         let upstream = self.upstream;
+        // For an empty request the verified request itself is handed off.
+        let mut release = write.is_none().then(super::status::micros);
         let task = tokio::spawn(async move {
             let _response = response;
             tokio::select! {
@@ -234,11 +236,10 @@ impl Rebuild {
                 done=send_upstream(open,id,rx,&output,&queued,upstream,connected)=>Some(done),
             }
         });
+        let ready = |at: u64| Frame(READY, id, Bytes::copy_from_slice(&at.to_le_bytes()));
         let Some(mut write) = write else {
             drop(tx);
-            let _ = self
-                .control
-                .blocking_send(Frame::control(READY, self.id, &[]));
+            let _ = self.control.blocking_send(ready(release.unwrap()));
             return ResultFrame::Upstream(task);
         };
         let abort = scopeguard::guard(self.stop.clone(), |token| token.cancel());
@@ -249,7 +250,7 @@ impl Rebuild {
         let mut decoder = crate::upload::Expansion::default();
         let mut consumed = 0;
         let mut send =
-            |bytes: Bytes| {
+            |bytes: Bytes, last: bool| {
                 if bytes.is_empty() || self.stop.is_cancelled() {
                     return Ok(false);
                 }
@@ -271,6 +272,9 @@ impl Rebuild {
                 // infallible handoff. Cancellation during a wait wins.
                 if self.stop.is_cancelled() {
                     return Ok(false);
+                }
+                if last {
+                    release = Some(super::status::micros());
                 }
                 permit.send(bytes);
                 Ok(true)
@@ -316,7 +320,9 @@ impl Rebuild {
                 let verified = gate.accept(b)?;
                 if !self.stop.is_cancelled()
                     && let Err(code) =
-                        batch.push(&self.inner.store, self.open.size, verified, &mut send)
+                        batch.push(&self.inner.store, self.open.size, verified, |bytes| {
+                            send(bytes, false)
+                        })
                 {
                     failure = Some(code);
                     return Err(invalid("upstream body delivery failed"));
@@ -331,7 +337,7 @@ impl Rebuild {
                 Op::Copy(at, len) => write.copy(at, len, emit),
             };
             if result.is_ok() && self.rx.is_empty() && !batch.bytes.is_empty() {
-                failure = send(batch.take()).err();
+                failure = send(batch.take(), false).err();
             }
             if result.is_err() || failure.is_some() {
                 return match failure {
@@ -352,16 +358,14 @@ impl Rebuild {
                 batch.bytes.push(last);
                 batch.take()
             };
-            match send(bytes) {
+            match send(bytes, true) {
                 Err(Some(reason)) => return ResultFrame::Close(reason),
                 Err(None) => {
                     let _ = scopeguard::ScopeGuard::into_inner(abort);
                     return ResultFrame::Upstream(task);
                 }
                 Ok(true) => {
-                    let _ = self
-                        .control
-                        .blocking_send(Frame::control(READY, self.id, &[]));
+                    let _ = self.control.blocking_send(ready(release.unwrap()));
                 }
                 _ => {}
             }

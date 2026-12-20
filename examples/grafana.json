@@ -149,7 +149,7 @@
     {
       "id": 3,
       "type": "timeseries",
-      "title": "Relay outcomes per minute",
+      "title": "Relay failures per minute",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -163,8 +163,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "60 * rate(narrows_relay_attempts_total[$__rate_interval])",
-          "legendFormat": "{{instance}} {{outcome}}",
+          "expr": "60 * sum by (instance, outcome, reason) (rate(narrows_relay_attempts_total{outcome!~\"complete|cancelled\"}[$__rate_interval])) > 0",
+          "legendFormat": "{{instance}} {{outcome}} {{reason}}",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -632,6 +632,26 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "range": true
+        },
+        {
+          "refId": "F",
+          "expr": "narrows_inner_rebuild_used_bytes / clamp_min(narrows_inner_rebuild_limit_bytes, 1)",
+          "legendFormat": "rebuild {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true
+        },
+        {
+          "refId": "G",
+          "expr": "narrows_inner_replies_used_bytes / clamp_min(narrows_inner_replies_limit_bytes, 1)",
+          "legendFormat": "replies {{instance}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true
         }
       ],
       "fieldConfig": {
@@ -672,7 +692,7 @@
         {
           "refId": "A",
           "expr": "rate(narrows_inner_store_errors_total[$__rate_interval])",
-          "legendFormat": "{{instance}} {{reason}}",
+          "legendFormat": "{{instance}} {{op}} {{kind}}",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -749,6 +769,118 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Inner failures per minute",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 48
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "60 * sum by (instance, outcome, reason) (rate(narrows_inner_failures_total[$__rate_interval])) > 0",
+          "legendFormat": "{{instance}} {{outcome}} {{reason}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "rpm",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Stage latency · p99",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 48
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (instance, stage, le) (rate(narrows_relay_stage_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "relay {{instance}} {{stage}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (instance, stage, class, le) (rate(narrows_outer_stage_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "outer {{instance}} {{stage}} {{class}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (instance, stage, le) (rate(narrows_inner_stage_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "inner {{instance}} {{stage}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
           "min": 0
         },
         "overrides": []

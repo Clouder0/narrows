@@ -18,8 +18,10 @@ async fn frozen_queued_yields_are_suppressed() {
                 Some(Reporting::Live(uplink)),
                 Memory::new(usize::MAX, 1).unwrap(),
                 crate::reason::AttemptId(0),
+                tokio::time::Instant::now(),
             ),
             resend: false,
+            timing: Default::default(),
         };
         let cancel = CancellationToken::new();
         let mut body = if stage == "RESERVE" {
@@ -159,4 +161,42 @@ fn a_body_of_the_largest_size_in_16_kib_slices_is_taken() {
                 || scan_bytes(more) > limits.work
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stage_prepare_finishes_only_on_the_first_h2_poll() {
+    let stats = Stats::default();
+    let stream = StreamMeter {
+        meter: Meter::new(
+            &stats,
+            3,
+            None,
+            Memory::new(usize::MAX, 1).unwrap(),
+            crate::reason::AttemptId(0),
+            Instant::now(),
+        ),
+        resend: false,
+        timing: Default::default(),
+    };
+    let data = Bytes::from_static(b"abc");
+    let open = crate::test_support::open(1, &data);
+    let upload = Upload::encode(1, &open, &[data], Plan::literal(3)).unwrap();
+    let permit = Encoding {
+        _wire: None,
+        work: Pool::default().take(1 << 20, 1 << 16).unwrap(),
+    };
+    let mut body =
+        upload_body(stream, 1, upload, permit, CancellationToken::new(), None).into_data_stream();
+    tokio::time::advance(std::time::Duration::from_millis(23)).await;
+    assert_eq!(stats.outcomes.prepare.count(), 0);
+    body.next()
+        .within("combined OPEN and END")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stats.outcomes.prepare.snapshot()[13], 23000);
+    assert_eq!(
+        stats.outcomes.admit.count() + stats.outcomes.remote.count(),
+        0
+    );
 }

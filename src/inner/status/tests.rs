@@ -37,3 +37,34 @@ fn replies_count_by_outcome_and_gauges_count_held_permits() {
         memory.lane
     );
 }
+
+#[test]
+fn worker_pool_samples_report_each_charge_and_ceiling() {
+    for replies in [true, false] {
+        let inner = Inner::new(vec![]);
+        let _held = inner.store.exhaust(replies);
+        let sample = Sample::capture(&inner, &WaitingPool::new(1));
+        let live = Live {
+            sample: Sample::decode(&sample.encode()).unwrap(),
+            ..Default::default()
+        };
+        let memory = inner.store.memory;
+        let report = live.report(&Counters::default(), 1, false, memory);
+        for (pool, limit, held) in [
+            ("replies", memory.replies, replies),
+            ("rebuild", memory.work, !replies),
+        ] {
+            let used = if held { limit } else { 0 };
+            assert!(
+                report
+                    .text
+                    .contains(&format!("narrows_inner_{pool}_limit_bytes {limit}\n"))
+            );
+            assert!(
+                report
+                    .text
+                    .contains(&format!("narrows_inner_{pool}_used_bytes {used}\n"))
+            );
+        }
+    }
+}

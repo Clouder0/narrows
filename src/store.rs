@@ -88,6 +88,10 @@ impl Store {
         self.work.take(self.memory.work, bytes).ok()
     }
 
+    pub(crate) fn pool_usage(&self) -> (usize, usize) {
+        (self.work.used(), self.replies.used())
+    }
+
     // Take all of the work or reply credit, as a busy store would.
     #[cfg(test)]
     pub(crate) fn exhaust(&self, replies: bool) -> Charge {

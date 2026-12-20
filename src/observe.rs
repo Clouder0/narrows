@@ -12,7 +12,17 @@ pub struct Histogram {
     sum: AtomicU64,
 }
 
+impl Default for Histogram {
+    fn default() -> Self {
+        Self::latency()
+    }
+}
+
 impl Histogram {
+    pub(crate) fn interval(&self, start: tokio::time::Instant, end: tokio::time::Instant) {
+        self.observe(end.duration_since(start).as_micros() as u64);
+    }
+
     /// Microseconds on the hot path, seconds in Prometheus.
     pub fn latency() -> Self {
         Self::new(&[
@@ -37,6 +47,15 @@ impl Histogram {
     pub fn observe(&self, value: u64) {
         self.bins[self.bounds.partition_point(|&v| v < value)].fetch_add(1, Relaxed);
         self.sum.fetch_add(value, Relaxed);
+    }
+    // Disjoint bins and sum for the existing worker stats IPC.
+    pub(crate) fn snapshot(&self) -> [u64; 14] {
+        std::array::from_fn(|i| self.bins.get(i).unwrap_or(&self.sum).load(Relaxed))
+    }
+    pub(crate) fn merge(&self, old: &[u64; 14], new: &[u64; 14]) {
+        for (i, counter) in self.bins.iter().chain([&self.sum]).enumerate() {
+            counter.fetch_add(new[i].saturating_sub(old[i]), Relaxed);
+        }
     }
     /// Samples so far.
     #[cfg(test)]
@@ -134,6 +153,27 @@ impl Report {
     pub fn histogram(&mut self, name: &str, h: &Histogram) {
         let seconds = name.ends_with("_seconds");
         let name = self.declare(name, "histogram");
+        self.samples(&name, "", h, seconds);
+    }
+    pub(crate) fn stages<'a>(
+        &mut self,
+        stages: impl IntoIterator<Item = (&'static str, Option<&'static str>, &'a Histogram)>,
+    ) {
+        let name = self.declare("stage_seconds", "histogram");
+        for (stage, class, h) in stages {
+            let mut labels = format!("stage=\"{stage}\"");
+            if let Some(class) = class {
+                write!(labels, ",class=\"{class}\"").unwrap();
+            }
+            self.samples(&name, &labels, h, true);
+        }
+    }
+    fn samples(&mut self, name: &str, labels: &str, h: &Histogram, seconds: bool) {
+        let (open, comma, close) = if labels.is_empty() {
+            ("", "", "")
+        } else {
+            ("{", ",", "}")
+        };
         let scale = |n: u64| if seconds { n as f64 / 1e6 } else { n as f64 };
         let mut count = 0;
         for (i, bin) in h.bins.iter().enumerate() {
@@ -142,11 +182,15 @@ impl Report {
                 .bounds
                 .get(i)
                 .map_or_else(|| "+Inf".into(), |&n| scale(n).to_string());
-            writeln!(self.text, "{name}_bucket{{le=\"{le}\"}} {count}").unwrap();
+            writeln!(
+                self.text,
+                "{name}_bucket{{{labels}{comma}le=\"{le}\"}} {count}"
+            )
+            .unwrap();
         }
         writeln!(
             self.text,
-            "{name}_sum {}\n{name}_count {count}",
+            "{name}_sum{open}{labels}{close} {}\n{name}_count{open}{labels}{close} {count}",
             scale(h.sum.load(Relaxed))
         )
         .unwrap();

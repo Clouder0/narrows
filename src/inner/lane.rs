@@ -3,7 +3,6 @@ use super::bridge;
 use crate::{ensure, invalid, transport::*, wire::*};
 use futures_util::StreamExt;
 use http::Response;
-use http_body_util::BodyExt;
 
 use super::generation::InnerService;
 use std::{io, sync::atomic::Ordering::Relaxed};
@@ -104,7 +103,12 @@ async fn connect(
         .ping_pong()
         .ok_or_else(|| invalid("WAN h2 server ping unavailable"))?;
     let (data_tx, control_tx, queues) = bridge::wan_queues(config.memory);
-    let mut body = downstream(queues, config.compression, Some(inner.volume)).into_data_stream();
+    let mut body = Box::pin(batches(
+        queues,
+        config.compression,
+        Some(inner.volume),
+        None,
+    ));
     let receive = async {
         timeout(DEAD, hello(&mut input, OUTER, false))
             .await?
@@ -126,7 +130,7 @@ async fn connect(
     };
     let send = async {
         while let Some(bytes) = body.next().await {
-            let mut bytes = bytes.map_err(|_| invalid("WAN downlink encoding failed"))?;
+            let (mut bytes, holds) = bytes.map_err(|_| invalid("WAN downlink encoding failed"))?;
             while !bytes.is_empty() {
                 output.reserve_capacity(bytes.len());
                 let n = std::future::poll_fn(|cx| output.poll_capacity(cx))
@@ -138,6 +142,9 @@ async fn connect(
                     .send_data(bytes.split_to(n), false)
                     .map_err(|_| invalid("WAN h2 DATA send failed"))?;
                 parent.counters.sent.fetch_add(n as u64, Relaxed);
+            }
+            for hold in holds {
+                hold.written();
             }
         }
         Ok(())

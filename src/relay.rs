@@ -451,6 +451,7 @@ impl Relay {
             reporting,
             self.limits,
             outcome.attempt,
+            outcome.start,
         );
         if method == http::Method::CONNECT {
             return outcome.fail(Cause::new(Reason::RelayMethod), 0);

@@ -161,6 +161,19 @@ impl Lines {
         }
     }
 
+    /// All remaining output of a child that has exited.
+    #[allow(dead_code)]
+    pub fn collect(self) -> String {
+        let mut lines = Vec::new();
+        loop {
+            match self.0.recv_timeout(WAIT) {
+                Ok(line) => lines.push(line),
+                Err(RecvTimeoutError::Disconnected) => return lines.join("\n"),
+                Err(RecvTimeoutError::Timeout) => panic!("timeout waiting for end of stderr"),
+            }
+        }
+    }
+
     /// The first line that contains `text`.
     pub fn find(&self, text: &str) -> String {
         loop {

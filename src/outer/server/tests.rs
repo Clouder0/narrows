@@ -180,7 +180,8 @@ pub(crate) async fn verify_new_hello(root: std::path::PathBuf, old: Volume) {
         .recv()
         .within("HELLO with the new volume")
         .await
-        .unwrap();
+        .unwrap()
+        .frame;
     assert_eq!((tag, id), (HELLO, 0));
     assert_ne!(payload[OUTER.len()..], old);
     assert_eq!(

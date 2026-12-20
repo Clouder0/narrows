@@ -1,14 +1,38 @@
 //! Worker snapshots are local IPC controls. Sum deltas per socket and retain gauges
 //! only for the current generation. Neither JSON nor store metadata crosses the WAN.
 use super::*;
-use crate::{observe::Report, store::Usage};
+use crate::{
+    observe::{Histogram, Report},
+    store::Usage,
+};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+// The worker and its parent share the host monotonic clock. Only local
+// IPC carries these timestamps. Tests use Tokio's paused clock instead.
+#[cfg(not(test))]
+pub(super) fn micros() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    (t.tv_sec as u64) * 1_000_000 + (t.tv_nsec as u64) / 1000
+}
+
+#[cfg(test)]
+pub(super) fn micros() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = *EPOCH.get_or_init(std::time::Instant::now);
+    tokio::time::Instant::now()
+        .into_std()
+        .duration_since(start)
+        .as_micros() as u64
+}
 
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Sample {
     pub store: Option<Usage>,
     pub uploads: usize,
+    pub rebuild: usize,
+    pub replies: usize,
+    pub connect: [u64; 14],
     pub streams: usize,
     pub readers: usize,
     pub queued: usize,
@@ -18,9 +42,13 @@ pub(super) struct Sample {
 impl Sample {
     pub fn capture(inner: &Inner, queue: &WaitingPool) -> Self {
         let store = &inner.store;
+        let (rebuild, replies) = store.pool_usage();
         Self {
             store: store.usage(),
             uploads: inner.uploads.used(),
+            rebuild,
+            replies,
+            connect: inner.upstream.connect.snapshot(),
             readers: super::READERS - inner.readers.available_permits(),
             streams: MAX_IN_FLIGHT - inner.streams.available_permits(),
             queued: queue.used(),
@@ -44,6 +72,10 @@ impl Sample {
 #[derive(Default)]
 pub(super) struct Counters {
     pub store: [AtomicU64; 10],
+    pub connect: Histogram,
+    pub rebuild: Histogram,
+    pub upstream: Histogram,
+    pub hold: Arc<Histogram>,
     pub unknown: Unknown,
     pub received: AtomicU64,
     pub sent: AtomicU64,
@@ -55,11 +87,13 @@ pub(super) struct Counters {
     pub failures: crate::reason::Counts,
 }
 impl Counters {
-    pub fn merge(&self, previous: &mut [u64; 10], next: Sample) {
-        for ((total, prev), value) in self.store.iter().zip(previous).zip(next.counts) {
+    pub fn merge(&self, previous: &mut Sample, next: Sample) {
+        for ((total, prev), value) in self.store.iter().zip(&mut previous.counts).zip(next.counts) {
             total.fetch_add(value.saturating_sub(*prev), Relaxed);
             *prev = value;
         }
+        self.connect.merge(&previous.connect, &next.connect);
+        previous.connect = next.connect;
     }
     pub fn record(&self, tag: u8, data: &[u8]) {
         let i = match (tag, data) {
@@ -102,6 +136,14 @@ impl Live {
         r.status["streams"] =
             json!({"active":self.streams,"limit":MAX_IN_FLIGHT,"worker":sample.streams});
         r.budget("store", usage.allocated, usage.capacity);
+        r.stages([
+            ("rebuild", None, &c.rebuild),
+            ("connect", None, &c.connect),
+            ("upstream", None, &c.upstream),
+            ("hold", None, c.hold.as_ref()),
+        ]);
+        r.budget("rebuild", sample.rebuild, memory.work);
+        r.budget("replies", sample.replies, memory.replies);
         r.budget("uploads", sample.uploads, memory.uploads);
         r.budget("downlink_queue", sample.queued, memory.down);
         r.budget("ipc", self.ipc, memory.ipc);

@@ -44,6 +44,7 @@ the unsampled tail. Scrapes read independent counters without stopping forwardin
 | `narrows_relay_misses_total` | counter | — | MISS replies, including verification failure on a resend. |
 | `narrows_relay_outer_connected` | gauge | — | 1 while the relay has a live h2 control stream to the outer. |
 | `narrows_relay_raw_lit_bytes_total` | counter | — | Uncompressed body bytes represented by LIT, including resends. |
+| `narrows_relay_stage_seconds` | histogram | stage | Local durations for prepare, admit, remote. See below. |
 | `narrows_relay_ready` | gauge | — | 1 when the local forwarding path is ready. See operations.md for each role. |
 | `narrows_relay_request_bytes_total` | counter | — | Original uncompressed bodies supplied to relay attempts. |
 | `narrows_relay_resend_bytes_total` | counter | — | Uplink bytes in whole-body resends after MISS. |
@@ -81,13 +82,12 @@ the unsampled tail. Scrapes read independent counters without stopping forwardin
 | `narrows_outer_pending_bytes` | gauge | class = small, large | Unsent bytes per upload class, including outstanding reservations. |
 | `narrows_outer_rate_estimate_bytes_per_second` | gauge | — | Estimated aggregate WAN capacity, bounded by the cap. |
 | `narrows_outer_rate_limit_bytes_per_second` | gauge | — | Configured aggregate WAN cap. |
+| `narrows_outer_stage_seconds` | histogram | stage, class | Local durations for queue, drain, hold for small and large uploads. See below. |
 | `narrows_outer_ready` | gauge | — | 1 when the local forwarding path is ready. See operations.md for each role. |
 | `narrows_outer_relay_handshake_errors_total` | counter | — | Failed or timed out inbound relay TLS handshakes. |
 | `narrows_outer_relay_queue_limit_bytes` | gauge | — | Credit ceiling for queued relay replies. |
 | `narrows_outer_relay_queue_used_bytes` | gauge | — | Current charge for queued relay replies. |
 | `narrows_outer_relays` | gauge | — | Registered relay control streams. |
-| `narrows_outer_small_upload_max_seconds` | gauge | — | Maximum admission to final scheduler emission time for a small upload. |
-| `narrows_outer_small_uploads_total` | counter | — | Small uploads finished by the scheduler, across all relays. |
 | `narrows_outer_stalls_total` | counter | — | WAN upload stalls observed here. |
 | `narrows_outer_streams` | gauge | — | Mapped streams, including those with responses in progress. |
 | `narrows_outer_unknown_frames_total` | counter | — | Complete unknown frames skipped by this instance on its network inputs. |
@@ -114,7 +114,12 @@ the unsampled tail. Scrapes read independent counters without stopping forwardin
 | `narrows_inner_lane_queues_limit_bytes` | gauge | — | Credit ceiling for online lane downlink queues. |
 | `narrows_inner_lane_queues_used_bytes` | gauge | — | Current charge for online lane downlink queues. |
 | `narrows_inner_readers` | gauge | — | Reconstruction readers in use in the current worker. |
+| `narrows_inner_stage_seconds` | histogram | stage | Local durations for rebuild, connect, upstream, hold. See below. |
 | `narrows_inner_ready` | gauge | — | 1 when the local forwarding path is ready. See operations.md for each role. |
+| `narrows_inner_rebuild_limit_bytes` | gauge | — | Credit ceiling for rebuild scratch, batches and response buffers. |
+| `narrows_inner_rebuild_used_bytes` | gauge | — | Current charge for rebuild scratch, batches and response buffers. |
+| `narrows_inner_replies_limit_bytes` | gauge | — | Credit ceiling for BASE replies. |
+| `narrows_inner_replies_used_bytes` | gauge | — | Current charge for BASE replies. |
 | `narrows_inner_store_entries` | gauge | — | Indexed versions on the active store. |
 | `narrows_inner_store_errors_total` | counter | op = publish, read, checkpoint; kind = limit, disk_full, io | Failed publications, reads or checkpoints across generations. `limit` is the store at its configured size and `disk_full` a full filesystem: dedup stops while requests still succeed. |
 | `narrows_inner_store_limit_bytes` | gauge | — | Credit ceiling for preallocated journal segments. |
@@ -151,3 +156,31 @@ every h2 yield, including control frames, without waiting for the producer to
 drop. On forced shutdown `counter.stop()` returns the frozen byte count and
 prevents later yields, including queued CANCEL. A normal caller cancellation
 still allows a bounded tail. Round any packet overhead once per attempt.
+
+## Stage latency
+
+Compare p99 over the same time window. For example, query the outer with
+`histogram_quantile(0.99, sum by (instance, stage, class, le) (rate(narrows_outer_stage_seconds_bucket[5m])))`.
+The outer class follows the admitted upload's WAN size or reservation bound
+(small through 64 KiB, large above), even on the fallback lane.
+
+| Role | Stage | Interval |
+| --- | --- | --- |
+| Relay | `prepare` | Attempt start to first upload yield to h2, once even when the relay replans. |
+| Relay | `admit` | Each RESERVE yield to ADMIT arrival. Direct uploads skip this. |
+| Relay | `remote` | Final END yield to first EVENT arrival, including both links. |
+| Outer | `queue` | Admission to the first successful WAN h2 write of OPEN, including time waiting for a reserved upload. |
+| Outer | `drain` | First successful WAN h2 write of OPEN to the write of END for that upload. Includes pacing, back-pressure, transfer time and waits for GRANT. Zero when both share a batch. BASE queries have no END. |
+| Outer | `hold` | First EVENT arriving from the lane to yielding its compressed batch to relay h2. |
+| Inner | `rebuild` | END at the bridge to release of the verified last byte to the upstream writer, or dispatch of a verified empty request. |
+| Inner | `connect` | Successful DNS, TCP and optional TLS setup. |
+| Inner | `upstream` | Release to first upstream response body byte. |
+| Inner | `hold` | First upstream body byte to handing the compressed first EVENT batch to WAN h2, including IR encoding and local IPC. |
+
+A stage needs both endpoints in order. Empty responses have no first body byte.
+An early response before release has no `upstream` sample. The inner worker
+reports `connect` with its periodic pool statistics, about once per second.
+Intervals use local monotonic clocks and can overlap, so do not add them.
+If only relay `remote` rises, check both networks. A rise in inner `upstream`
+points to the upstream. For a rise in outer `queue`, compare small and large
+traffic with the paced WAN rate.

@@ -127,6 +127,7 @@ impl Connection {
         let mut routes = self.routes.lock().unwrap();
         let id = frame.1;
         let Some(route) = routes.get(&id) else { return };
+        route.stream.received(frame.0, arrival);
         route.stream.meter.download(frame.0, size);
         // Only these replies prove that the upstream request has not
         // committed. Losing READY itself must not invite another attempt.

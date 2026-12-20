@@ -321,7 +321,7 @@ impl InnerService {
                         }
                         Notice::Ready(sample)=>{
                             let mut state=self.state.lock().unwrap();
-                            bridge.activate(waiting.take().ok_or_else(||invalid("unexpected worker READY"))?,Some(sample));
+                            bridge.activate(waiting.take().ok_or_else(||invalid("unexpected worker READY"))?,Some(*sample));
                             if process {bridge.configure(state.config.policy.clone())?;}
                             state.generation+=1;
                             state.switching=false;

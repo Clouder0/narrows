@@ -6,7 +6,7 @@ use crate::{
     budget::{Charge, InnerMemory, Pool},
     ensure, invalid,
     queue::MAX_IN_FLIGHT,
-    transport::Downstream,
+    transport::{Downstream, Hold, Queued},
     wire::*,
 };
 use bytes::Buf;
@@ -19,11 +19,11 @@ use std::{
 use tokio::{io::AsyncWriteExt, net::UnixStream, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 pub(super) type Up = mpsc::UnboundedSender<(Frame, Option<Charge>)>;
-type Down = mpsc::Sender<Frame>;
+type Down = mpsc::Sender<Queued>;
 
 const FRAME_OVERHEAD: usize = 128;
 
-pub(crate) fn wan_queues(memory: InnerMemory) -> (Down, Down, Downstream) {
+pub(crate) fn wan_queues(memory: InnerMemory) -> (Down, Down, Downstream<Queued>) {
     // Each queued frame pays at least FRAME_OVERHEAD. Even a burst of
     // tiny events must hit the byte budget before it runs out of slots.
     let slots = memory.lane / FRAME_OVERHEAD;
@@ -45,7 +45,10 @@ struct Lane {
 impl Lane {
     // Never wait for WAN capacity on a worker's shared read loop. After
     // losing a frame, nothing (especially CLOSE) may overtake that gap.
-    fn deliver(&self, tx: &Down, mut frame: Frame) {
+    fn deliver(&self, tx: &Down, frame: Frame) {
+        self.deliver_timed(tx, frame, None);
+    }
+    fn deliver_timed(&self, tx: &Down, mut frame: Frame, hold: Option<Hold>) {
         if self.stop.is_cancelled() {
             return;
         }
@@ -58,7 +61,7 @@ impl Lane {
         };
         if let Ok(permit) = self.credit.take(limit, cost) {
             frame.2 = crate::held_bytes(frame.2, permit);
-            if tx.try_send(frame).is_ok() {
+            if tx.try_send(Queued { frame, hold }).is_ok() {
                 return;
             }
         }
@@ -73,13 +76,16 @@ struct Route {
     attempt: u64,
     worker: Up,
     lane: Arc<Lane>,
-    ended: bool,
+    ended: Option<u64>,
+    release: Option<u64>,
+    first: Option<u64>,
+    hold: Option<Hold>,
 }
 
 impl Route {
     fn abort(&self, id: u64) {
         let _ = self.worker.send((Frame::control(CANCEL, id, &[]), None));
-        if !self.ended {
+        if self.ended.is_none() {
             // Unblock a waiting upload without providing a valid END.
             let _ = self.worker.send((Frame::control(END, id, &[1]), None));
         }
@@ -339,7 +345,10 @@ impl LaneRoutes {
                     attempt,
                     worker,
                     lane: self.lane.clone(),
-                    ended: false,
+                    ended: None,
+                    release: None,
+                    first: None,
+                    hold: None,
                 },
             );
             id
@@ -384,7 +393,7 @@ impl LaneRoutes {
             }
         };
         if tag == END {
-            route.ended = true;
+            route.ended = Some(super::status::micros());
         }
         route
             .worker
@@ -405,7 +414,7 @@ pub(super) async fn send(
 
 pub(super) enum Notice {
     Aborted,
-    Ready(Sample),
+    Ready(Box<Sample>),
     Released,
 }
 
@@ -427,7 +436,7 @@ async fn pump(
     let incoming = async {
         let mut input = Frames::default();
         let counters = routes.lock().unwrap().counters.clone();
-        let mut previous = [0; 10];
+        let mut previous = Sample::default();
         while let Some(Frame(tag, id, bytes)) = input.read(&mut read).await? {
             if id == 0 {
                 let event = match tag {
@@ -467,7 +476,7 @@ async fn pump(
                     READY => {
                         let sample = Sample::decode(&bytes)?;
                         counters.merge(&mut previous, sample);
-                        Notice::Ready(sample)
+                        Notice::Ready(Box::new(sample))
                     }
                     CLOSE => Notice::Released,
                     _ => return Err(invalid("unknown worker notice tag")),
@@ -496,15 +505,49 @@ async fn pump(
                 });
                 failed(&counters, who, lane, remote, reason);
             }
-            let Some(r) = routes.by_local.get(&id) else {
+            let Some(r) = routes.by_local.get_mut(&id) else {
                 continue;
             };
+            // READY is priority traffic. The first body byte marker on
+            // the data FIFO can arrive before it, so join in either order.
+            let mut bytes = bytes;
+            if matches!(tag, READY | ADMIT) {
+                let at = u64::from_le_bytes(
+                    bytes
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| invalid("invalid worker timestamp"))?,
+                );
+                if tag == READY {
+                    if let Some(end) = r.ended {
+                        counters.rebuild.observe(at.saturating_sub(end));
+                    }
+                    r.release = Some(at);
+                } else {
+                    r.first = Some(at);
+                    let age = super::status::micros().saturating_sub(at);
+                    r.hold = Some(Hold::new(
+                        tokio::time::Instant::now() - std::time::Duration::from_micros(age),
+                        &counters.hold,
+                    ));
+                }
+                if let (Some(start), Some(first)) = (r.release, r.first)
+                    && first >= start
+                {
+                    counters.upstream.observe(first - start);
+                }
+                if tag == ADMIT {
+                    continue;
+                }
+                bytes = bytes::Bytes::new();
+            }
+            let hold = if tag == EVENT { r.hold.take() } else { None };
             let tx = if matches!(tag, BASE | MISS | READY | STORED | GRANT) {
                 &r.lane.control
             } else {
                 &r.lane.data
             };
-            r.lane.deliver(tx, Frame(tag, r.remote, bytes));
+            r.lane.deliver_timed(tx, Frame(tag, r.remote, bytes), hold);
             if matches!(tag, BASE | MISS | CLOSE) {
                 routes.remove(id);
             }

@@ -80,10 +80,17 @@ impl Outer {
         r.counter("uplink_bytes_total", up);
         r.counter("downlink_bytes_total", down);
         r.counter("unknown_frames_total", self.unknown.load(Relaxed));
-        r.counter("small_uploads_total", self.timing.count.load(Relaxed));
-        r.gauge(
-            "small_upload_max_seconds",
-            self.timing.max_us.load(Relaxed) as f64 / 1e6,
+        r.stages(
+            ["small", "large"]
+                .into_iter()
+                .zip(&self.timing)
+                .flat_map(|(class, t)| {
+                    [
+                        ("queue", Some(class), &t.queue),
+                        ("drain", Some(class), &t.drain),
+                        ("hold", Some(class), t.hold.as_ref()),
+                    ]
+                }),
         );
         r.reasons("failures_total", failures);
         r

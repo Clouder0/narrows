@@ -19,7 +19,6 @@ fn job(id: u64, lane: usize, n: usize) -> Job {
         deadline: Instant::now() + Duration::from_secs(119),
         cancelled: false,
         tail: 1 << 20,
-        timing: None,
         // As if the inner had granted it all; window tests set their own.
         credit: usize::MAX,
         held: None,

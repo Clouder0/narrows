@@ -23,6 +23,7 @@ pub(super) struct Upstream {
     #[cfg(any(test, fuzzing))]
     pub(super) dial: Option<std::net::SocketAddr>,
     pub(super) tls: TlsConnector,
+    pub(super) connect: Arc<crate::observe::Histogram>,
     remote_write: Duration,
 }
 
@@ -34,8 +35,12 @@ impl Upstream {
             tls: upstream_tls(RootCertStore::from_iter(
                 webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
             )),
+            connect: Default::default(),
             remote_write: Duration::from_millis(write_ms.get().into()),
         }
+    }
+    pub(super) fn set_write_timeout(&mut self, ms: std::num::NonZeroU32) {
+        self.remote_write = Duration::from_millis(ms.get().into());
     }
     pub(super) fn write_budget(&self, https: bool, peer: std::net::IpAddr) -> Duration {
         if https || !crate::transport::private_address(peer) {
@@ -117,9 +122,13 @@ pub(super) async fn send_upstream(
     upstream: Upstream,
     connected: oneshot::Sender<Duration>,
 ) -> Result<(), Reason> {
+    let start = tokio::time::Instant::now();
     let (socket, limit) = connect(&open, &upstream)
         .await
         .map_err(|_| Reason::InnerUpstreamConnect)?;
+    upstream
+        .connect
+        .interval(start, tokio::time::Instant::now());
     match socket {
         Connected::Tls(stream) => {
             let _ = connected.send(limit);
@@ -255,6 +264,7 @@ async fn forward(
     enqueue(output, queued, HEADERS, id, headers.len(), || headers)
         .await
         .map_err(internal)?;
+    let mut first = true;
     let mut encoder = ir::Encoder::default();
     let event = async |record: ir::Record<'_>| {
         enqueue(output, queued, EVENT, id, record.len(), || record.encode()).await
@@ -265,6 +275,17 @@ async fn forward(
                 let Ok(data) = frame.into_data() else {
                     continue;
                 };
+                if first && !data.is_empty() {
+                    first = false;
+                    // Precede the first EVENT on the same IPC FIFO, including
+                    // time waiting for the IR encoder to finish its first record.
+                    let at = super::status::micros();
+                    enqueue(output, queued, ADMIT, id, 8, || {
+                        Bytes::copy_from_slice(&at.to_le_bytes())
+                    })
+                    .await
+                    .map_err(internal)?;
+                }
                 let mut input = data.as_ref();
                 while !input.is_empty() {
                     if let Some(record) = encoder.next(&mut input, sse) {

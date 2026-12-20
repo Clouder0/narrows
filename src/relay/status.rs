@@ -8,6 +8,9 @@ pub(super) struct Outcomes {
     pub(super) complete: AtomicU64,
     pub(super) cancelled: AtomicU64,
     pub(super) failures: crate::reason::Counts,
+    pub prepare: Histogram,
+    pub admit: Histogram,
+    pub remote: Histogram,
     pub uplink: Histogram,
     first: Histogram,
     end: Histogram,
@@ -20,6 +23,9 @@ impl Default for Outcomes {
             complete: Default::default(),
             cancelled: Default::default(),
             failures: Default::default(),
+            prepare: Default::default(),
+            admit: Default::default(),
+            remote: Default::default(),
             uplink: Histogram::bytes(),
             first: Histogram::latency(),
             end: Histogram::latency(),
@@ -36,7 +42,7 @@ pub(super) struct Completion {
     // The request may have reached the upstream: END left or HEADERS came.
     pub released: bool,
     recorded: bool,
-    start: Instant,
+    pub start: Instant,
     pub ready: Instant,
     first: bool,
     remaining: Option<u64>,
@@ -320,6 +326,11 @@ impl Relay {
         );
         let o = &stats.outcomes;
         r.reasons("attempts_total", o.attempts());
+        r.stages([
+            ("prepare", None, &o.prepare),
+            ("admit", None, &o.admit),
+            ("remote", None, &o.remote),
+        ]);
         r.histogram("attempt_uplink_bytes", &o.uplink);
         r.histogram("first_byte_seconds", &o.first);
         r.histogram("end_seconds", &o.end);

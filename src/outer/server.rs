@@ -76,7 +76,7 @@ async fn accept_inner(
                 .body(())
                 .unwrap();
             let open = async {
-                let (response, stream) = client
+                let (response, mut stream) = client
                     .send_request(request, false)
                     .map_err(|_| invalid("WAN h2 POST failed"))?;
                 let response = response
@@ -89,7 +89,18 @@ async fn accept_inner(
                     _ => return Err(invalid("invalid WAN lane header")),
                 };
                 let mut body = response.into_body();
-                let (volume, rest) = read_hello(&mut body, &outer).await?;
+                let (volume, rest) = match read_hello(&mut body, &outer).await {
+                    Err(e) if is_mismatch(&e) => {
+                        // Drive the connection (under the handshake deadline) until
+                        // the peer sees our fingerprint and closes its side.
+                        stream
+                            .send_data(Frame::control(HELLO, 0, OUTER).bytes(), true)
+                            .map_err(|_| invalid("WAN refusal send failed"))?;
+                        let _ = std::future::poll_fn(|cx| stream.poll_reset(cx)).await;
+                        return Err(e);
+                    }
+                    other => other?,
+                };
                 Ok::<_, io::Error>((stream, body, lane, volume, rest))
             };
             let (stream, body, lane, volume, rest) = tokio::select! {
@@ -118,7 +129,7 @@ async fn accept_inner(
     let _client = client;
     let monitor = outer.clone();
     let mut frames = decode(
-        || (),
+        tokio::time::Instant::now,
         outer.unknown.clone(),
         futures_util::stream::iter((!rest.is_empty()).then_some(Ok(rest)))
             .chain(incoming(body).inspect(move |bytes| {
@@ -127,8 +138,7 @@ async fn accept_inner(
                 }
             }))
             .boxed(),
-    )
-    .map(|r| r.map(|(frame, ..)| frame));
+    );
     let active = outer.online(lane, stream, volume)?;
     let _offline = scopeguard::guard((), |_| outer.offline(&active));
     let measure = async {
@@ -144,7 +154,8 @@ async fn accept_inner(
     };
     let receive = async {
         while let Some(frame) = frames.next().await {
-            outer.receive(&active, frame?)?;
+            let (frame, _, arrival) = frame?;
+            outer.received(&active, frame, arrival)?;
         }
         Err(invalid("WAN downlink closed"))
     };
@@ -199,7 +210,7 @@ pub(crate) fn relay_server() -> hyper::server::conn::http2::Builder<TokioExecuto
 async fn request(
     outer: Arc<Outer>,
     connection: Arc<RelayConnection>,
-    down: Arc<std::sync::Mutex<Option<Downstream>>>,
+    down: Arc<std::sync::Mutex<Option<Downstream<Queued>>>>,
     req: Request<Incoming>,
     config: Compression,
     guard: Arc<crate::budget::Charge>,
@@ -213,7 +224,18 @@ async fn request(
                 .take()
                 .ok_or_else(|| invalid("duplicate relay control stream"))?;
             let mut stream = upstream(req.into_body(), outer.unknown.clone());
-            hello(&mut stream, RELAY, false).await?;
+            if let Err(e) = hello(&mut stream, RELAY, false).await {
+                if !is_mismatch(&e) {
+                    return Err(e);
+                }
+                // Send one unbound HELLO in the usual compressed response.
+                // Never register the incompatible relay.
+                let hello = Frame(HELLO, 0, [OUTER, &[0; 16]].concat().into());
+                let bytes = config.encoder()?.compress(&hello.bytes())?;
+                return Ok(Response::new(crate::stream_body(
+                    futures_util::stream::once(async move { Ok(bytes) }),
+                )));
+            }
             outer.register(&connection)?;
             let output = RelayOutput {
                 connection: guard,

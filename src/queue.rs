@@ -5,10 +5,7 @@
 //! window held by an unread body is always released.
 use crate::{FLUSH, reason::Reason, wire::*};
 use futures_util::stream::BoxStream;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering::Relaxed},
-};
+use std::sync::{Arc, atomic::Ordering::Relaxed};
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -29,8 +26,9 @@ const _: () = assert!(SMALL_UPLOAD <= DIRECT_UPLOAD);
 
 #[derive(Default)]
 pub struct Timings {
-    pub count: AtomicU64,
-    pub max_us: AtomicU64,
+    pub queue: crate::observe::Histogram,
+    pub drain: crate::observe::Histogram,
+    pub hold: Arc<crate::observe::Histogram>,
 }
 
 // Set when an upload may have a frame: its relay body woke it, a GRANT
@@ -75,20 +73,30 @@ pub struct Job {
     pub deadline: Instant,
     pub cancelled: bool,
     pub tail: usize,
-    pub timing: Option<Arc<Timings>>,
     // Piece cost the inner can still take (wire::INITIAL_WINDOW at first).
     pub credit: usize,
     // A relay frame read but beyond the credit, sent after the next GRANT.
     pub held: Option<Frame>,
 }
 
+pub enum Mark {
+    Open(u64, Instant),
+    End(u64),
+}
+
 impl Job {
-    fn poll(&mut self, cx: &mut Context<'_>, out: &mut Vec<u8>) -> Poll<bool> {
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut Vec<u8>,
+        marks: &mut Vec<Mark>,
+    ) -> Poll<bool> {
         if self.open.as_ref().is_some_and(|f| f.0 == RESERVE) {
             return Poll::Pending; // Outer::upload wakes us after encoding.
         }
         if let Some(open) = self.open.take() {
             open.write(out);
+            marks.push(Mark::Open(self.id, self.at));
             if self.cancelled {
                 Frame::control(CANCEL, self.id, &[]).write(out);
             }
@@ -125,6 +133,9 @@ impl Job {
             if n <= self.remaining && (end || n < self.remaining) {
                 self.remaining -= n;
                 frame.write(out);
+                if end {
+                    marks.push(Mark::End(self.id));
+                }
                 return Poll::Ready(end);
             }
         }
@@ -170,6 +181,8 @@ struct Class {
     active: VecDeque<i64>,
     tenants: HashMap<i64, Tenant>,
     pending: usize,
+    // The OPENs and ENDs in this batch. A failed h2 write counts neither.
+    marks: Vec<Mark>,
 }
 impl Class {
     fn push(&mut self, tenant_id: i64, job: Job) {
@@ -218,7 +231,7 @@ impl Class {
                 }
                 job.wake.scheduler.register(cx.waker());
                 let waker = futures_util::task::waker(job.wake.clone());
-                match job.poll(&mut Context::from_waker(&waker), buf) {
+                match job.poll(&mut Context::from_waker(&waker), buf, &mut self.marks) {
                     Poll::Ready(done) => {
                         // It may have another frame on its next turn.
                         job.wake.set();
@@ -233,12 +246,6 @@ impl Class {
                 self.pending -= before - job.pending();
                 a.deficit -= (buf.len() - offset) as isize;
                 if done {
-                    if let Some(timing) = &job.timing {
-                        timing
-                            .max_us
-                            .fetch_max(job.at.elapsed().as_micros() as u64, Relaxed);
-                        timing.count.fetch_add(1, Relaxed);
-                    }
                     self.pending -= job.pending();
                     if a.jobs.is_empty() {
                         self.tenants.remove(&tenant_id);
@@ -469,6 +476,12 @@ impl Queue {
     pub fn is_empty(&self) -> bool {
         self.control.is_empty() && self.pending() == [0, 0]
     }
+    pub fn written(&mut self) -> impl Iterator<Item = (usize, Mark)> {
+        [&mut self.small, &mut self.large]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(class, q)| q.marks.drain(..).map(move |mark| (class, mark)))
+    }
     pub fn batch(
         &mut self,
         cx: &mut Context<'_>,
@@ -477,6 +490,8 @@ impl Queue {
         large_ready: [bool; 2],
         percent: usize,
     ) -> Option<usize> {
+        self.small.marks.clear();
+        self.large.marks.clear();
         if let Some(i) = self.control.iter().position(|(l, _)| ready[*l]) {
             let (lane, frame) = self.control.remove(i).unwrap();
             frame.write(buf);

@@ -1,4 +1,6 @@
 //! Real CLI listeners, parent/worker IPC and signal publication under concurrent HTTP.
+#[path = "observability/drill.rs"]
+mod drill;
 pub mod support;
 use http::{Request, Response};
 use hyper_util::rt::TokioIo;
@@ -23,6 +25,7 @@ const ADMIN: &str = "[admin]\nlisten='127.0.0.1:0'\n";
 const TLS: &str = "[tls]\ncert='node.pem'\nkey='node.key'\nca='node.pem'\n";
 struct Node {
     child: support::Process,
+    logs: support::Lines,
     path: PathBuf,
     admin: SocketAddr,
     ports: Vec<SocketAddr>,
@@ -30,16 +33,20 @@ struct Node {
 
 impl Node {
     fn start(root: &Path, role: &str, text: &str) -> Self {
+        Self::binary(root, role, text, Path::new(BIN))
+    }
+    fn binary(root: &Path, role: &str, text: &str, bin: &Path) -> Self {
         let path = root.join(format!("{role}.toml"));
         fs::write(&path, text).unwrap();
         let mut child = support::spawn(
-            Command::new(BIN)
+            Command::new(bin)
                 .arg(role)
                 .arg(&path)
                 .current_dir(root)
                 .env("TOKIO_WORKER_THREADS", "2")
                 .stdout(Stdio::piped()),
         );
+        let logs = support::Lines::new(child.stderr.take().unwrap(), |_| {});
         let mut ports = vec![];
         let lines = support::Lines::new(child.stdout.take().unwrap(), |_| {});
         let admin = loop {
@@ -51,6 +58,7 @@ impl Node {
         };
         Self {
             child,
+            logs,
             path,
             admin,
             ports,
@@ -171,7 +179,7 @@ async fn live_configuration_and_metrics() {
         "listen='127.0.0.1:0'\nouter='{}'\nallow_anonymous=true\nmemory_bytes=134217728\nmax_body_bytes=1024\n{ADMIN}{TLS}[[routes]]\nprefix='/'\ntarget='http://{a}'\n",
         outer.ports[0]
     );
-    let mut relay = Node::start(root, "relay", &relay_file);
+    let relay = Node::start(root, "relay", &relay_file);
     let addr = relay.ports[0];
     relay
         .wait("the relay to see outer", |s| s["peers"]["outer"] == true)
@@ -266,7 +274,13 @@ async fn live_configuration_and_metrics() {
             .unwrap()
             .contains("restart required: memory_bytes")
     );
-    for (key, mib) in [("uploads", 16), ("downlink_queue", 32), ("ipc", 16)] {
+    for (key, mib) in [
+        ("uploads", 16),
+        ("downlink_queue", 32),
+        ("ipc", 16),
+        ("rebuild", 160),
+        ("replies", 8),
+    ] {
         assert_eq!(snapshot["budgets"][key]["limit_bytes"], mib << 20, "{key}");
     }
     let denied = inner_file.replace(&b.to_string(), "127.0.0.1:1");
@@ -307,12 +321,29 @@ async fn live_configuration_and_metrics() {
         metrics.contains("narrows_inner_stored_total 6\n"),
         "{metrics}"
     );
+    // Six requests had a nonempty response, two died at the allowlist.
+    // All counts (including worker samples) survive handover.
+    for stage in ["rebuild", "connect", "upstream", "hold"] {
+        assert!(
+            metrics.contains(&format!(
+                "narrows_inner_stage_seconds_count{{stage=\"{stage}\"}} 6\n"
+            )),
+            "{stage}: {metrics}"
+        );
+    }
+    assert!(delivered.contains("narrows_relay_stage_seconds_count{stage=\"prepare\"} 8\n"));
+    assert!(delivered.contains("narrows_relay_stage_seconds_count{stage=\"remote\"} 6\n"));
+    assert!(delivered.contains("narrows_relay_stage_seconds_count{stage=\"admit\"} 0\n"));
+    let outer_metrics = outer.get("/metrics").await.1;
+    assert!(
+        outer_metrics
+            .contains("narrows_outer_stage_seconds_count{stage=\"hold\",class=\"small\"} 6\n")
+    );
     drop(outer);
     inner.ready(false).within("inner.ready(false)").await;
     relay.ready(false).within("relay.ready(false)").await;
-    let stderr = relay.child.stderr.take().unwrap();
-    drop(relay);
-    let log = std::io::read_to_string(stderr).unwrap();
+    drop(relay.child);
+    let log = relay.logs.collect();
     assert_eq!(log.matches("config reload success").count(), 2, "{log}");
     for reason in [
         "invalid relay TOML",
@@ -349,7 +380,7 @@ fn check_metrics(body: &str) {
 }
 
 #[test]
-fn dashboard_only_queries_documented_samples() {
+fn dashboard_and_alerts_only_query_documented_samples() {
     let mut series = BTreeSet::new();
     for line in include_str!("metrics.txt").lines() {
         let (name, kind) = line.split_once(' ').unwrap();
@@ -361,21 +392,46 @@ fn dashboard_only_queries_documented_samples() {
             series.insert(name.to_string());
         }
     }
+    let check = |expr: &str| {
+        let mut found = false;
+        for name in expr
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|s| s.starts_with("narrows_"))
+        {
+            assert!(series.contains(name), "unknown metric {name}: {expr}");
+            found = true;
+        }
+        assert!(found, "no Narrows series: {expr}");
+    };
+    let rules = include_str!("../examples/prometheus-rules.yml");
+    let mut names = BTreeSet::new();
+    for rule in rules.split("- alert: ").skip(1) {
+        names.insert(rule.lines().next().unwrap());
+        check(
+            rule.split_once("expr:")
+                .unwrap()
+                .1
+                .split("annotations:")
+                .next()
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        names,
+        BTreeSet::from([
+            "NarrowsFailures",
+            "NarrowsRestart",
+            "NarrowsDown",
+            "NarrowsPeerVersion",
+            "NarrowsStore"
+        ])
+    );
     let dashboard: Value = serde_json::from_str(include_str!("../examples/grafana.json")).unwrap();
     let panels = dashboard["panels"].as_array().unwrap();
     assert!(!panels.is_empty());
     for panel in panels {
         for target in panel["targets"].as_array().unwrap() {
-            let expr = target["expr"].as_str().unwrap();
-            let mut found = false;
-            for name in expr
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .filter(|s| s.starts_with("narrows_"))
-            {
-                assert!(series.contains(name), "unknown metric {name}: {expr}");
-                found = true;
-            }
-            assert!(found, "no Narrows series: {expr}");
+            check(target["expr"].as_str().unwrap());
         }
     }
 }

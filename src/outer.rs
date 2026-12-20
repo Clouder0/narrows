@@ -1,6 +1,7 @@
 //! The outer owns the WAN byte budget. Neither fingerprints nor application
 //! payloads are interpreted here. Every relay and WAN connection has its own
 //! stream-id namespace and compression context.
+use crate::transport::{Hold, Queued};
 use crate::{
     Volume,
     budget::{OuterMemory as Memory, Pool, WaitingPool},
@@ -35,15 +36,15 @@ pub use limits::OuterLimits;
 
 pub struct RelayConnection {
     pub stop: CancellationToken,
-    data_tx: mpsc::Sender<Frame>,
-    control_tx: mpsc::Sender<Frame>,
+    data_tx: mpsc::Sender<Queued>,
+    control_tx: mpsc::Sender<Queued>,
     credit: Pool,
     memory: Memory,
 }
 impl RelayConnection {
     pub fn new(
-        data_tx: mpsc::Sender<Frame>,
-        control_tx: mpsc::Sender<Frame>,
+        data_tx: mpsc::Sender<Queued>,
+        control_tx: mpsc::Sender<Queued>,
         outer: &Outer,
     ) -> Self {
         Self {
@@ -54,7 +55,10 @@ impl RelayConnection {
             stop: CancellationToken::new(),
         }
     }
-    fn deliver(&self, mut frame: Frame) {
+    fn deliver(&self, frame: Frame) {
+        self.deliver_timed(frame, None);
+    }
+    fn deliver_timed(&self, mut frame: Frame, hold: Option<Hold>) {
         let (tx, limit) = if matches!(frame.0, REFUSED | HELLO | ADMIT) {
             (&self.control_tx, self.memory.queue)
         } else {
@@ -62,7 +66,7 @@ impl RelayConnection {
         };
         if let Ok(permit) = self.credit.take(limit, frame.2.len() + 128) {
             frame.2 = crate::held_bytes(frame.2, permit);
-            if tx.try_send(frame).is_ok() {
+            if tx.try_send(Queued { frame, hold }).is_ok() {
                 return;
             }
         }
@@ -80,6 +84,8 @@ struct Route {
     connection: Arc<RelayConnection>,
     local: u64,
     query_size: usize,
+    first_event: Option<usize>,
+    opened: Option<Instant>,
     tail: usize,
     cancelled: bool,
 }
@@ -142,6 +148,28 @@ struct Stall {
 
 // " reason=count" for each nonzero refusal count.
 impl State {
+    // The pull scheduler may leave a ready END in h2 throughout pacing.
+    // Measure between successful writes, including zero for a single batch.
+    fn written(&mut self, timing: &[crate::queue::Timings; 2]) {
+        use crate::queue::Mark;
+        let now = Instant::now();
+        for (class, mark) in self.queue.written() {
+            match mark {
+                Mark::Open(id, admitted) => {
+                    timing[class].queue.interval(admitted, now);
+                    if let Some(route) = self.routes.get_mut(&id) {
+                        route.opened = Some(now);
+                    }
+                }
+                Mark::End(id) => {
+                    if let Some(start) = self.routes.get(&id).and_then(|r| r.opened) {
+                        timing[class].drain.interval(start, now);
+                    }
+                }
+            }
+        }
+    }
+
     fn usable(&self, lane: usize, now: Instant) -> bool {
         self.lanes[lane].as_ref().is_some_and(|l| l.fresh(now))
     }
@@ -187,7 +215,7 @@ impl State {
             // Best-effort telemetry must not disconnect a slow relay.
             let _ = connection
                 .control_tx
-                .try_send(Frame::control(STALL, 0, &[]));
+                .try_send(Frame::control(STALL, 0, &[]).into());
         }
         Some(Stall {
             paced: self.paced(cap),
@@ -338,7 +366,7 @@ struct At {
 }
 
 pub struct Outer {
-    timing: Arc<crate::queue::Timings>,
+    timing: [crate::queue::Timings; 2],
     unknown: Unknown,
     handshake_errors: std::sync::atomic::AtomicU64,
     handshakes: Arc<handshakes::Handshakes>,
@@ -508,7 +536,11 @@ impl Outer {
         state.downlink += n as u64;
         state.download.add(Instant::now(), n)
     }
-    pub fn receive(&self, active: &Active, mut frame: Frame) -> io::Result<()> {
+    #[cfg(any(test, fuzzing))]
+    pub fn receive(&self, active: &Active, frame: Frame) -> io::Result<()> {
+        self.received(active, frame, Instant::now())
+    }
+    fn received(&self, active: &Active, mut frame: Frame, arrival: Instant) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         ensure(!active.stop.is_cancelled(), "frame on stopped WAN lane")?;
         let lane = active.lane;
@@ -542,7 +574,7 @@ impl Outer {
             return Ok(());
         }
         let id = frame.1;
-        let Some(r) = state.routes.get(&id) else {
+        let Some(r) = state.routes.get_mut(&id) else {
             return Ok(());
         };
         ensure(
@@ -573,7 +605,14 @@ impl Outer {
             self.changed.notify_one();
             return Ok(());
         }
-        r.connection.deliver(frame);
+        let hold = if frame.0 == EVENT {
+            r.first_event
+                .take()
+                .map(|class| Hold::new(arrival, &self.timing[class].hold))
+        } else {
+            None
+        };
+        r.connection.deliver_timed(frame, hold);
         if terminal {
             state.remove(id, false);
             self.changed.notify_one();
@@ -630,6 +669,7 @@ impl Outer {
                     .send_data(buf.into(), false)
                     .is_ok()
                 {
+                    state.written(&self.timing);
                     state.uplink += n as u64;
                     state.sent(n, settings.rate_bytes_per_second);
                 }

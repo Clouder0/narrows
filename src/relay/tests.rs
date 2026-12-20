@@ -279,7 +279,9 @@ async fn colliding_part_misses_once_and_the_repaired_hint_copies() {
                 let Frame(tag, stream, data) =
                     replies.recv().within("a reply from inner").await.unwrap();
                 assert_eq!(stream, id);
-                peer.reply(tag, id, data);
+                if tag != ADMIT {
+                    peer.reply(tag, id, if tag == READY { Bytes::new() } else { data });
+                }
                 if matches!(tag, MISS | CLOSE) {
                     break tag;
                 }
@@ -846,5 +848,38 @@ fn a_close_payload_names_the_deciding_reason() {
     );
     for bad in [&[][..], &[0x45], &[0x2b, 0], &[0xff]] {
         assert_eq!(reason(bad), Err(Reason::RelayProtocol), "{bad:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stage_admit_and_remote_exclude_base_and_ready_delays() {
+    for (admit, remote) in [(17, 0), (0, 31)] {
+        let mut peer = Peer::new().await;
+        let task = peer.attempt(12, Arc::new(()));
+        let (ask, open, _) = peer.next().await;
+        assert_eq!(open.base, Base::Ask);
+        tokio::time::advance(Duration::from_millis(43)).await;
+        peer.reply(BASE, ask, Bytes::new());
+        let reserve = peer.open.recv().within("RESERVE").await.unwrap();
+        assert_eq!(reserve[0].0, RESERVE);
+        let id = reserve[0].1;
+        tokio::time::advance(Duration::from_millis(admit)).await;
+        peer.reply(ADMIT, id, Bytes::new());
+        let frames = peer.open.recv().within("OPEN after ADMIT").await.unwrap();
+        assert_eq!(frames.last().unwrap().0, END);
+        tokio::time::advance(Duration::from_millis(remote)).await;
+        peer.reply(READY, id, Bytes::new());
+        peer.headers(id);
+        peer.reply(EVENT, id, Bytes::from_static(b"\0\0x"));
+        tokio::time::advance(Duration::from_millis(20)).await;
+        peer.reply(EVENT, id, Bytes::from_static(b"\x01\0y"));
+        peer.reply(CLOSE, id, vec![OK]);
+        let response = task.within("response").await.unwrap().unwrap();
+        assert_eq!(bytes(response).await, "xy");
+        let t = &peer.relay.shared.stats.outcomes;
+        for (h, delay) in [(&t.prepare, 0), (&t.admit, admit), (&t.remote, remote)] {
+            assert_eq!(h.count(), 1);
+            assert_eq!(h.snapshot()[13], delay * 1000);
+        }
     }
 }

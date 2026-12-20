@@ -2,6 +2,7 @@ check:
     cargo fmt --all --check
     cargo clippy --all-targets --locked -- -D warnings
     cargo test --locked
+    python3 -B scripts/test-skew.py
     cargo build --locked --bin narrows
     python3 -B bench/check.py
 

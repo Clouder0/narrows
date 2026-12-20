@@ -45,8 +45,10 @@ for command in relay outer inner dump check; do
     "$bin" "$command" --help >/dev/null
 done
 install -m 0644 LICENSE-APACHE LICENSE-MIT README.md "$root/"
-install -m 0644 docs/glossary.md "$root/docs/"
-install -m 0644 examples/{relay,outer,inner}.toml "$root/examples/"
+install -m 0644 docs/{glossary,configuration,metrics,operations}.md "$root/docs/"
+mkdir -p "$root/docs/design"
+install -m 0644 docs/design/{observability,uplink}.md "$root/docs/design/"
+install -m 0644 examples/{relay,outer,inner}.toml examples/{grafana.json,prometheus-rules.yml} "$root/examples/"
 
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
     -C "$stage" -cf - "$name" | gzip -n > "$stage/$name.tar.gz"

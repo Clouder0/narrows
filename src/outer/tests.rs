@@ -45,8 +45,8 @@ fn connection(
     outer: &Outer,
 ) -> (
     Arc<RelayConnection>,
-    mpsc::Receiver<Frame>,
-    mpsc::Receiver<Frame>,
+    mpsc::Receiver<Queued>,
+    mpsc::Receiver<Queued>,
 ) {
     let (tx, rx) = mpsc::channel(10);
     let (priority, control) = mpsc::channel(10);
@@ -485,7 +485,7 @@ mod reasons;
 async fn advertise_only_a_live_writer_and_withdraw_the_last_lane() {
     let outer = Outer::new(Default::default());
     let (relay, _data, mut messages) = connection(&outer);
-    let hello = |msg: Frame| {
+    let hello = |msg: Queued| {
         assert_eq!(msg.0, HELLO);
         msg.2[OUTER.len()..] != [0; 16]
     };
@@ -666,62 +666,66 @@ async fn lane_frames_are_checked_and_only_close_full_refuses() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_uploads_up_to_the_small_limit_are_timed() {
+async fn drain_includes_pacing_between_open_and_end() {
     let outer = Outer::new(Default::default());
     let (_lane, mut rx) = receiving_lane(&outer).await;
     let (relay, _data, _ctl) = connection(&outer);
     // Admission size: the relay bytes plus the 19-byte forwarded OPEN. An
-    // upload of exactly SMALL_UPLOAD is timed (anything larger needs RESERVE
+    // upload of exactly SMALL_UPLOAD is small (anything larger needs RESERVE
     // while SMALL_UPLOAD equals DIRECT_UPLOAD).
-    let small = crate::queue::SMALL_UPLOAD - 19;
-    for (id, n, timed) in [(1, small, 1)] {
-        // BODY frames of 4 bytes framing each, then a 3-byte END.
-        let mut frames = vec![];
-        let mut left = n - 3;
-        while left > 0 {
-            let len = if left <= 16004 { left - 4 } else { 16000 };
-            frames.push(Frame(BODY, id, vec![0; len].into()));
-            left -= len + 4;
-        }
-        frames.push(Frame::control(END, id, &[]));
-        assert_eq!(frames.iter().map(Frame::len).sum::<usize>(), n);
-        let count = frames.len() as u32;
-        let open = [
-            &(n as u32).to_le_bytes()[..],
-            &count.to_le_bytes(),
-            &1i64.to_le_bytes(),
-            &0u64.to_le_bytes(),
-        ]
-        .concat();
-        let upload = stream::iter(
-            std::iter::once(Frame(OPEN, id, open.into()))
-                .chain(frames)
-                .map(Ok),
-        )
-        .boxed();
-        outer
-            .upload(&relay, upload)
-            .within("outer.upload(&relay, upload)")
-            .await
-            .unwrap();
-        let ended = async { while rx.recv().await.unwrap().0 != END {} };
-        tokio::select! {
-            _ = outer.schedule() => panic!("scheduler stopped"),
-            _ = ended.within("the upload END on the WAN") => {}
-        }
-        let count = outer
-            .timing
-            .count
-            .load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(count, timed, "{n}");
+    let n = crate::queue::SMALL_UPLOAD - 19;
+    let id = 1;
+    // BODY frames of 4 bytes framing each, then a 3-byte END.
+    let mut frames = vec![];
+    let mut left = n - 3;
+    while left > 0 {
+        let len = if left <= 16004 { left - 4 } else { 16000 };
+        frames.push(Frame(BODY, id, vec![0; len].into()));
+        left -= len + 4;
     }
-    // The slowest small upload is reported in seconds.
+    frames.push(Frame::control(END, id, &[]));
+    assert_eq!(frames.iter().map(Frame::len).sum::<usize>(), n);
+    let count = frames.len() as u32;
+    let open = [
+        &(n as u32).to_le_bytes()[..],
+        &count.to_le_bytes(),
+        &1i64.to_le_bytes(),
+        &0u64.to_le_bytes(),
+    ]
+    .concat();
+    let upload = stream::iter(
+        std::iter::once(Frame(OPEN, id, open.into()))
+            .chain(frames)
+            .map(Ok),
+    )
+    .boxed();
+    // END is already available. Only the real scheduler's pacing
+    // separates the OPEN batch from the END batch.
+    let start = Instant::now();
     outer
-        .timing
-        .max_us
-        .store(1_500_000, std::sync::atomic::Ordering::Relaxed);
-    let text = outer.report_status().text;
-    assert!(text.contains("small_upload_max_seconds 1.5\n"), "{text}");
+        .upload(&relay, upload)
+        .within("outer.upload(&relay, upload)")
+        .await
+        .unwrap();
+    let ended = async { while rx.recv().await.unwrap().0 != END {} };
+    tokio::select! {
+        _ = outer.schedule() => panic!("scheduler stopped"),
+        _ = ended.within("the upload END on the WAN") => {}
+    }
+    assert_eq!(outer.timing[0].queue.count(), 1);
+    assert_eq!(outer.timing[0].drain.count(), 1);
+    assert_eq!(outer.timing[1].queue.count(), 0);
+    let total = start.elapsed().as_micros() as u64;
+    let queue = outer.timing[0].queue.snapshot()[13];
+    let drain = outer.timing[0].drain.snapshot()[13];
+    assert_eq!(queue, 0);
+    assert!(
+        drain.abs_diff(total) <= 1000,
+        "WAN after {total} us, drain {drain} us"
+    );
+    if !crate::queue::TEST_SMALL_QUEUES {
+        assert!(drain.abs_diff(19000) <= 1000, "drain {drain} us");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -764,4 +768,105 @@ async fn small_uploads_take_lane_0_and_large_ones_lane_1_or_the_other_when_down(
         .await
         .unwrap();
     assert_eq!(lane_of(3), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stages_follow_the_assigned_class_and_successful_h2_handoffs() {
+    use crate::transport::{Compression, Downstream, RelayOutput, send_batches};
+    use http_body_util::BodyExt;
+    for (queue, drain, hold) in [(11, 0, 0), (0, 23, 0), (0, 0, 37)] {
+        let outer = Outer::new(OuterLimits::default());
+        let (lane, _rx) = receiving_lane(&outer).await;
+        let (relay, data, mut control) = connection(&outer);
+        control.try_recv().unwrap();
+        // A reservation on the fallback lane. Even a tiny actual upload
+        // keeps the large class it had on admission.
+        let n = 200_000;
+        let stream = request(1, 1, n)
+            .take(2)
+            .chain(stream::iter([Ok(Frame::control(END, 1, &[]))]))
+            .boxed();
+        outer.upload(&relay, stream).within("admit").await.unwrap();
+        assert_eq!(control.try_recv().unwrap().0, ADMIT);
+        let batch = || {
+            let mut buf = vec![];
+            let mut s = outer.state.lock().unwrap();
+            assert_eq!(
+                s.queue.batch(
+                    &mut std::task::Context::from_waker(std::task::Waker::noop()),
+                    [true; 2],
+                    &mut buf,
+                    [true; 2],
+                    30
+                ),
+                Some(0)
+            );
+            buf
+        };
+        let write = |buf: Vec<u8>| {
+            let mut s = outer.state.lock().unwrap();
+            s.lanes[0]
+                .as_mut()
+                .unwrap()
+                .tx
+                .send_data(buf.into(), false)
+                .unwrap();
+            s.written(&outer.timing);
+        };
+        tokio::time::advance(Duration::from_millis(queue)).await;
+        let open = batch();
+        assert_eq!(open[0], OPEN);
+        write(open);
+        tokio::time::advance(Duration::from_millis(47)).await;
+        let end = batch();
+        assert_eq!(end[0], END);
+        tokio::time::advance(Duration::from_millis(drain)).await;
+        write(end);
+        outer
+            .receive(&lane, Frame::control(HEADERS, 1, b""))
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(59)).await;
+        outer
+            .receive(&lane, Frame::control(EVENT, 1, b"\0\0a"))
+            .unwrap();
+        outer
+            .receive(&lane, Frame::control(EVENT, 1, b"\x01\0b"))
+            .unwrap();
+        outer
+            .receive(&lane, Frame::control(CLOSE, 1, &[OK]))
+            .unwrap();
+        let packed = WaitingPool::new(1 << 20);
+        let credit = packed.wait(1 << 20).within("packed credit").await;
+        let output = RelayOutput {
+            packed,
+            connection: Arc::new(Pool::default().take(1, 1).unwrap()),
+        };
+        let mut body = send_batches(
+            Downstream { control, data },
+            Compression::for_relay(),
+            None,
+            Some(output),
+        );
+        assert!(futures_util::poll!(body.frame()).is_pending());
+        tokio::time::advance(Duration::from_millis(hold)).await;
+        drop(credit);
+        body.frame()
+            .within("compressed relay yield")
+            .await
+            .unwrap()
+            .unwrap();
+        let [small, large] = &outer.timing;
+        for (h, delay) in [
+            (&large.queue, queue),
+            (&large.drain, 47 + drain),
+            (&*large.hold, hold),
+        ] {
+            assert_eq!(h.count(), 1);
+            assert_eq!(h.snapshot()[13], delay * 1000);
+        }
+        assert_eq!(
+            small.queue.count() + small.drain.count() + small.hold.count(),
+            0
+        );
+    }
 }

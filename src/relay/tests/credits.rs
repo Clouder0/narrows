@@ -81,8 +81,10 @@ async fn literal_tail(force: bool) {
             Some(Reporting::Live(uplink)),
             Memory::new(usize::MAX, 1).unwrap(),
             AttemptId(0),
+            tokio::time::Instant::now(),
         ),
         resend: false,
+        timing: Default::default(),
     };
     let mut body = upload_body(meter, 1, upload, permit, token.clone(), None).into_data_stream();
     let mut frames = Frames::default();

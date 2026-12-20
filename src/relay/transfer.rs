@@ -360,6 +360,7 @@ fn reserve_body(
         let id = reserve.1;
         let bytes=reserve.bytes();
         if !meter.emit(bytes.len(), false, None) {return}
+        meter.first(true);
         yield bytes;
         let Ok(grant) = grant.await else { return };
         let Grant {open,source,plan,bound,permit,budget,limit}=grant;
@@ -413,11 +414,13 @@ pub(super) fn upload_body(
             // wait for a second TLS record to finish that request.
             let bytes=crate::held_bytes([&upload.open[..], &upload.body[0].bytes[..]].concat(),permit);
             if !meter.emit(upload.open.len(),false,Some(&upload.body[0])) {return}
+            meter.first(false);
             yield bytes;
             return;
         }
         let open=crate::held_bytes(upload.open,permit.clone());
         if !meter.emit(open.len(),upload.body.is_empty(),None) {return}
+        meter.first(false);
         yield open;
         // Let the h2 writer flush OPEN before polling a large body.
         if upload.body.len()>1 {tokio::task::yield_now().await;}
@@ -517,6 +520,7 @@ async fn uploads(
         let stream = StreamMeter {
             meter: meter.clone(),
             resend: whole,
+            timing: Default::default(),
         };
         let id = conn.next_id();
         meter.at(id);

@@ -2,6 +2,7 @@
 //! yields and received relay frames, even if the caller has already gone.
 use super::Stats;
 use crate::{upload::Block, wire::*};
+use std::sync::OnceLock;
 use std::sync::{
     Arc,
     atomic::{
@@ -9,6 +10,7 @@ use std::sync::{
         Ordering::{AcqRel, Acquire, Relaxed},
     },
 };
+use tokio::time::Instant;
 
 /// Cumulative bytes on the relay hop, before shared downlink zstd.
 /// LIT, COPY, ASK and other upload frames partition the upload. BASE,
@@ -158,6 +160,8 @@ pub type OnFinish = Box<dyn FnOnce(Traffic) + Send + Sync>;
 // The h2 body and the cancellation channel can outlive drive(). The
 // standalone access log and aggregate stats still close at last drop.
 pub(super) struct Meter {
+    start: Instant,
+    prepared: OnceLock<()>,
     pub size: usize,
     pub limits: super::Memory,
     outcomes: Arc<super::status::Outcomes>,
@@ -179,8 +183,11 @@ impl Meter {
         reporting: Option<Reporting>,
         limits: super::Memory,
         id: crate::reason::AttemptId,
+        start: Instant,
     ) -> Arc<Self> {
         Arc::new(Self {
+            start,
+            prepared: OnceLock::new(),
             size,
             limits,
             outcomes: stats.outcomes.clone(),
@@ -253,13 +260,48 @@ impl Drop for Meter {
     }
 }
 
+// Per upload: a replan can have its own RESERVE and END.
+#[derive(Default)]
+pub(super) struct Timing {
+    reserve: OnceLock<Instant>,
+    end: OnceLock<Instant>,
+    first_event: OnceLock<()>,
+}
+
 #[derive(Clone)]
 pub(super) struct StreamMeter {
     pub meter: Arc<Meter>,
     pub resend: bool,
+    pub timing: Arc<Timing>,
 }
 
 impl StreamMeter {
+    pub fn first(&self, reserve: bool) {
+        let now = Instant::now();
+        if self.meter.prepared.set(()).is_ok() {
+            self.meter.outcomes.prepare.interval(self.meter.start, now);
+        }
+        if reserve {
+            let _ = self.timing.reserve.set(now);
+        }
+    }
+    pub fn received(&self, tag: u8, arrival: Instant) {
+        match tag {
+            ADMIT => {
+                if let Some(&start) = self.timing.reserve.get() {
+                    self.meter.outcomes.admit.interval(start, arrival);
+                }
+            }
+            EVENT if self.timing.first_event.get().is_none() => {
+                let _ = self.timing.first_event.set(());
+                if let Some(&start) = self.timing.end.get() {
+                    self.meter.outcomes.remote.interval(start, arrival);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // A combined OPEN + BODY is one h2 yield, as is a borrowed raw
     // payload without its header. Never authorize parts of a yield.
     #[must_use]
@@ -295,6 +337,7 @@ impl StreamMeter {
 
     fn block(&self, b: &Block) {
         if b.end != 0 {
+            let _ = self.timing.end.set(Instant::now());
             self.meter.ended.store(true, Relaxed);
         }
         let t = &self.meter.attempt;

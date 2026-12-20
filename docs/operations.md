@@ -153,8 +153,7 @@ After starting all three:
    address>/readyz` returns `ready`.
 3. Optionally, test the whole path with synthetic data. On the inner's
    side, run `narrows check upstream IP:PORT`. If the inner's `allowlist`
-   is not empty, add that `IP:PORT` to it and reload (an empty list already
-   allows it; adding an entry would block every other target). On a relay
+   does not already allow that `IP:PORT`, add it to the list and reload. On a relay
    host, run
    `narrows check relay OUTER:PORT CA.pem CLIENT.pem CLIENT.key IP:PORT`
    with the relay's certificate files. It connects to the outer as a relay
@@ -222,9 +221,9 @@ narrows has no compatibility between versions: run the same version on
 every relay, the outer and the inner. When the roles connect, the outer
 compares wire formats; on a mismatch it logs `connect failed peer=...
 step=version ... peer speaks a different narrows wire format` and refuses
-the peer, which then logs only that its connection failed
-(`step=protocol`). Versions with the same wire format are not
-refused, but that is no promise that they work together. The inner's store
+the peer after sending its own HELLO. Both sides log the mismatch and the
+dialer counts it under `step="version"`. A matching wire format allows
+connection but does not guarantee compatibility. The inner's store
 and the relay's hints file may also change format between versions.
 Upgrade all roles at once:
 
@@ -278,22 +277,25 @@ for any particular request.
 
 ### Alerts
 
-<!-- PLACEHOLDER: example Prometheus alert rules for 0.1.0 go in examples/
-and are linked here, with one line per rule on what to check. They replace
-the interim list below. -->
+Load [prometheus-rules.yml](../examples/prometheus-rules.yml) through
+Prometheus `rule_files`. Scrape each admin endpoint separately. Start with
+these thresholds and adjust for local traffic. Also monitor scrape failures
+with Prometheus `up` because a stopped process cannot report readiness.
 
-Example alert rules are not part of this release yet. Useful signals in the
-meantime:
+| Alert | First checks |
+| --- | --- |
+| `NarrowsFailures` | One reason exceeds 2% of all attempts for 5 minutes. Look up the reason below and compare the outer and inner failure counters. |
+| `NarrowsRestart` | Uptime fell in the last 15 minutes. Check the exit status and the inner's `worker lost` line. |
+| `NarrowsDown` | A role or WAN lane was unready for 2 minutes. Check `/status` and `connect failed` lines. |
+| `NarrowsPeerVersion` | A dial failed in the last 5 minutes. Compare `local` and `remote` fingerprints and [upgrade](#upgrade) together. |
+| `NarrowsStore` | Check the last 10 minutes of errors by `op` and `kind`. A full disk or store limit can stop reuse while requests still succeed. |
 
-- `narrows_<role>_ready` is 0 for more than a minute.
-- `narrows_outer_lane_online` is 0 for either lane.
-- `narrows_relay_attempts_total{outcome="full"}` grows steadily: the
-  deployment is at capacity.
-- `narrows_relay_attempts_total{reason="relay_verify"}` grows: after a
-  failed rebuild, the relay resent the whole body and the inner's check
-  failed again. This should never happen; report it.
-- `narrows_inner_store_errors_total` grows: the store cannot write, read or
-  checkpoint.
+The [Grafana dashboard](../examples/grafana.json) shows failures by reason
+and the [stage p99](metrics.md#stage-latency) for each role. Use the same
+time window when comparing them. Read outer `drain` separately for small and
+large uploads. It runs from writing OPEN to writing END on the WAN lane,
+including pacing, back-pressure and transfer time. A rise for small uploads
+can reveal a blocked lane even when their initial queue time stays low.
 
 ### Logs
 
@@ -389,6 +391,9 @@ request reaches the upstream.
 - `inner_recovering`: the inner's worker is starting or handing over.
 - `inner_upstream_stall`: the upstream stopped reading the request body
   for longer than `upstream_write_ms`.
+- `inner_readers`: check `narrows_inner_readers` and the tenant on the
+  failure line. A single tenant can fill its large-upload share at 14
+  readers, well below the total of 32. See [reader shares](design/uplink.md#7--readers-of-large-uploads-by-tenant).
 - Other `inner_*` reasons: a pool or slot on the inner is full; compare the
   inner's `_used_bytes` gauges with their limits and consider raising its
   `memory_bytes`.
@@ -424,7 +429,7 @@ Check `narrows_relay_outer_connected`, the relay's
 | `step="tcp"` | The outer is down, or a firewall blocks the relay's `outer` address. |
 | `step="tls"` | The outer's certificate does not match the host in the relay's `outer` key, or is not signed by the relay's `[tls] ca`. |
 | `step="protocol"`, and the outer logs `relay handshake failed` | The relay's client certificate is not signed by the outer's `[tls] ca`, or has expired. |
-| `step="protocol"`, and the outer logs `connect failed peer=relay step=version ... peer speaks a different narrows wire format` | The relay runs a version with another wire format. See [Upgrade](#upgrade). |
+| `step="version"`, and the outer logs `connect failed peer=relay step=version ... peer speaks a different narrows wire format` | The relay runs a version with another wire format. See [Upgrade](#upgrade). |
 | `outer_connected` is 1 but not ready | The outer has no working inner: see the next section. |
 
 ### The WAN connections do not come up
@@ -438,7 +443,7 @@ The outer's `narrows_outer_lane_online` is 0, and the inner logs
 - `step="tls"` or `"protocol"` with `[wan_tls]`: the outer's WAN
   certificate must be valid for the inner's `server_name`, and each side's
   `ca` must have signed the other side's certificate.
-- The outer logs `... step=version ... peer speaks a different narrows wire
+- `step="version"`: the outer logs `... step=version ... peer speaks a different narrows wire
   format`: the inner runs a version with another wire format. See
   [Upgrade](#upgrade).
 - `step="protocol"` while the outer's lanes stay online and it logs

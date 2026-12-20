@@ -683,6 +683,7 @@ async fn json_and_http_errors_are_literal_even_with_template_fields() {
         let (result, ()) = tokio::join!(http1(socket, open, 1, rx, &out, &budget), respond);
         result.unwrap();
         assert_eq!(frames.try_recv().unwrap().0, HEADERS);
+        assert_eq!(frames.try_recv().unwrap().0, ADMIT);
         let Frame(kind, _, record) = frames.try_recv().unwrap();
         assert_eq!(kind, EVENT);
         assert_eq!(&record[..2], &[0, 0]); // sequence 0, RAW
@@ -733,4 +734,75 @@ async fn an_empty_post_says_content_length_zero_and_an_empty_get_says_nothing() 
         assert_eq!(head.contains("content-length: 0\r\n"), expected, "{head}");
         assert!(!head.contains("transfer-encoding"), "{head}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stage_connect_includes_tls_but_excludes_response_delay() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tls, server) = test_tls("localhost");
+    let mut inner = Inner::new(vec![]);
+    inner.upstream.tls = tls;
+    inner.upstream.dial = Some(addr);
+    let open = Open {
+        target: format!("https://localhost:{}", addr.port())
+            .parse()
+            .unwrap(),
+        size: 0,
+        ..crate::test_support::open(1, b"x")
+    };
+    let (_tx, rx) = mpsc::channel(1);
+    let (out, mut frames) = mpsc::channel(8);
+    let (connected, _ready) = oneshot::channel();
+    let budget = WaitingPool::new(1 << 20);
+    let request = send_upstream(
+        open,
+        1,
+        rx,
+        &out,
+        &budget,
+        inner.upstream.clone(),
+        connected,
+    );
+    let respond = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        tokio::time::advance(Duration::from_millis(19)).await;
+        let mut stream = server.accept(tcp).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(47)).await;
+        let first = status::micros();
+        stream.write_all(b"x").await.unwrap();
+        first
+    };
+    // Keep the virtual clock stationary across OS socket readiness.
+    let run = async { tokio::join!(request, respond) };
+    tokio::pin!(run);
+    let (result, first) = async {
+        loop {
+            tokio::select! {r=&mut run=>break r, _=tokio::task::yield_now()=>{}}
+        }
+    }
+    .within("TLS and delayed response")
+    .await;
+    result.unwrap();
+    assert_eq!(frames.try_recv().unwrap().0, HEADERS);
+    let Frame(ADMIT, 1, mark) = frames.try_recv().unwrap() else {
+        panic!("missing first body timestamp")
+    };
+    assert_eq!(u64::from_le_bytes(mark[..].try_into().unwrap()), first);
+    let sample = status::Sample::capture(&inner, &budget);
+    let counters = status::Counters::default();
+    let mut previous = status::Sample::default();
+    for _ in 0..2 {
+        counters.merge(&mut previous, sample);
+    }
+    assert_eq!(counters.connect.count(), 1);
+    assert_eq!(counters.connect.snapshot()[13], 19000);
 }

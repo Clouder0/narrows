@@ -70,7 +70,7 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
                 load.bytes().as_ref(),
                 [14, 0, 12, 0, 0, 0, 0, 255, 255, 255, 1, 0, 0, 0, 0]
             );
-            priority.try_send(load).unwrap();
+            priority.try_send(load.into()).unwrap();
             Some(held)
         } else {
             None
@@ -112,9 +112,15 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
                 };
                 assert_eq!(frame.2.as_ref(), [expected]);
             }
+            // Strip local worker instrumentation as the bridge does.
+            let frame = match tag {
+                ADMIT => continue,
+                READY => Frame::control(READY, id, &[]),
+                _ => frame,
+            };
             match tag {
-                READY | STORED | BASE | MISS | GRANT => priority.try_send(frame).unwrap(),
-                HEADERS | EVENT | CLOSE => tx.try_send(frame).unwrap(),
+                READY | STORED | BASE | MISS | GRANT => priority.try_send(frame.into()).unwrap(),
+                HEADERS | EVENT | CLOSE => tx.try_send(frame.into()).unwrap(),
                 _ => panic!("unexpected worker frame {tag}"),
             }
             // Hold the response until STORED so the order cannot depend on disk speed.
