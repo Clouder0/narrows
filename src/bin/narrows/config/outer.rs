@@ -32,18 +32,27 @@ pub struct Config {
 }
 
 pub fn parse(text: &str) -> Result<super::Loaded<Config>, Error> {
+    parse_with(text, crate::capacity::limit())
+}
+
+/// Parse with `limit` as the unit's memory limit.
+pub fn parse_with(text: &str, limit: Option<usize>) -> Result<super::Loaded<Config>, Error> {
     let file: File =
         toml::from_str(text).map_err(|_| "invalid outer TOML, see examples/outer.toml")?;
     let tls = wan(file.tunnel, file.wan_tls)?;
+    let memory = crate::capacity::Memory::new(file.memory_bytes, limit)?;
     let mut limits = file.limits;
-    limits.memory_bytes = file.memory_bytes.unwrap_or(limits.memory_bytes);
+    limits.memory_bytes = memory.bytes;
+    let service = OuterConfig::new(file.tls.load()?, tls, limits, file.compression)
+        .map_err(|e| memory.refused(e))?;
     Ok(super::Loaded {
         admin: file.admin,
         log: file.log,
+        memory,
         value: Config {
             listen: file.listen,
             wan_listen: file.wan_listen,
-            service: OuterConfig::new(file.tls.load()?, tls, limits, file.compression)?,
+            service,
         },
     })
 }

@@ -2,10 +2,28 @@
 use super::*;
 use std::fs;
 #[path = "../../../../tests/support/temp.rs"]
-mod temp;
+pub(crate) mod temp;
 
 const INNER: &str = include_str!("../../../../examples/inner.toml");
 const OUTER: &str = include_str!("../../../../examples/outer.toml");
+const MIB: usize = 1 << 20;
+/// A unit limit of 2 GiB, as a host's cgroup would give.
+const LIMIT: Option<usize> = Some(2048 * MIB);
+
+mod outer {
+    pub(super) use super::super::outer::File;
+    pub fn parse(
+        text: &str,
+    ) -> Result<super::super::Loaded<super::super::outer::Config>, crate::Error> {
+        super::super::outer::parse_with(text, super::LIMIT)
+    }
+}
+mod inner {
+    pub(super) use super::super::inner::File;
+    pub fn parse(text: &str) -> Result<super::super::Loaded<narrows::InnerConfig>, crate::Error> {
+        super::super::inner::parse_with(text, super::LIMIT)
+    }
+}
 
 #[test]
 fn examples_and_limits() {
@@ -29,7 +47,33 @@ fn examples_and_limits() {
     );
     outer::parse(&wan_tls).unwrap();
 
-    assert!(outer::parse(&example.replace("1073741824", "536870911")).is_err());
+    // Derived from the limit; the TOML's memory_bytes overrides it.
+    assert_eq!(outer::parse(&example).unwrap().memory.bytes, 1920 * MIB);
+    let set = format!("memory_bytes = {}\n{example}", 512 * MIB);
+    let loaded = super::outer::parse_with(&set, None).unwrap();
+    assert_eq!(
+        (loaded.memory.bytes, loaded.memory.limit),
+        (512 * MIB, None)
+    );
+    // No limit and no override: refuse, naming both.
+    let none = super::outer::parse_with(&example, None)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        none.contains("MemoryHigh") && none.contains("memory_bytes"),
+        "{none}"
+    );
+    // Below the computed minimum: refuse with the number and the limit.
+    let error = super::outer::parse_with(&example, Some(160 * MIB))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("outer memory_bytes must be at least")
+            && error.contains("limit 160 MiB less 128 MiB"),
+        "{error}"
+    );
     assert!(outer::parse(&example.replace("3750000", "0")).is_err());
     assert!(outer::parse(&example.replace("cancel_ms", "cancel_seconds")).is_err());
 
@@ -52,9 +96,20 @@ fn examples_and_limits() {
         }
         assert_eq!(inner::parse(&text).is_ok(), ok, "{tunnel} {wan_tls}");
     }
-    inner::parse(&INNER.replace("memory_bytes = 557842432", "")).unwrap();
+    assert_eq!(inner::parse(INNER).unwrap().memory.bytes, 1920 * MIB);
+    let error = super::inner::parse_with(INNER, Some(164 * MIB))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("inner memory_bytes must be at least 38797312 (37 MiB)")
+            && error.contains("raise the limit"),
+        "{error}"
+    );
+    super::inner::parse_with(INNER, Some(165 * MIB)).unwrap();
+    assert!(super::inner::parse_with(INNER, None).is_err());
     for (key, invalid) in [
-        ("557842432", "38797311"),
+        ("outer = ", "memory_bytes = 38797311\nouter = "),
         ("1000", "0"),
         ("level = 3", "level = 6"),
         ("window_log = 20", "window_log = 24"),

@@ -3,7 +3,8 @@
 //! connection until its HELLO passes. Pending connections hold a socket and
 //! handshake state, never a lane or relay slot, a decoder or connection
 //! credit. A pending connection may read at most `READ_LIMIT` bytes (T-470),
-//! so each place costs at most `PLACE_BYTES`, reserved in `memory_bytes`.
+//! so each place costs at most `PLACE_BYTES`, reserved in `memory_bytes`
+//! for every place the pool has.
 //! When the pool is full, a new connection evicts the oldest one, so a
 //! legitimate peer always gets one handshake time in the pool however fast
 //! others open connections.
@@ -28,6 +29,8 @@ pub(crate) const HANDSHAKE: Duration = Duration::from_secs(3);
 /// Pool size cap. Evicting a peer needs `capacity / handshake time`
 /// connections per second: over 4000 per second at 1 s.
 pub(crate) const MAX_PENDING: usize = 4096;
+/// Pool size floor, whatever the files and memory.
+const MIN_PENDING: usize = 16;
 /// Bytes a connection may read before it authenticates. A relay's mTLS
 /// handshake reads its ClientHello and certificate flight, a WAN peer its
 /// TLS handshake if any, h2 setup, response headers and HELLO: 2.4 KiB with
@@ -39,8 +42,8 @@ pub(crate) const READ_LIMIT: u64 = 8 << 10;
 /// WAN peers stuck in a header block, then evicted by relays stuck in a
 /// ClientHello, grew RSS by 50 to 55 KiB per place (tests/handshake_pool.rs).
 pub(crate) const PLACE_BYTES: usize = 64 << 10;
-/// The part of `memory_bytes` reserved for a full pool: 256 MiB.
-pub(crate) const RESERVE: usize = MAX_PENDING * PLACE_BYTES;
+/// The pool takes at most this fraction of `memory_bytes`: a quarter.
+const MEMORY_SHARE: usize = 4;
 
 pub(crate) struct Handshakes {
     pub(crate) capacity: usize,
@@ -49,13 +52,9 @@ pub(crate) struct Handshakes {
 }
 
 impl Handshakes {
-    /// Size the pool to half the open file limit, so the pool fills and
-    /// evicts before accept fails for want of descriptors.
-    pub(crate) fn new() -> Self {
-        let files = rustix::process::getrlimit(rustix::process::Resource::Nofile)
-            .current
-            .unwrap_or(u64::MAX);
-        Self::with_capacity(capacity(files))
+    /// Size the pool from the process's limits ([`places`]).
+    pub(crate) fn new(memory_bytes: usize) -> Self {
+        Self::with_capacity(places(memory_bytes))
     }
 
     pub(crate) fn with_capacity(capacity: usize) -> Self {
@@ -91,8 +90,26 @@ impl Handshakes {
     }
 }
 
-fn capacity(files: u64) -> usize {
-    (files / 2).clamp(16, MAX_PENDING as u64) as usize
+/// The pool's places for `memory_bytes`: half the soft open file limit, so
+/// the pool fills and evicts before accept fails for want of descriptors,
+/// and at most a quarter of `memory_bytes` at `PLACE_BYTES` a place.
+pub(crate) fn places(memory_bytes: usize) -> usize {
+    let files = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+        .current
+        .unwrap_or(u64::MAX);
+    capacity(files, memory_bytes)
+}
+
+/// The part of `memory_bytes` a full pool of `places` holds.
+pub(crate) fn reserve(places: usize) -> usize {
+    places * PLACE_BYTES
+}
+
+fn capacity(files: u64, memory_bytes: usize) -> usize {
+    let memory = (memory_bytes / MEMORY_SHARE / PLACE_BYTES) as u64;
+    (files / 2)
+        .min(memory)
+        .clamp(MIN_PENDING as u64, MAX_PENDING as u64) as usize
 }
 
 /// One unauthenticated connection's place in the pool, left on drop.

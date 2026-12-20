@@ -383,13 +383,15 @@ pub struct Outer {
 }
 impl Outer {
     pub fn new(settings: OuterLimits) -> Self {
-        // Validated: memory_bytes holds the handshake reserve and 256 MiB.
-        let memory = Memory::new(settings.memory_bytes - handshakes::RESERVE);
+        // Validated: memory_bytes holds the handshake reserve and the
+        // smallest transfer budget.
+        let handshakes = handshakes::Handshakes::new(settings.memory_bytes);
+        let memory = Memory::new(settings.memory_bytes - handshakes::reserve(handshakes.capacity));
         Self {
             memory,
             unknown: Default::default(),
             handshake_errors: Default::default(),
-            handshakes: Arc::new(handshakes::Handshakes::new()),
+            handshakes: Arc::new(handshakes),
             lanes: Arc::new(tokio::sync::Semaphore::new(server::LANE_SLOTS)),
             timing: Default::default(),
             state: Mutex::new(State {

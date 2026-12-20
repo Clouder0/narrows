@@ -52,6 +52,13 @@ pub async fn run(path: &str) -> Result<(), crate::Error> {
     Ok(())
 }
 
+/// The relay's memory and pool limits for `narrows relay capacity`.
+pub fn capacity(text: &str) -> Result<(crate::capacity::Memory, Report), crate::Error> {
+    let (config, tls) = crate::config::relay::parse(text)?.value;
+    let memory = config.memory;
+    Ok((memory, Proxy::start(config, tls)?.report()))
+}
+
 const SOCKET: usize = 256 << 10;
 const WINDOW: usize = 128 << 10;
 #[derive(Default)]
@@ -117,7 +124,7 @@ impl Proxy {
             tls,
             config.hints.clone(),
             None,
-            &Budget::for_node(config.memory_bytes, 1)?,
+            &Budget::for_node(config.memory.bytes, 1)?,
         )?;
         Ok(Self {
             config,
@@ -131,7 +138,7 @@ impl Proxy {
             ("outer", self.config.outer != config.outer),
             ("hints", self.config.hints != config.hints),
         ])?;
-        let relay = self.relay.reconfigure(config.memory_bytes, tls)?;
+        let relay = self.relay.reconfigure(config.memory.bytes, tls)?;
         Ok(Self {
             config,
             relay,
@@ -145,7 +152,7 @@ impl Proxy {
     }
     fn report(&self) -> Report {
         let mut r = self.relay.report();
-        let memory = self.config.memory_bytes;
+        let memory = self.config.memory.bytes;
         r.budget(
             "bodies",
             self.inbound.bodies.used(),

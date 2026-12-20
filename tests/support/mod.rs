@@ -69,6 +69,7 @@ pub fn start_inner(binary: &str, wan: SocketAddr, root: &Path, target: SocketAdd
         &path,
         format!(
             r#"outer = "{wan}"
+memory_bytes = 557842432
 tunnel = true
 [worker]
 store = "{}"

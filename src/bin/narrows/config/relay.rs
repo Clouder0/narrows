@@ -1,6 +1,6 @@
 //! Parse relay routes and tenant selectors. The HTTP service owns admission and forwarding.
 use http::{HeaderMap, HeaderName, Uri, header::HOST, uri::Authority};
-use narrows::relay::{MAX_BODY, Target};
+use narrows::relay::{self, MAX_BODY, Target};
 use serde::Deserialize;
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -14,7 +14,12 @@ pub struct Config {
     #[serde(deserialize_with = "outer")]
     pub outer: Target,
     pub tls: super::Identity,
-    pub memory_bytes: usize,
+    /// Top-level `memory_bytes`: overrides the unit's memory limit.
+    #[serde(rename = "memory_bytes")]
+    configured_memory: Option<usize>,
+    /// The budget the relay runs with ([`Config::parse_with`]).
+    #[serde(skip)]
+    pub memory: crate::capacity::Memory,
     pub max_body_bytes: usize,
     pub hints: Option<PathBuf>,
     #[serde(default = "default_retry")]
@@ -63,8 +68,45 @@ fn target<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Target, D::Error> {
         .map_err(serde::de::Error::custom)
 }
 
+/// The smallest budget that carries a body of `max_body_bytes`, in whole
+/// MiB: the body whole in `bodies`, a quarter of the budget (as
+/// `Relay::inbound_limit`), and its scan and metadata
+/// ([`relay::largest_body`]).
+pub fn min_memory(max_body_bytes: usize) -> usize {
+    (64..)
+        .map(|mib: usize| mib << 20)
+        .find(|&bytes| {
+            bytes / 4 >= max_body_bytes
+                && relay::largest_body(bytes).is_ok_and(|b| b >= max_body_bytes)
+        })
+        .expect("max_body_bytes is at most MAX_BODY")
+}
+
 impl Config {
-    pub fn parse(text: &str) -> Result<Self, &'static str> {
+    pub fn parse(text: &str) -> Result<Self, crate::Error> {
+        Self::parse_with(text, crate::capacity::limit())
+    }
+
+    /// Parse with `limit` as the unit's memory limit. The budget must
+    /// carry a body of `max_body_bytes`.
+    pub fn parse_with(text: &str, limit: Option<usize>) -> Result<Self, crate::Error> {
+        let mut config = Self::parse_fields(text)?;
+        let memory = crate::capacity::Memory::new(config.configured_memory, limit)?;
+        let min = min_memory(config.max_body_bytes);
+        if memory.bytes < min {
+            return Err(memory
+                .refused(format!(
+                    "relay memory_bytes must be at least {min} ({} MiB) to carry \
+                     max_body_bytes",
+                    min >> 20
+                ))
+                .into());
+        }
+        config.memory = memory;
+        Ok(config)
+    }
+
+    fn parse_fields(text: &str) -> Result<Self, &'static str> {
         let mut config: Self =
             toml::from_str(text).map_err(|_| "invalid relay TOML, see examples/relay.toml")?;
         if !(1..=MAX_BODY).contains(&config.max_body_bytes) {
@@ -172,6 +214,7 @@ pub fn parse(
     text: &str,
 ) -> Result<super::Loaded<(Config, tokio_rustls::TlsConnector)>, crate::Error> {
     let config = Config::parse(text)?;
+    let memory = config.memory;
     let tls = config
         .tls
         .load()?
@@ -180,6 +223,7 @@ pub fn parse(
     Ok(super::Loaded {
         admin: config.admin,
         log: config.log,
+        memory,
         value: (config, tls),
     })
 }

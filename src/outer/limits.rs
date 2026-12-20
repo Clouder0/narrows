@@ -7,10 +7,13 @@ use std::io;
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct OuterLimits {
-    /// Total memory budget in bytes: a fixed 256 MiB for connections that have
-    /// not authenticated yet, the rest for transfers shared by all relay and
-    /// WAN connections. At least 512 MiB. Restart to change it. A role file
-    /// sets it with top-level `memory_bytes`.
+    /// Total memory budget in bytes: 64 KiB for each place of the pool of
+    /// connections that have not authenticated yet (half the open file
+    /// limit, at most a quarter of this budget and 4096 places), the rest
+    /// for transfers shared by all relay and WAN connections. At least the
+    /// minimum the outer computes and names when it refuses. Restart to
+    /// change it.
+    /// The narrows binary derives it from the unit's memory limit.
     #[serde(skip)]
     pub memory_bytes: usize,
     /// Configured WAN cap, 125,000 to 1,250,000,000 bytes per second.
@@ -36,16 +39,36 @@ impl Default for OuterLimits {
         }
     }
 }
-/// The smallest `memory_bytes`: the handshake pool's reserve and 256 MiB.
-pub(crate) const MIN_MEMORY: usize = super::handshakes::RESERVE + (256 << 20);
+/// The transfer budget left after the handshake pool's reserve.
+pub(crate) fn transfer(memory_bytes: usize) -> usize {
+    let places = super::handshakes::places(memory_bytes);
+    memory_bytes.saturating_sub(super::handshakes::reserve(places))
+}
+
+/// The smallest `memory_bytes` whose transfer budget holds
+/// `OuterMemory::MIN`, in whole MiB, at this process's
+/// open file limit. The transfer budget never shrinks as memory grows.
+pub(crate) fn min_memory() -> usize {
+    let min = crate::budget::OuterMemory::MIN;
+    (min.div_ceil(1 << 20)..)
+        .map(|mib| mib << 20)
+        .find(|&bytes| transfer(bytes) >= min)
+        .expect("a quarter at most goes to handshakes")
+}
 
 impl OuterLimits {
+    /// Check the limits once before serving.
     pub(crate) fn validate(&self) -> io::Result<()> {
-        ensure(
-            (MIN_MEMORY..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.memory_bytes),
-            "outer memory_bytes must be at least 536870912 (512 MiB): 256 MiB \
-             for the handshake pool and 256 MiB for transfers",
-        )?;
+        if !(transfer(self.memory_bytes) >= crate::budget::OuterMemory::MIN
+            && self.memory_bytes <= tokio::sync::Semaphore::MAX_PERMITS)
+        {
+            let min = min_memory();
+            return Err(io::Error::other(format!(
+                "outer memory_bytes must be at least {min} ({} MiB): the handshake \
+                 pool's reserve and two WAN decoders plus one relay connection",
+                min >> 20
+            )));
+        }
         ensure(
             (MIN_RATE..=1_250_000_000).contains(&self.rate_bytes_per_second)
                 && self.max_wait_ms <= 1000

@@ -292,16 +292,6 @@ impl Rebuild {
                 }
                 break;
             }
-            // Return the window once a quarter of it is consumed, before
-            // this piece's work, so the outer refills while we expand.
-            consumed += crate::upload::piece_cost(&piece.data);
-            if consumed >= self.window.size / 4 {
-                let grant = (consumed as u32).to_le_bytes();
-                let _ = self
-                    .control
-                    .blocking_send(Frame(GRANT, self.id, grant.to_vec().into()));
-                consumed = 0;
-            }
             let Ok(data) = decoder.expand(&piece.data, prefix.make_contiguous()) else {
                 return miss();
             };
@@ -337,6 +327,21 @@ impl Rebuild {
                 }
                 Op::Copy(at, len) => write.copy(at, len, emit),
             };
+            // Return the window once a quarter of it is consumed. A piece
+            // counts only after its charge is released: the outer may send
+            // a granted byte at once, and the window refuses what it still
+            // holds (T-480: a descheduled rebuild failed uploads with
+            // inner_uploads). The other three quarters stay in flight while
+            // this piece's bytes go upstream.
+            consumed += crate::upload::piece_cost(&piece.data);
+            drop(piece);
+            if consumed >= self.window.size / 4 {
+                let grant = (consumed as u32).to_le_bytes();
+                let _ = self
+                    .control
+                    .blocking_send(Frame(GRANT, self.id, grant.to_vec().into()));
+                consumed = 0;
+            }
             if result.is_ok() && self.rx.is_empty() && !batch.bytes.is_empty() {
                 failure = send(batch.take(), false).err();
             }

@@ -40,9 +40,9 @@ fn help_version_and_usage_errors() {
         ("dump", "usage: narrows dump < FRAMES"),
         ("status", "usage: narrows status HOST:PORT"),
         ("check", "usage: narrows check upstream"),
-        ("relay", "usage: narrows relay FILE"),
-        ("outer", "usage: narrows outer FILE"),
-        ("inner", "usage: narrows inner FILE"),
+        ("relay", "usage: narrows relay [capacity] FILE"),
+        ("outer", "usage: narrows outer [capacity] FILE"),
+        ("inner", "usage: narrows inner [capacity] FILE"),
     ] {
         let (ok, out, _) = run(&[command, "-h"]);
         assert!(ok && out.starts_with(usage), "{command}: {out}");
@@ -63,6 +63,46 @@ fn help_version_and_usage_errors() {
     ] {
         let (ok, _, err) = run(args);
         assert!(!ok && err.contains("usage: narrows"), "{args:?}: {err}");
+    }
+}
+
+// `narrows <role> capacity FILE` prints what the role derives and exits
+// without binding or dialing (T-480).
+#[test]
+fn capacity_prints_the_derived_budget() {
+    let dir = support::Temp::create();
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    std::fs::write(dir.0.join("node.pem"), cert.cert.pem()).unwrap();
+    std::fs::write(dir.0.join("node.key"), cert.signing_key.serialize_pem()).unwrap();
+    let tls = "[tls]\ncert='node.pem'\nkey='node.key'\nca='node.pem'\n";
+    for (role, text, pool) in [
+        (
+            "outer",
+            format!("listen='127.0.0.1:1'\nwan_listen='127.0.0.1:2'\nmemory_bytes=268435456\ntunnel=true\n{tls}"),
+            "connections",
+        ),
+        (
+            "inner",
+            "outer='127.0.0.1:2'\nmemory_bytes=268435456\ntunnel=true\n[worker]\nstore='store'\nallowlist=['*']\n".into(),
+            "uploads",
+        ),
+        (
+            "relay",
+            format!("listen='127.0.0.1:1'\nouter='127.0.0.1:2'\nmemory_bytes=268435456\nmax_body_bytes=1024\n{tls}[[routes]]\nprefix='/'\ntarget='http://127.0.0.1:3'\n"),
+            "bodies",
+        ),
+    ] {
+        let path = dir.0.join(format!("{role}.toml"));
+        std::fs::write(&path, text).unwrap();
+        let mut command = Command::new(BIN);
+        command.args([role, "capacity", path.to_str().unwrap()]).current_dir(&dir.0);
+        let output = support::output(&mut command, role);
+        assert!(output.status.success(), "{role}: {output:?}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["memory_bytes"], 268435456, "{role}");
+        assert_eq!(json["from"], "toml", "{role}");
+        assert!(json["budgets"][pool].as_u64().unwrap() > 0, "{role}: {json}");
+        assert_eq!(json["handshake_places"].is_u64(), role == "outer", "{role}");
     }
 }
 
@@ -140,7 +180,7 @@ fn the_outer_raises_its_open_file_limit_to_the_hard_limit() {
     std::fs::write(root.join("node.key"), cert.signing_key.serialize_pem()).unwrap();
     std::fs::write(
         root.join("outer.toml"),
-        "listen='127.0.0.1:0'\nwan_listen='127.0.0.1:0'\ntunnel=true\n\
+        "listen='127.0.0.1:0'\nwan_listen='127.0.0.1:0'\nmemory_bytes=1073741824\ntunnel=true\n\
          [tls]\ncert='node.pem'\nkey='node.key'\nca='node.pem'\n",
     )
     .unwrap();

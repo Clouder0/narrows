@@ -1,4 +1,4 @@
-"""Quick production-shaped check, part of `just check`: python3 -B bench/check.py [BIN_DIR]
+"""Quick production-shaped check, part of `just check`: python3 -B bench/check.py [--derive] [BIN_DIR]
 
 Two tenants share one relay over a netlab WAN link (10 ms RTT, 0.1% loss,
 200 Mbit/s; the outer paced at 25 MB/s). Tenant a first sends twelve
@@ -13,6 +13,12 @@ profile mismatch. It fails on 3c3c48a (uploads stall and time out) and
 without the equal-share admission rule (b's 60 MB is refused). Takes about
 15 s with a debug build (BIN_DIR, default Cargo's target/debug) and writes
 about 200 MB under NARROWS_TEST_DIR (default /var/tmp).
+
+With --derive the outer and inner set no memory_bytes and derive it from
+the cgroup limit they run under; run it inside one, e.g.
+systemd-run --user --scope -p MemoryHigh=384M python3 -B bench/check.py --derive.
+Each sizes itself as if the limit were its own. The relay keeps its budget:
+it holds each body whole, so the 100 MB request alone needs 400 MiB of it.
 """
 
 import asyncio
@@ -185,8 +191,13 @@ async def run(lab, bins, rows, root):
 def main():
     # SIGTERM unwinds like an error: the stack, the lab and the scratch go.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    if len(sys.argv) > 1:
-        bins = Path(sys.argv[1]).resolve()
+    args = sys.argv[1:]
+    derive = "--derive" in args
+    args = [a for a in args if a != "--derive"]
+    if derive:
+        SETTINGS.update(outer_memory_bytes=None, inner_memory_bytes=None)
+    if args:
+        bins = Path(args[0]).resolve()
     else:
         metadata = subprocess.check_output(
             ["cargo", "metadata", "--format-version", "1", "--no-deps"]

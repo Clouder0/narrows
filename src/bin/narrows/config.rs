@@ -35,7 +35,7 @@ fn wan(tunnel: bool, identity: Option<Identity>) -> Result<Option<Tls>, crate::E
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -53,5 +53,7 @@ pub struct Log {
 pub struct Loaded<T> {
     pub admin: Option<Admin>,
     pub log: Log,
+    /// The role's budget, logged at start.
+    pub memory: crate::capacity::Memory,
     pub value: T,
 }

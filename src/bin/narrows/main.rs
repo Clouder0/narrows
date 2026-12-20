@@ -2,6 +2,7 @@
 //! Each role owns its runtime and service lifetime.
 #![warn(missing_docs)]
 mod admin;
+mod capacity;
 mod check;
 mod config;
 mod relay;
@@ -27,6 +28,19 @@ Run narrows <command> --help for command details.";
 const DUMP: &str = "usage: narrows dump < FRAMES
 Reads decrypted and decompressed frames in one direction from stdin.
 Prints type, stream ID and length, never payloads.";
+struct Usage {
+    relay: &'static str,
+    outer: &'static str,
+    inner: &'static str,
+}
+const CAPACITY: Usage = Usage {
+    relay: "usage: narrows relay [capacity] FILE\nSee examples/relay.toml\n\
+            capacity prints the budget derived from this unit's limits and exits.",
+    outer: "usage: narrows outer [capacity] FILE\nSee examples/outer.toml\n\
+            capacity prints the budget derived from this unit's limits and exits.",
+    inner: "usage: narrows inner [capacity] FILE\nSee examples/inner.toml\n\
+            capacity prints the budget derived from this unit's limits and exits.",
+};
 fn main() -> Result<(), Error> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let (command, rest) = args.split_first().ok_or(HELP)?;
@@ -36,9 +50,9 @@ fn main() -> Result<(), Error> {
         "dump" => DUMP,
         "status" => "usage: narrows status HOST:PORT",
         "check" => check::USAGE,
-        "relay" => "usage: narrows relay FILE\nSee examples/relay.toml",
-        "outer" => "usage: narrows outer FILE\nSee examples/outer.toml",
-        "inner" => "usage: narrows inner FILE\nSee examples/inner.toml",
+        "relay" => CAPACITY.relay,
+        "outer" => CAPACITY.outer,
+        "inner" => CAPACITY.inner,
         _ => return Err(HELP.into()),
     };
     match (command.as_str(), rest) {
@@ -56,6 +70,9 @@ fn main() -> Result<(), Error> {
             config.upstream_write_ms = upstream_write_ms;
             return worker(config);
         }
+        (role @ ("inner" | "outer" | "relay"), [command, path]) if command == "capacity" => {
+            return capacity::print(role, path);
+        }
         (role @ ("inner" | "outer" | "relay"), [path]) if !path.starts_with('-') => match role {
             "relay" => return relay::run(path),
             "outer" => return outer(path),
@@ -69,16 +86,7 @@ fn main() -> Result<(), Error> {
 #[tokio::main(flavor = "current_thread")]
 async fn outer(path: &str) -> Result<(), Error> {
     use tokio::net::TcpListener;
-    // The handshake pool is half the soft open file limit: use the hard one.
-    use rustix::process::{Resource, getrlimit, setrlimit};
-    let files = getrlimit(Resource::Nofile);
-    setrlimit(
-        Resource::Nofile,
-        rustix::process::Rlimit {
-            current: files.maximum,
-            ..files
-        },
-    )?;
+    raise_files()?;
     let (control, config) = admin::Control::open("outer", path, config::outer::parse).await?;
     let relay = TcpListener::bind(config.listen).await?;
     let wan = TcpListener::bind(config.wan_listen).await?;
@@ -114,4 +122,18 @@ async fn inner(path: &str) -> Result<(), Error> {
 async fn worker(config: narrows::WorkerConfig) -> Result<(), Error> {
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
     Ok(narrows::inner_worker(config).await?)
+}
+
+/// The outer's handshake pool is half the soft open file limit: use the hard one.
+fn raise_files() -> Result<(), Error> {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let files = getrlimit(Resource::Nofile);
+    setrlimit(
+        Resource::Nofile,
+        rustix::process::Rlimit {
+            current: files.maximum,
+            ..files
+        },
+    )?;
+    Ok(())
 }

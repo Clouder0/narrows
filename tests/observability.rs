@@ -172,8 +172,9 @@ async fn live_configuration_and_metrics() {
     fs::create_dir(root.join("store")).unwrap();
     let a = upstream("old").await;
     let b = upstream("new").await;
-    let outer_file =
-        format!("listen='127.0.0.1:0'\nwan_listen='127.0.0.1:0'\ntunnel=true\n{ADMIN}{TLS}");
+    let outer_file = format!(
+        "listen='127.0.0.1:0'\nwan_listen='127.0.0.1:0'\nmemory_bytes=1073741824\ntunnel=true\n{ADMIN}{TLS}"
+    );
     let outer = Node::start(root, "outer", &outer_file);
     let relay_file = format!(
         "listen='127.0.0.1:0'\nouter='{}'\nallow_anonymous=true\nmemory_bytes=134217728\nmax_body_bytes=1024\n{ADMIN}{TLS}[[routes]]\nprefix='/'\ntarget='http://{a}'\n",

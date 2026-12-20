@@ -67,7 +67,7 @@ impl Stack {
             root,
             "outer",
             &format!(
-                "listen='127.0.0.1:0'\nwan_listen='127.0.0.1:0'\ntunnel=true\n{ADMIN}{TLS}[limits]\nrate_bytes_per_second=1500000\nmax_wait_ms=1000\nlarge_share_percent=95\n"
+                "listen='127.0.0.1:0'\nwan_listen='127.0.0.1:0'\nmemory_bytes=1073741824\ntunnel=true\n{ADMIN}{TLS}[limits]\nrate_bytes_per_second=1500000\nmax_wait_ms=1000\nlarge_share_percent=95\n"
             ),
             outer_bin,
         );
@@ -76,7 +76,7 @@ impl Stack {
             root,
             "inner",
             &format!(
-                "outer='{}'\ntunnel=true\n{ADMIN}[worker]\nstore='store'\nallowlist=['{allow}']\n",
+                "outer='{}'\nmemory_bytes=557842432\ntunnel=true\n{ADMIN}[worker]\nstore='store'\nallowlist=['{allow}']\n",
                 outer.ports[1]
             ),
         );

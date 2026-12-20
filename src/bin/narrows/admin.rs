@@ -89,6 +89,13 @@ impl<T: Send + 'static> Control<T> {
             None => None,
         };
         loaded.log.level.install();
+        let (files, cores) = crate::capacity::files_and_cores();
+        narrows::narrows_log!(
+            Event,
+            "capacity role={role} {} open_files={} cores={cores}",
+            loaded.memory,
+            files.map_or("unlimited".into(), |n| n.to_string())
+        );
         let meta = Meta {
             role,
             start: Instant::now(),

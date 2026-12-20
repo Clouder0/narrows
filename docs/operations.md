@@ -51,15 +51,16 @@ can open connections at will. A connection takes a relay or lane slot only
 once it has authenticated: a relay after its TLS handshake, an inner after
 its HELLO. Until then it waits in one handshake pool for at most 3 s; both
 ports share the pool. The pool holds half the outer's open file limit, at
-most 4096 connections; when it is full, each new connection evicts the
+most a quarter of its `memory_bytes` at 64 KiB a place and at most 4096
+connections; when it is full, each new connection evicts the
 oldest waiting one. A peer at 150 ms RTT needs about 1 s in the pool, so
 keeping it out takes over 4000 new connections per second (2000 with
 `LimitNOFILE=4096`). A waiting connection may read at most 8 KiB: a
 relay's or inner's ClientHello and certificate flight must fit, which a
 P-256 chain does with room to spare (2.4 KiB in the tests); a larger read
 closes the connection. Each place then costs at most 64 KiB, and
-`memory_bytes` reserves 256 MiB for a full pool
-([Memory budgets](configuration.md#memory-budgets)).
+`memory_bytes` reserves that for every place
+([Run under systemd](#run-under-systemd)).
 `narrows_outer_handshakes` shows the pool, `narrows_outer_handshakes_limit`
 its places and `narrows_outer_handshakes_evicted_total` the evictions. The
 outer raises its soft open file limit to the hard one at start. If you know
@@ -144,18 +145,55 @@ Each process logs to stderr, which journald collects.
 `Restart=on-failure` matters for the inner: if its worker dies, the parent
 exits with an error and systemd starts it again.
 
-Set the outer's unit limits as follows:
+Set `MemoryHigh` on each unit; that is the one number per role. Leave
+`LimitNOFILE` at systemd's default unless you need more than the pool
+below gives (the outer raises its soft open file limit to the hard one).
+Each role sizes itself from these limits when it starts:
 
-- `LimitNOFILE` of 8192 gives the full 4096-place handshake pool; 4096
-  gives 2048 places, enough to keep a peer at 150 ms RTT in against 800
-  new connections per second (tests/security.rs at those settings).
-- `MemoryMax` at least `memory_bytes` + 128 MiB. The outer's pools add up
-  to `memory_bytes`, handshake pool included. The 128 MiB is for the
-  process itself (about 20 MiB RSS idle), allocator retained memory, TLS
-  state of authenticated connections, and the kernel's socket memory,
-  which cgroup v2 charges to the unit (a few KiB for each waiting
-  connection). A handshake flood then cannot push the outer past
-  `MemoryMax`.
+- The memory limit L is the lowest `memory.high` or `memory.max` of the
+  unit's cgroup and every slice above it (systemd's `MemoryHigh` and
+  `MemoryMax`). `memory_bytes` = L − 128 MiB. The 128 MiB is what the
+  process holds outside its pools: the process itself (about 20 MiB RSS
+  idle), allocator retained memory, thread stacks, TLS state of
+  authenticated connections, the kernel's socket memory (cgroup v2
+  charges it to the unit) and, on the inner, the store index and page
+  cache. A top-level `memory_bytes` in the TOML overrides the limit. With
+  neither, the role refuses to start and says what to set.
+- The outer's handshake pool has half the soft open file limit in places,
+  at most a quarter of `memory_bytes` at 64 KiB each, and at most 4096; at
+  least 16. `memory_bytes` reserves 64 KiB for each place, so a
+  handshake flood and full transfer pools together stay within
+  `memory_bytes`. The rest is the transfer budget T, split as in
+  [Memory budgets](configuration.md#memory-budgets).
+- The relay runs one thread per core it may use (`CPUQuota` counts); the
+  outer and inner run on one thread each.
+- Below a role's minimum it refuses to start and prints the minimum
+  `memory_bytes`: the outer about 71 MiB (two WAN decoders and one relay
+  connection at the largest `window_log`), the inner 37 MiB, the relay the
+  smallest budget that holds a body of `max_body_bytes` whole in its
+  `bodies` quarter and can scan it (at least 64 MiB; 256 MiB for the
+  example's 64 MiB bodies). Add 128 MiB for the limit. Above it the pools
+  scale down instead of refusing.
+- On the inner, set `MemoryHigh`, not only `MemoryMax`: the store's page
+  cache counts against the cgroup, and above `MemoryHigh` the kernel
+  reclaims it instead of killing the inner. A `MemoryMax`, if any, goes
+  above `MemoryHigh`.
+
+`narrows <role> capacity FILE` prints what the role derives, without
+binding or dialing; run it in the unit's cgroup (for example
+`systemd-run --scope -p MemoryHigh=384M narrows outer capacity outer.toml`).
+Each role also logs `capacity role=... memory_bytes=... from=cgroup
+limit_bytes=...` at start, and `/status` shows every pool.
+
+| `MemoryHigh` | `memory_bytes` | Outer handshake places | Outer transfer T | Inner rebuild pool | Relay `bodies` |
+| --- | --- | --- | --- | --- | --- |
+| 320 MiB | 192 MiB | 768 | 144 MiB | 114 MiB | 48 MiB |
+| 384 MiB | 256 MiB | 1024 | 192 MiB | 153 MiB | 64 MiB |
+| 2 GiB | 1920 MiB | 4096 | 1664 MiB | 1161 MiB | 480 MiB |
+| 8 GiB | 8064 MiB | 4096 | 7808 MiB | 4885 MiB | 2016 MiB |
+
+The handshake places assume a soft open file limit of at least twice the
+places shown. The table's numbers come from `capacity` at those limits.
 
 The roles can start in any order. The relay and inner keep redialing the
 outer (every 100 ms, backing off to 2 s) until it is up.
@@ -392,7 +430,7 @@ request reaches the upstream.
   `_limit_bytes` (pool names are in
   [Memory budgets](configuration.md#memory-budgets)). A full `bodies` or
   `h2_windows` pool has no reason line; it shows as
-  `narrows_relay_body_refusals_total`. Raise `memory_bytes` or spread
+  `narrows_relay_body_refusals_total`. Raise the unit's `MemoryHigh` or spread
   clients over more relays.
 - `outer_small_backlog`, `outer_large_backlog`: the WAN uplink is full.
   Check that `rate_bytes_per_second` matches the link
@@ -414,13 +452,13 @@ request reaches the upstream.
   readers, well below the total of 32. See [reader shares](design/uplink.md#7--readers-of-large-uploads-by-tenant).
 - Other `inner_*` reasons: a pool or slot on the inner is full; compare the
   inner's `_used_bytes` gauges with their limits and consider raising its
-  `memory_bytes`.
+  unit's `MemoryHigh`.
 
 **Will not succeed as sent (`outcome=refused`, access log `DOWN`).**
 
 - `relay_oversize`: one request needs more of a relay pool than the whole
   pool (`detail` names it), and every retry fails the same way, so the
-  client gets 413 (access log `REJECT`). Raise the relay's `memory_bytes`.
+  client gets 413 (access log `REJECT`). Raise the relay unit's `MemoryHigh`.
 - `inner_target`: the route's `target` is not in the inner's
   `[worker] allowlist`. Add it as `IP:port`. A target with a host name is
   refused unless the allowlist is `["*"]`.
@@ -529,7 +567,8 @@ required key, a wrong type, or a value out of range, using the
 ### Memory use is higher than `memory_bytes`
 
 Expected: `memory_bytes` counts request data only, and on the outer the
-handshake pool. Add the allocator's retained memory, thread stacks, TLS
-state and, for the inner, the store index and a second worker during a
-handover. For the outer's `MemoryMax`, see [Run under systemd](#run-under-systemd). Use the `_used_bytes` gauges
-to see which pool is busy.
+handshake pool. The 128 MiB between it and the unit's limit holds the
+allocator's retained memory, thread stacks, TLS state and, for the inner,
+the store index and page cache ([Run under systemd](#run-under-systemd)).
+It does not hold a second inner worker during a handover. Use the
+`_used_bytes` gauges to see which pool is busy.

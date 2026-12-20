@@ -282,6 +282,7 @@ async fn run(measure: bool) {
             if !line.contains("WAN lane=")
                 && !line.contains("reason=inner_recovering")
                 && !line.contains("start role=")
+                && !line.contains("capacity role=")
                 && !line.contains("config reload")
                 && lines.send(line).is_err()
             {

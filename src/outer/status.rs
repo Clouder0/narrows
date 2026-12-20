@@ -71,6 +71,8 @@ impl Outer {
             "relay_handshake_errors_total",
             self.handshake_errors.load(Relaxed),
         );
+        r.status["handshakes"] =
+            json!({"pending":self.handshakes.pending(),"limit":self.handshakes.capacity});
         r.gauge("handshakes", self.handshakes.pending());
         r.gauge("handshakes_limit", self.handshakes.capacity);
         r.counter(

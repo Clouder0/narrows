@@ -158,16 +158,24 @@ pub(crate) struct InnerMemory {
 
 impl InnerMemory {
     pub const DEFAULT: usize = 532 << 20;
+    /// The smallest budget: maintenance and 33 shares of 1 MiB. The work
+    /// pool then holds two rebuild workspaces, one large upload's.
+    pub const MIN: usize = (4 << 20) + 33 * (1 << 20);
     pub fn new(bytes: usize) -> std::io::Result<Self> {
         // The sequence mutex exclusively owns the fixed checkpoint area.
         // Never lend it to readers, even when all 32 slots are busy.
         // One share must fit a full BASE. Four shares must fit LOAD's u32.
         const MAINTENANCE: usize = 4 << 20;
-        let unit = bytes.saturating_sub(MAINTENANCE) / 33;
-        crate::ensure(
-            (1 << 20..=u32::MAX as usize / 4).contains(&unit),
-            "invalid worker.memory_bytes",
-        )?;
+        // A share beyond LOAD's bound stays unused (about 33 GiB in all).
+        let unit = (bytes.saturating_sub(MAINTENANCE) / 33).min(u32::MAX as usize / 4);
+        if unit < 1 << 20 {
+            return Err(std::io::Error::other(format!(
+                "inner memory_bytes must be at least {} ({} MiB): store \
+                 maintenance and 33 shares of 1 MiB",
+                Self::MIN,
+                Self::MIN >> 20
+            )));
+        }
         Ok(Self {
             work: 20 * unit,
             maintenance: MAINTENANCE,
@@ -191,7 +199,9 @@ impl Default for InnerMemory {
 // Of the transfer budget (memory_bytes less the handshake pool's reserve),
 // twenty-one shares for relay traffic. Three remain for WAN decoders
 // (including reconnects) and slack. Even the smallest budget admits two
-// full WAN histories and a maximum BASE packing batch.
+// full WAN histories and a maximum BASE packing batch. Below 256 MiB the
+// two decoders outgrow their shares; the relay shares split what they
+// leave (T-480).
 #[derive(Clone, Copy)]
 pub(crate) struct OuterMemory {
     pub connections: usize,
@@ -204,9 +214,14 @@ pub(crate) struct OuterMemory {
 }
 
 impl OuterMemory {
+    /// The smallest transfer budget: two WAN decoders and a share of 1 MiB,
+    /// so `connections` holds one relay connection at the largest
+    /// `window_log` (6 MiB + 8 MiB) and every pool its largest item.
+    pub const MIN: usize = 2 * crate::transport::DECODER_BYTES + 21 * (1 << 20);
     pub fn new(bytes: usize) -> Self {
-        let unit = bytes / 24;
         let decoder = crate::transport::DECODER_BYTES;
+        let wan = (2 * (bytes / 24)).clamp(2 * decoder, 4 * decoder);
+        let unit = (bytes / 24).min(bytes.saturating_sub(wan) / 21);
         Self {
             connections: 14 * unit,
             parsers: 2 * unit,
@@ -214,7 +229,7 @@ impl OuterMemory {
             packed: 2 * unit,
             queue: 2 * unit,
             control: unit / 8,
-            wan: (2 * unit).clamp(2 * decoder, 4 * decoder),
+            wan,
         }
     }
 }
@@ -290,10 +305,57 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // At 256 MiB and above the outer's split is the 24 shares it always
+    // was; below, the two WAN decoders come first and the relay shares
+    // split the rest, down to one relay connection at window_log 23.
+    #[test]
+    fn outer_memory_fits_its_transfer_budget() {
+        let mib = 1 << 20;
+        let m = OuterMemory::new(384 * mib);
+        assert_eq!(
+            [
+                m.connections,
+                m.wan,
+                m.parsers,
+                m.packed,
+                m.queue,
+                m.opens,
+                m.control
+            ],
+            [
+                224 * mib,
+                32 * mib,
+                32 * mib,
+                32 * mib,
+                32 * mib,
+                16 * mib,
+                2 * mib
+            ]
+        );
+        assert_eq!(OuterMemory::new(768 * mib).wan, 64 * mib);
+        assert_eq!(OuterMemory::MIN, 53 * mib);
+        let mut last = 0;
+        for t in (OuterMemory::MIN..=1024 * mib).step_by(mib) {
+            let m = OuterMemory::new(t);
+            let sum = m.connections + m.parsers + m.opens + m.packed + m.queue + m.wan;
+            assert!(sum <= t, "{t}");
+            assert!(m.wan >= 2 * crate::transport::DECODER_BYTES);
+            assert!(m.connections >= 14 * mib && m.control >= 128 << 10, "{t}");
+            assert!(m.connections >= last, "{t}");
+            last = m.connections;
+            if t >= 256 * mib {
+                assert_eq!(m.opens, t / 24, "{t}");
+            }
+        }
+    }
+
     #[test]
     fn inner_memory_preserves_worker_and_maintenance_limits() {
         assert!(InnerMemory::new((37 << 20) - 1).is_err());
-        assert!(InnerMemory::new(usize::MAX).is_err());
+        assert!(InnerMemory::new(InnerMemory::MIN).is_ok());
+        // Beyond LOAD's bound the shares stop growing.
+        let top = InnerMemory::new(usize::MAX).unwrap();
+        assert_eq!(top.replies, u32::MAX as usize / 4);
         for (mib, unit) in [(37, 1), (268, 8), (532, 16)] {
             let m = InnerMemory::new(mib << 20).unwrap();
             assert_eq!(m.maintenance, 4 << 20);

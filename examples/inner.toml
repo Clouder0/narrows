@@ -1,6 +1,7 @@
 # narrows inner. Every key is described in docs/configuration.md.
 outer = "127.0.0.1:7444"
-memory_bytes = 557842432 # 532 MiB for transfer queues and worker scratch, restart to change
+# memory_bytes is the unit's memory limit (MemoryHigh) less 128 MiB;
+# `narrows inner capacity FILE` prints it. Set it here only to override.
 # Set only inside an authenticated, encrypted tunnel.
 tunnel = true
 # For WAN mTLS remove tunnel, set server_name and add [wan_tls] below.

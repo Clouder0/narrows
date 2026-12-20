@@ -31,7 +31,7 @@ outer and sends all requests over it.
 | --- | --- | --- | --- | --- |
 | `listen` | IP:port | required | restart | HTTP listener for clients. It has no TLS and no client authentication: keep it on a trusted network. |
 | `outer` | host:port | required | restart | Address of the outer's `listen`. The host is also the name checked against the outer's certificate. |
-| `memory_bytes` | integer | required | live | Memory budget for the whole relay; at least 64 MiB (67108864). See [Memory budgets](#memory-budgets). |
+| `memory_bytes` | integer | the unit's memory limit less 128 MiB | live | Memory budget for the whole relay. Set it only to override what the relay derives from its unit's limit ([Run under systemd](operations.md#run-under-systemd)). It must hold a body of `max_body_bytes` whole in `bodies` and scan it: at least 64 MiB (67108864) and four times `max_body_bytes`; the relay names the minimum when it refuses. See [Memory budgets](#memory-budgets). |
 | `max_body_bytes` | integer | required | live | Largest request body, from 1 to 268435456 (256 MiB). A larger body gets HTTP 413. |
 | `hints` | path | none | restart | File where the relay saves its hints (what it knows about the inner's store) every minute and on exit. Use an absolute path in a directory the relay can write, and one file per relay process. Without it, hints are lost on restart and the first request of each conversation after a restart sends more bytes. |
 | `retry_after_seconds` | integer | 5 | live | Value of the `Retry-After` header on the relay's own 503 responses. |
@@ -104,7 +104,7 @@ The outer accepts relays on `listen` and the inner's two WAN connections on
 | --- | --- | --- | --- | --- |
 | `listen` | IP:port | required | restart | mTLS listener for relays. |
 | `wan_listen` | IP:port | required | restart | Listener for the inner. Always a specific address and port, never `0.0.0.0`, `::` or port 0. With `tunnel = true` it must also be a private address (RFC 1918, 100.64.0.0/10, link-local, loopback, or IPv6 unique-local). |
-| `memory_bytes` | integer | 1073741824 (1 GiB) | restart | Memory budget for the whole outer, 256 MiB of it reserved for connections that have not authenticated; at least 536870912 (512 MiB), or the outer refuses to start. See [Memory budgets](#memory-budgets). |
+| `memory_bytes` | integer | the unit's memory limit less 128 MiB | restart | Memory budget for the whole outer, 64 KiB of it for each place of the pool of connections that have not authenticated. Set it only to override what the outer derives from its unit's limit ([Run under systemd](operations.md#run-under-systemd)). Below the minimum the outer computes (about 71 MiB) it refuses to start and names it. See [Memory budgets](#memory-budgets). |
 | `tunnel` | boolean | false | restart | Set to true only if the WAN path is already an authenticated, encrypted tunnel; the WAN hop then runs without TLS. Set either `tunnel = true` or `[wan_tls]`, not both. |
 | `[tls]` | table | required | live | Server certificate for relays, and the CA that signed the relays' client certificates. |
 | `[wan_tls]` | table | none | live | Server certificate for the inner, and the CA that signed the inner's client certificate. Adding or removing the table needs a restart. |
@@ -151,7 +151,7 @@ and one worker process; the worker owns the store.
 | Key | Type | Default | Reload | Meaning |
 | --- | --- | --- | --- | --- |
 | `outer` | IP:port | required | restart | The outer's `wan_listen`. An IP address, not a host name. With `tunnel = true` it must be a private address, as for `wan_listen`. |
-| `memory_bytes` | integer | 557842432 (532 MiB) | restart | Memory budget for the parent and the active worker; at least 38797312 (37 MiB). See [Memory budgets](#memory-budgets). |
+| `memory_bytes` | integer | the unit's memory limit less 128 MiB | restart | Memory budget for the parent and the active worker; at least 38797312 (37 MiB). Set it only to override what the inner derives from its unit's limit ([Run under systemd](operations.md#run-under-systemd)). See [Memory budgets](#memory-budgets). |
 | `tunnel` | boolean | false | restart | As on the outer. Set either `tunnel = true` or `[wan_tls]` with `server_name`. |
 | `server_name` | DNS name or IP | none | restart | Name checked against the outer's WAN certificate. Required with `[wan_tls]`, not allowed with `tunnel = true`. |
 | `[wan_tls]` | table | none | live | The inner's client certificate, and the CA that signed the outer's WAN certificate. Adding or removing the table needs a restart. |
@@ -223,16 +223,19 @@ Logs go to stderr. See [Logs](operations.md#logs).
 ## Memory budgets
 
 Each role splits its `memory_bytes` into fixed pools when it starts (the
-relay also on reload). Work that cannot get space in its pool is refused or
+relay also on reload). `memory_bytes` is the unit's memory limit less
+128 MiB unless the TOML sets it ([Run under systemd](operations.md#run-under-systemd)).
+Work that cannot get space in its pool is refused or
 waits; no pool grows past its share. The pools count what narrows allocates
 for requests, not the whole process: RSS is higher, by the allocator's
-retained memory, thread stacks, TLS state and the inner's store index.
-There is no tested ratio yet, so measure RSS under your own load before you
-set a hard memory limit such as systemd's `MemoryMax`. The *Name* column is
+retained memory, thread stacks, TLS state and the inner's store index,
+which the 128 MiB is for. The *Name* column is
 the pool's name in `/status` and in the `narrows_<role>_<name>_limit_bytes`
-and `_used_bytes` metrics.
+and `_used_bytes` metrics. The tables' last column is for a 1 GiB budget
+on the relay, a 768 MiB transfer budget on the outer and 532 MiB on the
+inner.
 
-**Relay** (the example file sets 1 GiB)
+**Relay**
 
 | Pool | Name | Share | At 1 GiB |
 | --- | --- | --- | --- |
@@ -257,11 +260,12 @@ holds until it is released, is shared the same way: an attempt beyond its
 tenant's share is refused with `relay_metadata`. Large uploads are also limited by WAN time, see
 [Outer `[limits]`](#outer-limits).
 
-**Outer** (default 1 GiB). 256 MiB is reserved for the handshake pool,
-4096 connections that have not authenticated yet at 64 KiB each (see
-[Network](operations.md#network)); the rest, the transfer budget, is split
-into 24 shares. The table's last column is for the default, a 768 MiB
-transfer budget.
+**Outer**. 64 KiB is reserved for each place of the handshake pool, the
+connections that have not authenticated yet (see
+[Network](operations.md#network)); at 1 GiB that is 4096 places and
+256 MiB. The rest, the transfer budget, is split into 24 shares. Below a
+256 MiB transfer budget the two WAN connections keep their 32 MiB and the
+other pools split what is left in the same proportions.
 
 | Pool | Name | Share of the transfer budget | At 768 MiB |
 | --- | --- | --- | --- |
@@ -276,7 +280,7 @@ The outer accepts at most 64 relay connections; this is fixed. With a
 large `window_log` or a small `memory_bytes`, the `connections` pool can
 allow fewer. A relay connection beyond the limit fails its TLS handshake.
 
-**Inner** (default 532 MiB). 4 MiB is set aside for store maintenance; the
+**Inner**. 4 MiB is set aside for store maintenance; the
 rest is split into 33 shares. Only some pools are reported by name.
 
 | Pool | Name | Shares | At 532 MiB |
@@ -288,7 +292,7 @@ rest is split into 33 shares. Only some pools are reported by name.
 | Parent to worker | `ipc` | 2 | 32 MiB |
 | Each WAN connection, 1/16 share of it for control frames | `lane_queues` | 2 | 32 MiB |
 
-`memory_bytes` can be at most about 33 GiB on the inner.
+On the inner, memory beyond about 33 GiB stays unused.
 
 During an inner handover the old worker keeps its memory until its last
 response ends, on top of the new worker's. `memory_bytes` does not cover

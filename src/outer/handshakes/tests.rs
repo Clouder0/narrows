@@ -33,10 +33,15 @@ async fn a_pending_connection_times_out() {
 
 #[test]
 fn the_pool_is_half_the_open_files_up_to_its_cap() {
-    assert_eq!(capacity(65536), MAX_PENDING);
-    assert_eq!(capacity(4096), 2048);
-    assert_eq!(capacity(0), 16);
-    assert_eq!(RESERVE, 256 << 20);
+    let gib = 1 << 30;
+    assert_eq!(capacity(65536, gib), MAX_PENDING);
+    assert_eq!(capacity(4096, gib), 2048);
+    assert_eq!(capacity(0, gib), 16);
+    assert_eq!(reserve(MAX_PENDING), 256 << 20);
+    // A quarter of memory_bytes at most: 256 MiB holds 1024 places.
+    assert_eq!(capacity(65536, 256 << 20), 1024);
+    assert_eq!(capacity(1024, 256 << 20), 512);
+    assert_eq!(capacity(65536, 0), 16);
 }
 
 // T-470: an unauthenticated peer reads at most READ_LIMIT bytes; once

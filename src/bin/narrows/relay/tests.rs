@@ -8,9 +8,13 @@ use hyper::body::Frame;
 use wait::Within;
 
 fn proxy() -> Proxy {
-    let mut config = Config::parse(include_str!("../../../../examples/relay.toml")).unwrap();
+    let mut config = Config::parse_with(
+        include_str!("../../../../examples/relay.toml"),
+        Some(1 << 30),
+    )
+    .unwrap();
     config.hints = None;
-    config.memory_bytes = 64 << 20;
+    config.memory.bytes = 64 << 20;
     let tls = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let connector = narrows::Tls::new(
         rustls::RootCertStore::empty(),

@@ -121,7 +121,9 @@ class Stack:
     host "inner", across the shaped link "wan" from everything else."""
 
     def __init__(self, root, cores, bins, count, shaping, capture, lab, settings=None):
-        """settings overrides relay `memory_bytes`/`max_body_bytes` and outer [limits]."""
+        """settings overrides relay `memory_bytes`/`max_body_bytes`, the outer's and
+        inner's `outer_memory_bytes`/`inner_memory_bytes` and outer [limits]. A
+        memory of None leaves the role to derive it from its cgroup limit."""
         self.root, self.cores, self.bins = root, cores, bins
         self.settings = settings
         self.count, self.shaping, self.capture = count, shaping, capture
@@ -177,14 +179,25 @@ class Stack:
         binary = self.bins / "narrows"
         # The unshaped scenarios simulate a 1 Gbit/s LAN.
         rate = 3_750_000 if self.shaping else 125_000_000
+        # The outer's and inner's budgets the bench was calibrated with (the
+        # 0.1.0 defaults): explicit, as this host's cgroup sets no limit.
         settings = dict(
-            memory_bytes=1 << 30, max_body_bytes=64 << 20, rate_bytes_per_second=rate
+            memory_bytes=1 << 30,
+            max_body_bytes=64 << 20,
+            rate_bytes_per_second=rate,
+            outer_memory_bytes=1 << 30,
+            inner_memory_bytes=532 << 20,
         ) | (self.settings or {})
-        relay_keys = ("memory_bytes", "max_body_bytes")
-        limits = "".join(f"{k} = {v}\n" for k, v in settings.items() if k not in relay_keys)
+        own = ("memory_bytes", "max_body_bytes", "outer_memory_bytes", "inner_memory_bytes")
+        limits = "".join(f"{k} = {v}\n" for k, v in settings.items() if k not in own)
+
+        def memory(key):
+            value = settings[key]
+            return "" if value is None else f"memory_bytes = {value}\n"
+
         (self.root / "outer.toml").write_text(f'''listen = "{ADDR}"
 wan_listen = "{self.wan_host}:0"
-tunnel = true
+{memory("outer_memory_bytes")}tunnel = true
 [tls]
 ca = "ca.pem"
 cert = "node.pem"
@@ -204,7 +217,7 @@ key = "node.key"
             )
         self.relay_port, self.target = relay_port, target
         (self.root / "inner.toml").write_text(f'''outer = "{self.wan_host}:{wan}"
-tunnel = true
+{memory("inner_memory_bytes")}tunnel = true
 [worker]
 store = "store"
 allowlist = ["{HOST}:{target}"]
@@ -220,8 +233,7 @@ allowlist = ["{HOST}:{target}"]
             config = self.root / (name + ".toml")
             config.write_text(f'''listen = "{ADDR}"
 outer = "{HOST}:{relay_port}"
-memory_bytes = {settings["memory_bytes"]}
-max_body_bytes = {settings["max_body_bytes"]}
+{memory("memory_bytes")}max_body_bytes = {settings["max_body_bytes"]}
 tenant_header = "x-tenant"
 session_header = "x-session"
 [log]

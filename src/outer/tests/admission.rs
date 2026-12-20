@@ -479,11 +479,22 @@ fn shared_credit_tracks_payload_until_the_last_slice_or_queue_drop() {
 
 #[test]
 fn limits_reject_invalid_settings_before_service() {
+    use super::super::limits::{min_memory, transfer};
+    // The computed minimum, named in the refusal (T-480).
+    let min = min_memory();
     let tiny = OuterLimits {
-        memory_bytes: super::super::limits::MIN_MEMORY - 1,
+        memory_bytes: min - (1 << 20),
         ..Default::default()
     };
-    assert!(tiny.validate().is_err());
+    let error = tiny.validate().unwrap_err().to_string();
+    assert!(error.contains(&format!("at least {min} ")), "{error}");
+    assert!(transfer(min) >= crate::budget::OuterMemory::MIN);
+    OuterLimits {
+        memory_bytes: min,
+        ..Default::default()
+    }
+    .validate()
+    .unwrap();
     assert!(toml::from_str::<OuterLimits>("memory_bytes = 402653184").is_err());
     for line in [
         "rate_bytes_per_second = 124999",
@@ -504,32 +515,35 @@ fn limits_reject_invalid_settings_before_service() {
     let defaults = toml::from_str::<OuterLimits>("").unwrap();
     defaults.validate().unwrap();
     assert_eq!(defaults.memory_bytes, 1 << 30);
-    assert_eq!(super::super::limits::MIN_MEMORY, 536_870_912);
-    // 384 MiB for transfers after the handshake pool's 256 MiB.
+    // The pools split what the handshake pool's places leave; the split
+    // itself is budget.rs's test.
     let small = OuterLimits {
         memory_bytes: 640 << 20,
         ..defaults
     };
     small.validate().unwrap();
     let outer = Outer::new(small);
+    let places = outer.handshakes.capacity;
+    assert_eq!(transfer(640 << 20), (640 << 20) - places * (64 << 10));
+    assert!(places * (64 << 10) <= 160 << 20);
+    let split = crate::budget::OuterMemory::new(transfer(640 << 20));
     let report = outer.report_status();
-    for (name, mib) in [
-        ("connections", 224),
-        ("wan", 32),
-        ("parsers", 32),
-        ("packed", 32),
-        ("relay_queue", 32),
-        ("opens", 16),
+    for (name, bytes) in [
+        ("connections", split.connections),
+        ("wan", split.wan),
+        ("parsers", split.parsers),
+        ("packed", split.packed),
+        ("relay_queue", split.queue),
+        ("opens", split.opens),
     ] {
         assert_eq!(
-            report.status["budgets"][name]["limit_bytes"],
-            mib << 20,
+            report.status["budgets"][name]["limit_bytes"], bytes,
             "{name}"
         );
     }
-    assert_eq!(outer.memory.control, 2 << 20);
-    assert_eq!(outer.memory.packed - outer.packed.used(), 32 << 20);
-    assert_eq!(outer.memory.parsers - outer.parsers.used(), 32 << 20);
+    assert_eq!(outer.memory.control, split.control);
+    assert_eq!(outer.memory.packed - outer.packed.used(), split.packed);
+    assert_eq!(outer.memory.parsers - outer.parsers.used(), split.parsers);
 }
 
 #[tokio::test(start_paused = true)]
