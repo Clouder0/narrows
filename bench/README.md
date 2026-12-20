@@ -20,6 +20,7 @@ Hits count successful COPY requests. BASE and MISS count replies. Full resends c
 Live down B/token counts compressed h2 DATA including controls during replay. LOAD and the number of frames ready per batch vary with scheduling.
 Strict IR B/token reorders captured responses by key per connection, renumbers streams, rejoins DELTAS and flushes zstd once per response, excluding controls. Plain uses identical order, flushes, 1 MiB window and level (relay 5, WAN 3).
 Disk B/req counts replay DATA and VERSION journal appends with headers. Live disk measures concurrent rounds, including layout-dependent compaction and time-dependent TOUCH records. Both exclude preallocation, snapshots and filesystem overhead.
+`just check` ends with [check.py](check.py): two tenants, twelve concurrent 1 MiB uploads, a 100 MB request, a slow upload and small requests over a netlab link, in about 15 s. It fails on 3c3c48a's uplink stall and without the equal-share admission rule.
 Run `python3 -B bench/test_bench.py` for accounting checks and `python3 -B bench/test_netlab.py` for netlab's checks and counter-examples (needs iperf3).
 `python3 -B bench/netlab.py calibrate 150/1/200` measures one link's cubic and BBR receiver throughput (RTT ms/loss %/Mbit/s, or a profile name). Short runs on shared cores measure regressions. Capacity planning needs separate sustained runs.
 

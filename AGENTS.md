@@ -39,7 +39,9 @@ Start with [the glossary](docs/glossary.md) and the three TOML files in examples
 
 ## Commands
 
-- Run `just check` for formatting, clippy and tests on Linux.
+- Run `just check` for formatting, clippy, tests and the quick production-shaped
+  check (bench/check.py, about 15 s; it needs unprivileged user namespaces and
+  ip, tc, ethtool, nsenter, unshare, sysctl, ping, ss) on Linux.
 - Run `just vectors` and `just vectors-tuned` for normal and smaller queues.
 - Use `just vectors-update` only for an approved format change. Review every
   byte difference and explain derived checksum and compressed changes. A wire

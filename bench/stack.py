@@ -120,8 +120,10 @@ class Stack:
     """With a netlab `lab` (link scenario), inner and its upstream run in
     host "inner", across the shaped link "wan" from everything else."""
 
-    def __init__(self, root, cores, bins, count, shaping, capture, lab):
+    def __init__(self, root, cores, bins, count, shaping, capture, lab, settings=None):
+        """settings overrides relay `memory_bytes`/`max_body_bytes` and outer [limits]."""
         self.root, self.cores, self.bins = root, cores, bins
+        self.settings = settings
         self.count, self.shaping, self.capture = count, shaping, capture
         self.lab = lab
         self.wan_host = lab.addr("wan", "edge") if lab else HOST
@@ -135,7 +137,12 @@ class Stack:
             cmd = self.lab.command("inner", cmd)
         with (self.root / role).open("wb") as log:
             fd = os.environ.get("NARROWS_LOAD_FD")
+            # Killed with the driver, even when it dies without cleaning up.
             child = await asyncio.create_subprocess_exec(
+                "setpriv",
+                "--pdeathsig",
+                "KILL",
+                "--",
                 "taskset",
                 "-c",
                 ",".join(map(str, self.cores[cores or role])),
@@ -170,6 +177,11 @@ class Stack:
         binary = self.bins / "narrows"
         # The unshaped scenarios simulate a 1 Gbit/s LAN.
         rate = 3_750_000 if self.shaping else 125_000_000
+        settings = dict(
+            memory_bytes=1 << 30, max_body_bytes=64 << 20, rate_bytes_per_second=rate
+        ) | (self.settings or {})
+        relay_keys = ("memory_bytes", "max_body_bytes")
+        limits = "".join(f"{k} = {v}\n" for k, v in settings.items() if k not in relay_keys)
         (self.root / "outer.toml").write_text(f'''listen = "{ADDR}"
 wan_listen = "{self.wan_host}:0"
 tunnel = true
@@ -178,8 +190,7 @@ ca = "ca.pem"
 cert = "node.pem"
 key = "node.key"
 [limits]
-rate_bytes_per_second = {rate}
-''')
+{limits}''')
         outer = await self.launch("outer", binary, "outer", "outer.toml")
         relay_port, wan = await outer(), await outer()
         if self.capture or self.shaping == "pacer":
@@ -188,7 +199,9 @@ rate_bytes_per_second = {rate}
                 tap(wan, connections, paced=self.shaping == "pacer", host=self.wan_host)
             )
         if self.capture:
-            relay_port = await self.links.enter_async_context(tap(relay_port, self.taps["relay"], self.root))
+            relay_port = await self.links.enter_async_context(
+                tap(relay_port, self.taps["relay"], self.root)
+            )
         (self.root / "inner.toml").write_text(f'''outer = "{self.wan_host}:{wan}"
 tunnel = true
 [worker]
@@ -206,8 +219,8 @@ allowlist = ["{HOST}:{target}"]
             config = self.root / (name + ".toml")
             config.write_text(f'''listen = "{ADDR}"
 outer = "{HOST}:{relay_port}"
-memory_bytes = 1073741824
-max_body_bytes = 67108864
+memory_bytes = {settings["memory_bytes"]}
+max_body_bytes = {settings["max_body_bytes"]}
 tenant_header = "x-tenant"
 session_header = "x-session"
 [log]
