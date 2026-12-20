@@ -8,6 +8,10 @@ repository = "https://example.com/narrows"
 keywords = ["llm", "http", "sse", "compression", "deduplication"]
 license = "MIT OR Apache-2.0"
 
+[features]
+mimalloc = ["dep:mimalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+
 [dependencies]
 async-stream = "0.3.6"
 blake3 = "1.8.7"
@@ -20,6 +24,7 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["server", "http1", "client", "http2"] }
 hyper-util = { version = "0.1.22", features = ["tokio", "server-auto"] }
 memchr = "2.8.4"
+mimalloc = { version = "0.1.52", optional = true }
 rand = "0.10.5"
 rustix = { version = "1.1.6", features = ["process", "fs", "net"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std"] }
@@ -28,6 +33,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 arc-swap = "1.9.5"
 socket2 = { version = "0.6.7", features = ["all"] }
+tikv-jemallocator = { version = "0.8.0", optional = true }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "io-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }

@@ -51,6 +51,23 @@ Use `narrows check --help` for a synthetic upstream and relay probe.
 removal and prints frame metadata only. Every command accepts `--help`
 and `--version`.
 
+## Linux release builds
+
+The executable uses the system allocator by default. Select one Rust
+global allocator with Cargo feature `mimalloc` or `jemalloc`. The library
+leaves allocator selection to the embedding application.
+
+For cross builds install Zig, cargo-zigbuild and the Rust target. The
+`just release <target> [system|mimalloc|jemalloc]` recipe builds the locked
+release binary for x86_64 or aarch64. Use `linux-gnu` for dynamic glibc
+or `linux-musl` for static musl. For example, from the repository root
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+just release aarch64-unknown-linux-musl mimalloc
+file target/aarch64-unknown-linux-musl/release/narrows
+```
+
 ## Formats
 
 Wire version 1 includes the optional OPEN session field. Start with a fresh

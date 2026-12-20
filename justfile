@@ -19,3 +19,15 @@ vectors-update:
 bench scenario='quick' *options:
     cargo build --locked --release --bin narrows
     python3 -B bench/run.py "$@"
+
+# Requires cargo-zigbuild, Zig and rustup target add <target>.
+[positional-arguments]
+release target='x86_64-unknown-linux-gnu' allocator='system':
+    #!/usr/bin/env bash
+    set -eu
+    case "$2" in
+        system) features=() ;;
+        mimalloc|jemalloc) features=(--features "$2") ;;
+        *) echo "expected system, mimalloc or jemalloc" >&2; exit 2 ;;
+    esac
+    cargo zigbuild --locked --release --bin narrows --target "$1" "${features[@]}"
