@@ -291,6 +291,12 @@ fn kill_inside_every_write_and_restore_step() {
     let counting = Temp::create();
     let writes = specs(&counting.0, None);
     assert!(writes.len() > 40, "{writes:?}");
+    for step in ["created", "unlink", "volume-renamed", "index-renamed"] {
+        assert!(
+            writes.iter().any(|w| w.starts_with(step)),
+            "{step} not reached: {writes:?}"
+        );
+    }
     let crash = |spec: &str| {
         let scratch = Temp::create();
         let Run::Crashed(log) = run(&scratch.0, spec, None) else {

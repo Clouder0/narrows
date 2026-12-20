@@ -82,7 +82,7 @@ the unsampled tail. Scrapes read independent counters without stopping forwardin
 | `narrows_outer_rate_estimate_bytes_per_second` | gauge | — | Estimated aggregate WAN capacity, bounded by the cap. |
 | `narrows_outer_rate_limit_bytes_per_second` | gauge | — | Configured aggregate WAN cap. |
 | `narrows_outer_ready` | gauge | — | 1 when the local forwarding path is ready. See operations.md for each role. |
-| `narrows_outer_refusals_total` | counter | reason = uplink, downlink, inner, recovery, deadline | FULL decisions by cause, including worker refusals and recovery. |
+| `narrows_outer_refusals_total` | counter | reason = a capacity reason of [the registry](design/observability.md#11-registry) | REFUSED sent to relays by deciding reason, including the inner's, forwarded unchanged. |
 | `narrows_outer_relay_handshake_errors_total` | counter | — | Failed or timed out inbound relay TLS handshakes. |
 | `narrows_outer_relay_queue_limit_bytes` | gauge | — | Credit ceiling for queued relay replies. |
 | `narrows_outer_relay_queue_used_bytes` | gauge | — | Current charge for queued relay replies. |

@@ -53,19 +53,13 @@ async fn receiver_streams_a_multi_chunk_copy_and_commits_the_verified_result() {
             rx.receive(frame).within("rx.receive(frame)").await.unwrap();
         }
         if id == 1 {
-            let Frame(tag, stream, _) = replies.recv().within("replies.recv()").await.unwrap();
+            let Frame(tag, stream, _) = crate::test_support::reply(&mut replies).await;
             assert_eq!((tag, stream), (MISS, 1));
             assert!(inner.store.read(1, open.hash).is_none());
         }
     }
-    assert_eq!(
-        replies.recv().within("replies.recv()").await.unwrap().0,
-        READY
-    );
-    assert_eq!(
-        replies.recv().within("replies.recv()").await.unwrap().0,
-        STORED
-    );
+    assert_eq!(crate::test_support::reply(&mut replies).await.0, READY);
+    assert_eq!(crate::test_support::reply(&mut replies).await.0, STORED);
     assert_eq!(inner.store.read(1, open.hash).unwrap(), expected);
     assert_eq!(
         requests
@@ -108,7 +102,7 @@ async fn stale_name_returns_scoped_base_then_miss_without_upstream() {
         rx.receive(Frame(OPEN, id, open.encode().unwrap()))
             .await
             .unwrap();
-        let Frame(tag, reply_id, payload) = replies.recv().within("replies.recv()").await.unwrap();
+        let Frame(tag, reply_id, payload) = crate::test_support::reply(&mut replies).await;
         assert_eq!((tag, reply_id), (if selected { MISS } else { BASE }, id));
         if tenant == 1 && !selected {
             assert_eq!(payload[..32], saved);

@@ -1,6 +1,10 @@
 # Observability design for 0.1.0
 
-Status: design, not implemented. Base: main 3c3c48a. Once this is implemented,
+Status: design, partly implemented. Base: main 3c3c48a. T-410 implemented
+`src/reason.rs` with the outer and inner reasons, the `REFUSED` reason byte,
+the inner's capacity reasons in WAN `CLOSE` and `refusals_total{reason}` by
+registry name (see [uplink.md](uplink.md) §5). It removed `inner_handoff`
+(code 0x25 stays unused) and added `outer_first_frame`. Once this is implemented,
 [metrics.md](../metrics.md) and [operations.md](../operations.md) become the
 reference. This page keeps the reasoning and the slice plan.
 
@@ -127,6 +131,7 @@ batching and outer downlink regrouping. No metric shows a per-hop duration.
 | `outer_oversize` | 0x19 | refused | one charge exceeds a pool's whole limit | `memory_bytes` |
 | `outer_no_lane` | 0x1a | disconnect | no usable lane at admission | `lane_online`, inner log |
 | `outer_lane_lost` | 0x1b | disconnect | lane went offline with the stream mapped | `WAN lane=… offline` line, inner restart |
+| `outer_first_frame` | 0x1c | full | no parser credit or no OPEN/RESERVE within 10 s of the upload POST; answered in the POST body | `parsers` pool, relay CPU |
 
 **Inner (codes 0x20–0x3f)**
 
@@ -137,7 +142,6 @@ batching and outer downlink regrouping. No metric shows a per-hop duration.
 | `inner_ipc` | 0x22 | full | bridge IPC credit | `ipc` pool |
 | `inner_streams` | 0x23 | full | worker stream slots | `worker_streams` |
 | `inner_uploads` | 0x24 | full | uploads credit for OPEN or BODY | `uploads` pool |
-| `inner_handoff` | 0x25 | full | BODY handoff waited 10 ms | inner `rebuild` stage, worker CPU |
 | `inner_readers` | 0x26 | full | all 32 readers in use | `readers` |
 | `inner_rebuild_memory` | 0x27 | full | `store.reserve` for scratch or a batch | `rebuild` pool (new gauge) |
 | `inner_replies` | 0x28 | full | BASE reply credit | `replies` pool (new gauge) |

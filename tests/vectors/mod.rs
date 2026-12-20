@@ -154,12 +154,12 @@ async fn route(capture: peer::Capture) {
     let (tx, data) = mpsc::channel(64);
     let (priority, control) = mpsc::channel(8);
     let connection = Arc::new(RelayConnection::new(tx, priority, &outer));
-    // A ready worker has reported its LOAD before the relay connects.
-    for lane in &lanes {
-        outer
-            .receive(&lane.active, Frame::control(LOAD, 0, &[0; 12]))
-            .unwrap();
-    }
+    // A ready worker has reported its LOAD on lane 1 before the relay
+    // connects. Lane 0 has not yet, so the first upload, although small,
+    // takes lane 1 and both lane vectors carry frames.
+    outer
+        .receive(&lanes[1].active, Frame::control(LOAD, 0, &[0; 12]))
+        .unwrap();
     outer.register(&connection).unwrap();
     // Real relay ids 6,1..5 become WAN ids 1..6. Then replay the
     // selected COPY with fresh local ids for the error paths.
@@ -183,12 +183,12 @@ async fn route(capture: peer::Capture) {
     tokio::time::pause();
     outer.upload(&connection, upload(6)).await.unwrap();
     tokio::time::advance(Duration::from_secs(11)).await;
-    // Keep the worker heartbeat live while upload progress alone stalls.
-    for lane in &lanes {
-        outer
-            .receive(&lane.active, Frame::control(LOAD, 0, &[0; 12]))
-            .unwrap();
-    }
+    // Keep lane 0's worker heartbeat live while upload progress alone
+    // stalls. Lane 1 goes stale, so every later upload, large or small,
+    // falls back to lane 0.
+    outer
+        .receive(&lanes[0].active, Frame::control(LOAD, 0, &[0; 12]))
+        .unwrap();
     outer.report();
     let scheduler = outer.clone();
     let driver = tokio::spawn(async move { scheduler.schedule().await });
@@ -235,8 +235,13 @@ async fn route(capture: peer::Capture) {
     };
     assert!(has(7, 1, &[]) && has(7, 3, &peer::base(&capture.first)));
     assert!(has(18, 0, &[]) && has(6, 7, &[]) && has(11, 6, &[2]));
-    for id in [8, 9, 10] {
-        assert!(has(9, id, &[]));
+    use crate::reason::Reason;
+    for (id, reason) in [
+        (8, Reason::InnerRecovering),
+        (9, Reason::InnerUploads),
+        (10, Reason::OuterDownlink),
+    ] {
+        assert!(has(9, id, &[reason.code()]), "{id}");
     }
     for local in [2, 4, 5] {
         let mut decoder = crate::ir::Decoder::default();

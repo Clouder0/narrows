@@ -456,7 +456,8 @@ async fn run(measure: bool) {
         }
         for id in 4..=19 {
             let (tag, reply, bytes) = rx.recv().within("rx.recv()").await.unwrap();
-            assert_eq!((tag, reply, &bytes[..]), (11, id, &[3][..]));
+            // CLOSE inner_recovering.
+            assert_eq!((tag, reply, &bytes[..]), (11, id, &[0x20][..]));
         }
         tx.send(vec![4, 2, 0])
             .within("tx.send(vec![4, 2, 0])")

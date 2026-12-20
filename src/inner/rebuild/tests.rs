@@ -49,7 +49,7 @@ fn coalesced_segments_stay_charged_through_the_last_http_slice() {
     let last = sent.pop().unwrap().slice(BATCH - 1..);
     assert_eq!(
         batch.push(&store, 2 * BATCH, b"a", |_| unreachable!()),
-        Err(FULL)
+        Err(crate::reason::Reason::InnerRebuildMemory.code())
     );
     assert_eq!(batch.bytes.capacity(), 0);
     drop(last);
@@ -78,7 +78,14 @@ async fn exhausted_workspace_refuses_before_lookup_even_with_free_readers() {
         .await
         .unwrap();
     let Frame(tag, id, code) = replies.recv().within("replies.recv()").await.unwrap();
-    assert_eq!((tag, id, code.as_ref()), (CLOSE, 1, &[FULL][..]));
+    assert_eq!(
+        (tag, id, code.as_ref()),
+        (
+            CLOSE,
+            1,
+            &[crate::reason::Reason::InnerRebuildMemory.code()][..]
+        )
+    );
     assert_eq!(inner.readers.available_permits(), 32);
     drop(blocker);
     receiver
@@ -134,8 +141,17 @@ async fn small_literal_uploads_reserve_half_a_rebuild_workspace() {
             .await;
             assert!(replies.try_recv().is_err(), "{size}");
         } else {
+            if size > DIRECT_UPLOAD {
+                // A large upload's window widens to its share of upload credit.
+                let Frame(tag, id, more) = replies.recv().within("the GRANT").await.unwrap();
+                let window = inner.store.memory.uploads / 8;
+                assert_eq!((tag, id), (GRANT, 1));
+                assert_eq!(more[..], ((window - INITIAL_WINDOW) as u32).to_le_bytes());
+            }
             let Frame(tag, id, code) = replies.recv().within("replies.recv()").await.unwrap();
-            assert_eq!((tag, id, code.as_ref()), (CLOSE, 1, &[FULL][..]), "{size}");
+            let code = code.as_ref();
+            let refused = crate::reason::Reason::InnerRebuildMemory.code();
+            assert_eq!((tag, id, code), (CLOSE, 1, &[refused][..]), "{size}");
         }
         drop(blocker);
     }

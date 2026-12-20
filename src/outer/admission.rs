@@ -2,7 +2,8 @@
 use super::{Outer, RelayConnection, Route};
 use crate::{
     ensure, invalid,
-    queue::{Job, Refusal, SMALL_UPLOAD},
+    queue::{Job, SMALL_UPLOAD},
+    reason::Reason,
     wire::*,
 };
 use bytes::Buf;
@@ -52,24 +53,33 @@ impl Outer {
             }
         }
     }
+    /// Admit or refuse one upload POST. `Some` refuses it before its first
+    /// frame, so the reply goes in the POST response instead of on control.
     pub async fn upload(
         &self,
         connection: &Arc<RelayConnection>,
         stream: BoxStream<'static, io::Result<Frame>>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Reason>> {
         // One incomplete frame plus one h2 DATA, doubling room, one
         // extracted payload and parser overhead. Control has its own window.
-        let parser = self.parsers.wait(256 << 10).await;
-        let mut stream = stream
-            .map(move |item| {
-                let _held = &parser;
-                item
-            })
-            .boxed();
+        let first = async {
+            let parser = self.parsers.wait(256 << 10).await;
+            let mut stream = stream
+                .map(move |item| {
+                    let _held = &parser;
+                    item
+                })
+                .boxed();
+            let first = stream.next().await;
+            (stream, first)
+        };
+        let Ok((mut stream, first)) = tokio::time::timeout(crate::transport::CONNECT, first).await
+        else {
+            self.state.lock().unwrap().count(Reason::OuterFirstFrame);
+            return Ok(Some(Reason::OuterFirstFrame));
+        };
         let Frame(tag, local, mut data) =
-            tokio::time::timeout(crate::transport::CONNECT, stream.next())
-                .await?
-                .ok_or_else(|| invalid("missing OPEN or RESERVE"))??;
+            first.ok_or_else(|| invalid("missing OPEN or RESERVE"))??;
         ensure(
             local != 0 && data.len() >= 16 && matches!(tag, OPEN | RESERVE),
             "invalid OPEN or RESERVE prefix",
@@ -105,15 +115,11 @@ impl Outer {
                 "unknown relay connection or duplicate upload id",
             )?;
             state.last_progress = Some(Instant::now());
-            let mut lane = usize::from(blake3::hash(&tenant.to_be_bytes()).as_bytes()[0] & 1);
-            if !state.usable(lane, now) {
-                lane = 1 - lane;
-            }
             let settings = state.settings;
             let tail = state.tail(settings);
-            if !state.usable(lane, now) || cancelled && remaining > tail {
+            if cancelled && remaining > tail {
                 connection.deliver(Frame::control(CLOSE, local, &[FAILED]));
-                return Ok(());
+                return Ok(None);
             }
             state.next += 1;
             let id = state.next;
@@ -132,9 +138,21 @@ impl Outer {
                 tag == RESERVE || size <= DIRECT_UPLOAD || remaining == 0,
                 "large OPEN without RESERVE",
             )?;
+            // Small uploads have lane 0 to themselves and large ones lane 1,
+            // so a small one never queues behind large bytes in a socket or
+            // the inner's lane reader. Either takes the other lane while its
+            // own is down.
+            let mut lane = usize::from(size > SMALL_UPLOAD);
+            if !state.usable(lane, now) {
+                lane = 1 - lane;
+            }
+            if !state.usable(lane, now) {
+                connection.deliver(Frame::control(CLOSE, local, &[FAILED]));
+                return Ok(None);
+            }
             if let Some(reason) = state.full(tenant, size, settings, now, deadline) {
                 state.refuse(connection, local, reason);
-                return Ok(());
+                return Ok(None);
             }
             // RESERVE occupies a FIFO position before the actual OPEN
             // length is known. Share its permit with the waiting parser.
@@ -144,8 +162,8 @@ impl Outer {
                 open.2.len() + 8
             };
             let Ok(credit) = self.opens.take(self.memory.opens, space + 256) else {
-                state.refuse(connection, local, Refusal::Uplink);
-                return Ok(());
+                state.refuse(connection, local, Reason::OuterOpens);
+                return Ok(None);
             };
             let credit = Arc::new(credit);
             let (removed, wait_removed) = tokio::sync::oneshot::channel::<()>();
@@ -174,12 +192,14 @@ impl Outer {
                 at: now,
                 deadline,
                 cancelled,
+                credit: INITIAL_WINDOW,
+                held: None,
             };
             if tag == OPEN {
                 job.stream = checked(local, stream);
                 state.queue.submit(tenant, job);
                 self.changed.notify_one();
-                return Ok(());
+                return Ok(None);
             }
             // Count the upper bound and occupy the FIFO position atomically
             // before granting permission to compress. No WAN OPEN yet.
@@ -194,19 +214,19 @@ impl Outer {
         });
         connection.deliver(Frame::control(ADMIT, local, &[]));
         let next = tokio::select! {
-            _ = wait_removed => return Ok(()),
+            _ = wait_removed => return Ok(None),
             item = tokio::time::timeout_at(deadline, stream.next()) => item,
         };
         let Ok(Some(Ok(Frame(OPEN, actual, mut data)))) = next else {
             let mut state = self.state.lock().unwrap();
             if state.remove(id, false).is_some() {
                 if next.is_err() {
-                    state.refuse(connection, local, Refusal::Deadline);
+                    state.refuse(connection, local, Reason::OuterDeadlineExpired);
                 } else {
                     connection.deliver(Frame::control(CLOSE, local, &[FAILED]));
                 }
             }
-            return Ok(());
+            return Ok(None);
         };
         ensure(
             actual == local && data.len() >= 16,
@@ -234,6 +254,6 @@ impl Outer {
             scopeguard::ScopeGuard::into_inner(reservation);
             self.changed.notify_one();
         }
-        Ok(())
+        Ok(None)
     }
 }

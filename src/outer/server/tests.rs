@@ -18,8 +18,11 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
         let (tx, control) = mpsc::channel(8);
         let (_events, data) = mpsc::channel(8);
         let down = std::sync::Mutex::new(Some(Downstream { control, data }));
+        let uploads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let service = service_fn(move |req: Request<Incoming>| {
             let tx = tx.clone();
+            let second = req.uri().path() == UPLOAD
+                && uploads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1;
             let rx = (req.uri().path() == PATH).then(|| down.lock().unwrap().take().unwrap());
             async move {
                 let mut stream = upstream(req.into_body(), Default::default());
@@ -30,13 +33,21 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
                         .await
                         .unwrap();
                     downstream(rx, Compression::default(), None)
+                } else if second {
+                    // Refused before its first frame: the POST body answers.
+                    let reason = crate::reason::Reason::OuterFirstFrame.code();
+                    let refused = Frame(REFUSED, 0, vec![reason].into()).bytes();
+                    stream_body(futures_util::stream::once(async { Ok(refused) }))
                 } else {
                     let Frame(OPEN, id, _) = stream.next().await.unwrap()? else {
                         panic!()
                     };
                     // FULL is the barrier following the connection-wide alert.
                     tx.send(Frame::control(STALL, 0, &[])).await.unwrap();
-                    tx.send(Frame::control(REFUSED, id, &[])).await.unwrap();
+                    let reason = crate::reason::Reason::OuterSmallBacklog.code();
+                    tx.send(Frame(REFUSED, id, vec![reason].into()))
+                        .await
+                        .unwrap();
                     Body::default()
                 };
                 Ok::<_, io::Error>(Response::new(body))
@@ -71,7 +82,31 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
             .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
-    assert_eq!(relay.stats().traffic().down_control_bytes, 3);
+    assert_eq!(relay.stats().traffic().down_control_bytes, 4);
+    // A refusal in the POST body is capacity too, not a lost link.
+    let attempt = Attempt {
+        target: addr.into(),
+        tenant: 1,
+        session: None,
+        path: "/".parse().unwrap(),
+        headers: Default::default(),
+        chunks: vec!["abc".into()],
+    };
+    assert_eq!(
+        relay
+            .send(attempt, Arc::new(()))
+            .within("the attempt refused in the POST body")
+            .await
+            .unwrap_err(),
+        Error::Full
+    );
+    assert_eq!(
+        relay
+            .stats()
+            .full
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
     server.abort();
 }
 

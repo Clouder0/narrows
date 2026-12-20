@@ -450,7 +450,11 @@ async fn recovering_and_busy_readers_refuse_immediately() {
             .await
             .unwrap();
         let Frame(tag, reply_id, payload) = replies.recv().within("replies.recv()").await.unwrap();
-        let code = if id == 1 { RECOVERING } else { FULL };
+        let code = if id == 1 {
+            crate::reason::Reason::InnerRecovering.code()
+        } else {
+            crate::reason::Reason::InnerReaders.code()
+        };
         assert_eq!((tag, reply_id, payload.as_ref()), (CLOSE, id, &[code][..]));
         assert_eq!(start.elapsed(), Duration::ZERO);
         inner.ready.store(true, Ordering::Release);
@@ -548,7 +552,7 @@ async fn full_copy_queue_waits_for_connect_then_bounds_writer_stalls() {
     let start = tokio::time::Instant::now();
     assert!(matches!(
         pending.within("pending to finish").await,
-        Err(FULL)
+        Err(code) if code == crate::reason::Reason::InnerUpstreamStall.code()
     ));
     assert_eq!(start.elapsed(), Duration::from_millis(10));
 }
@@ -575,7 +579,7 @@ async fn writer_stalls_use_the_connected_address_or_tls_and_the_configured_limit
         let start = tokio::time::Instant::now();
         assert!(matches!(
             reserve_upstream(&tx, &cancel, &mut budget).await,
-            Err(FULL)
+            Err(code) if code == crate::reason::Reason::InnerUpstreamStall.code()
         ));
         assert_eq!(start.elapsed(), Duration::from_millis(ms));
     }

@@ -1,6 +1,7 @@
 //! Deliver a gated upload over a dedicated HTTP/1 connection and encode its response. No store access.
 use super::{WaitingPool, enqueue};
 use crate::ensure;
+use crate::reason::Reason;
 use crate::{Body, invalid, ir, stream_body, wire::*};
 use bytes::Bytes;
 use http::Request;
@@ -101,7 +102,7 @@ pub(super) async fn reserve_upstream<'a>(
             Ok(Ok(permit))=>Ok(Some(permit)),
             _ if stop.is_cancelled()=>Ok(None),
             Ok(Err(_))=>Err(FAILED),
-            Err(_)=>Err(FULL)
+            Err(_)=>Err(Reason::InnerUpstreamStall.code())
         }
     }
 }

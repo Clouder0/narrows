@@ -64,7 +64,7 @@ impl Counters {
             (BASE, _) => 0,
             (MISS, _) => 1,
             (CLOSE, [OK]) => 2,
-            (CLOSE, [FULL]) => 3,
+            (CLOSE, [code]) if *code != FAILED => 3,
             (CLOSE, _) => 4,
             _ => return,
         };

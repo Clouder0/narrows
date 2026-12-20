@@ -13,6 +13,7 @@ use crate::{
     dedup::Base,
     ensure, invalid,
     queue::MAX_IN_FLIGHT,
+    reason::Reason,
     store::Store,
     target::Target,
     wire::*,
@@ -29,10 +30,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    sync::{Semaphore, mpsc},
-    time::timeout,
-};
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use upstream::Upstream;
 
@@ -90,7 +88,9 @@ struct Piece {
     _budget: Charge,
 }
 struct Upload {
-    tx: mpsc::Sender<Piece>,
+    // The outer's upload window bounds the queued pieces; each also holds
+    // upload credit. The receive loop never waits for one upload.
+    tx: mpsc::UnboundedSender<Piece>,
     stop: CancellationToken,
 }
 
@@ -183,7 +183,7 @@ impl Receiver {
         match tag {
             OPEN => {
                 if !self.inner.ready.load(Ordering::Acquire) {
-                    return self.close(id, RECOVERING).await;
+                    return self.close(id, Reason::InnerRecovering.code()).await;
                 }
                 let open = Open::decode(&data)?;
                 ensure(
@@ -195,14 +195,14 @@ impl Receiver {
                     return self.close(id, FAILED).await;
                 }
                 let Ok(slot) = self.inner.streams.clone().try_acquire_owned() else {
-                    return self.close(id, FULL).await;
+                    return self.close(id, Reason::InnerStreams.code()).await;
                 };
                 let Ok(header) = self
                     .inner
                     .uploads
                     .take(self.inner.store.memory.uploads, data.len() + 1024)
                 else {
-                    return self.close(id, FULL).await;
+                    return self.close(id, Reason::InnerUploads.code()).await;
                 };
                 let stop = self.shutdown.child_token();
                 let active = self.active.clone();
@@ -210,7 +210,7 @@ impl Receiver {
                     active.lock().unwrap().insert(id, stop.clone()).is_none(),
                     "OPEN stream already active",
                 )?;
-                let (tx, rx) = mpsc::channel(32);
+                let (tx, rx) = mpsc::unbounded_channel();
                 if !matches!(open.base, Base::Ask) {
                     self.uploads.retain(|_, u| !u.tx.is_closed());
                     self.uploads.insert(
@@ -220,6 +220,19 @@ impl Receiver {
                             stop: stop.clone(),
                         },
                     );
+                }
+                // Widen a large upload's window to its share of upload credit.
+                let window = if open.size > DIRECT_UPLOAD {
+                    (self.inner.store.memory.uploads / 8).max(INITIAL_WINDOW)
+                } else {
+                    INITIAL_WINDOW
+                };
+                if window > INITIAL_WINDOW {
+                    let more = ((window - INITIAL_WINDOW) as u32).to_le_bytes();
+                    self.control_tx
+                        .send(Frame(GRANT, id, more.to_vec().into()))
+                        .await
+                        .map_err(|_| invalid("GRANT channel closed"))?;
                 }
                 let writing = self.inner.writes.token();
                 let rebuild = Rebuild {
@@ -232,6 +245,7 @@ impl Receiver {
                     output: self.data_tx.clone(),
                     queued: self.queued.clone(),
                     control: self.control_tx.clone(),
+                    window,
                 };
                 tokio::spawn(async move {
                     let _slot = slot;
@@ -248,25 +262,24 @@ impl Receiver {
                 };
                 let charge = self.inner.uploads.take(
                     self.inner.store.memory.uploads,
-                    crate::upload::charge(&data) + 128,
+                    crate::upload::piece_cost(&data),
                 );
                 let sent = match charge {
-                    Ok(permit) => {
-                        handoff(
-                            &upload.tx,
-                            Piece {
-                                end: tag == END,
-                                data,
-                                _budget: permit,
-                            },
-                        )
-                        .await
-                    }
-                    Err(_) => Err(FULL),
+                    Ok(permit) => upload
+                        .tx
+                        .send(Piece {
+                            end: tag == END,
+                            data,
+                            _budget: permit,
+                        })
+                        .map_err(|_| FAILED),
+                    Err(_) => Err(Reason::InnerUploads.code()),
                 };
-                if sent == Err(FULL) {
+                if let Err(code) = sent
+                    && code != FAILED
+                {
                     upload.stop.cancel();
-                    self.close(id, FULL).await?;
+                    self.close(id, code).await?;
                 }
                 if tag == END || sent.is_err() {
                     self.uploads.remove(&id);
@@ -287,22 +300,6 @@ impl Receiver {
             .send(Frame(CLOSE, id, Bytes::from(vec![code])))
             .await
             .map_err(|_| invalid("CLOSE channel closed"))
-    }
-}
-
-// A highly compressible upload can expand faster than the LAN writer
-// gets scheduled. Bound the handoff wait to half the 20 ms queue budget,
-// then fail that stream instead of waiting for a stalled upstream.
-async fn handoff<T>(tx: &mpsc::Sender<T>, bytes: T) -> Result<(), u8> {
-    match tx.try_send(bytes) {
-        Ok(()) => Ok(()),
-        Err(mpsc::error::TrySendError::Closed(_)) => Err(FAILED),
-        Err(mpsc::error::TrySendError::Full(bytes)) => {
-            timeout(Duration::from_millis(10), tx.send(bytes))
-                .await
-                .map_err(|_| FULL)?
-                .map_err(|_| FAILED)
-        }
     }
 }
 

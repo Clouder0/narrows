@@ -41,44 +41,77 @@ async fn full_is_counted_once_per_cause_including_worker_refusals() {
     let lane = ready_lane(&outer).await;
     let (relay, _rx, mut control) = connection(&outer);
     assert_eq!(control.try_recv().unwrap().0, HELLO);
-    for (id, code) in [(1, FULL), (2, RECOVERING)] {
+    let refused = |control: &mut mpsc::Receiver<Frame>, id| {
+        let Frame(tag, local, data) = control.try_recv().unwrap();
+        assert_eq!((tag, local), (REFUSED, id));
+        Reason::from_code(data[0]).unwrap()
+    };
+    // The inner names its refusal and the outer forwards it unchanged.
+    for (id, reason) in [(1, Reason::InnerReaders), (2, Reason::InnerRecovering)] {
         outer
             .upload(&relay, request(1, id, 100))
-            .within("outer.upload(&relay, request(1, id, 100))")
+            .within("an upload the inner refuses")
             .await
             .unwrap();
         outer
-            .receive(&lane, Frame(CLOSE, id, vec![code].into()))
+            .receive(&lane, Frame(CLOSE, id, vec![reason.code()].into()))
             .unwrap();
-        assert_eq!(control.try_recv().unwrap().0, REFUSED);
+        assert_eq!(refused(&mut control, id), reason);
     }
     outer
         .upload(&relay, request(1, 3, 140_000_000))
         .await
         .unwrap();
-    assert_eq!(control.try_recv().unwrap().0, REFUSED);
+    assert_eq!(refused(&mut control, 3), Reason::OuterDeadlineAdmit);
+    // Each queued upload of the same tenant sends at most one frame
+    // before a new one: its own reservations fill the 100 ms backlog.
+    let turn = Frame::encoded_len(4, MAX_FRAME);
+    let limit = RATE * 9 / 10 / 10;
+    let fits = limit / turn;
+    let mut reserved = vec![];
+    for id in 4..5 + fits as u64 {
+        let only_reserve = request(1, id, 500_000).take(1).chain(stream::pending());
+        let mut upload = Box::pin(outer.upload(&relay, only_reserve.boxed()));
+        assert!(futures_util::poll!(&mut upload).is_pending());
+        reserved.push(upload);
+        let reply = control.try_recv().unwrap();
+        assert_eq!((reply.0, reply.1), (ADMIT, id));
+    }
     outer
-        .upload(&relay, request(1, 4, 500_000))
-        .within("outer.upload(&relay, request(1, 4, 500_000))")
+        .upload(&relay, request(1, 5 + fits as u64, 500_000))
         .await
         .unwrap();
-    assert_eq!(control.try_recv().unwrap().0, ADMIT);
-    outer
-        .upload(&relay, request(1, 5, 500_000))
-        .within("outer.upload(&relay, request(1, 5, 500_000))")
-        .await
-        .unwrap();
-    assert_eq!(control.try_recv().unwrap().0, REFUSED);
+    assert_eq!(
+        refused(&mut control, 5 + fits as u64),
+        Reason::OuterLargeBacklog
+    );
     outer.downloaded(RATE);
     outer
-        .upload(&relay, request(2, 6, 100))
-        .within("outer.upload(&relay, request(2, 6, 100))")
+        .upload(&relay, request(2, 99, 100))
+        .within("outer.upload(&relay, request(2, 99, 100))")
         .await
         .unwrap();
-    assert_eq!(control.try_recv().unwrap().0, REFUSED);
-    assert_eq!(outer.state.lock().unwrap().refusals, [1; 5]);
+    assert_eq!(refused(&mut control, 99), Reason::OuterDownlink);
+    let counted = |state: &State| {
+        REFUSALS
+            .iter()
+            .zip(state.refusals)
+            .filter(|(_, n)| *n != 0)
+            .map(|(r, n)| (*r, n))
+            .collect::<Vec<_>>()
+    };
+    let causes = [
+        Reason::OuterLargeBacklog,
+        Reason::OuterDeadlineAdmit,
+        Reason::OuterDownlink,
+        Reason::InnerRecovering,
+        Reason::InnerReaders,
+    ];
+    let mut expected: Vec<_> = causes.iter().map(|&r| (r, 1)).collect();
+    expected.sort_by_key(|(r, _)| r.refusal());
+    assert_eq!(counted(&outer.state.lock().unwrap()), expected);
     outer.report();
-    assert_eq!(outer.state.lock().unwrap().refusals, [0; 5]);
+    assert_eq!(counted(&outer.state.lock().unwrap()), []);
 }
 
 #[tokio::test(start_paused = true)]
@@ -123,11 +156,19 @@ async fn reservation_charged_before_encoding_and_released_on_abort_timeout_or_ba
         tokio::pin!(upload);
         assert!(futures_util::poll!(&mut upload).is_pending());
         assert_eq!(ctl.try_recv().unwrap().0, ADMIT);
+        // Admitted large bytes must drain at the guaranteed share by the
+        // deadline: 116 MB fits alone, not after the 5 MB reservation.
+        let budget = (RATE * 9 / 10 * 30 / 100) as u64 * 119;
+        assert!(116_000_032 < budget && 5_000_032 + 116_000_032 > budget);
         outer
-            .upload(&relay, request(1, 2, 1_000_000))
+            .upload(&relay, request(1, 2, 116_000_000))
             .await
             .unwrap();
-        assert_eq!(ctl.try_recv().unwrap().0, REFUSED);
+        let reply = ctl.try_recv().unwrap();
+        assert_eq!(
+            (reply.0, reply.2.as_ref()),
+            (REFUSED, &[Reason::OuterDeadlineAdmit.code()][..])
+        );
         outer.cancel(&relay, 1);
         assert!(outer.state.lock().unwrap().routes.is_empty());
     }
@@ -198,7 +239,7 @@ async fn duplicate_worker_load_and_completion_cap() {
     let settings = state.settings;
     assert_eq!(
         state.full(2, 100_000_000, settings, now, now + Duration::from_secs(90)),
-        Some(Refusal::Deadline)
+        Some(Reason::OuterDeadlineAdmit)
     );
     assert!(
         state
@@ -292,11 +333,19 @@ async fn measured_rate_download_and_inner_pressure_refuse_at_open() {
         busy_sample(&outer, &active, &mut sample).await;
     }
     let start = Instant::now();
+    // 80 MB drains by its deadline at the configured rate's guaranteed
+    // share, but not at the measured half rate.
+    let share = |rate: usize| (rate * 9 / 10 * 30 / 100) as u64 * 119;
+    assert!(share(RATE / 2) < 80_000_032 + 230_032 && 80_000_032 + 230_032 < share(RATE));
     outer
-        .upload(&relay, request(0, 2, DIRECT_UPLOAD as u32 + 1))
+        .upload(&relay, request(0, 2, 80_000_000))
         .await
         .unwrap();
-    assert_eq!(control.try_recv().unwrap().1, 2);
+    let frame = control.try_recv().unwrap();
+    assert_eq!(
+        (frame.0, frame.1, frame.2.as_ref()),
+        (REFUSED, 2, &[Reason::OuterDeadlineAdmit.code()][..])
+    );
     outer
         .upload(&relay, request(1, 3, 2000))
         .within("outer.upload(&relay, request(1, 3, 2000))")
@@ -310,7 +359,10 @@ async fn measured_rate_download_and_inner_pressure_refuse_at_open() {
         .await
         .unwrap();
     let frame = control.try_recv().unwrap();
-    assert_eq!((frame.0, frame.1, frame.2.as_ref()), (REFUSED, 4, &[][..]));
+    assert_eq!(
+        (frame.0, frame.1, frame.2.as_ref()),
+        (REFUSED, 4, &[Reason::OuterDownlink.code()][..])
+    );
     assert_eq!(start, Instant::now());
     for _ in 0..10 {
         busy_sample(&outer, &active, &mut sample).await;
@@ -594,8 +646,9 @@ async fn checked_first(
     stream: BoxStream<'static, io::Result<Frame>>,
 ) -> Result<(), String> {
     match tokio::time::timeout(Duration::from_secs(1), outer.upload(relay, stream)).await {
-        Ok(result) => result.map_err(|e| e.to_string()),
-        Err(_) => Ok(()),
+        Ok(Ok(None)) | Err(_) => Ok(()),
+        Ok(Ok(Some(reason))) => Err(reason.as_str().into()),
+        Ok(Err(e)) => Err(e.to_string()),
     }
 }
 
@@ -726,4 +779,32 @@ async fn cancelling_a_base_query_within_the_tail_waits_for_the_inner() {
             "{query}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_post_without_its_first_frame_is_refused_in_its_body() {
+    let outer = Outer::new(Default::default());
+    let _lane = ready_lane(&outer).await;
+    let (relay, _rx, mut control) = connection(&outer);
+    assert_eq!(control.try_recv().unwrap().0, HELLO);
+    let slot = Reason::OuterFirstFrame.refusal().unwrap();
+    // The relay sends nothing within CONNECT.
+    let start = Instant::now();
+    let refused = outer
+        .upload(&relay, stream::pending().boxed())
+        .within_for(crate::transport::CONNECT * 2, "the first-frame deadline")
+        .await
+        .unwrap();
+    assert_eq!(refused, Some(Reason::OuterFirstFrame));
+    assert_eq!(start.elapsed(), crate::transport::CONNECT);
+    // Or every parser is busy for that long.
+    let _parsers = outer.parsers.wait(outer.memory.parsers).await;
+    let refused = outer
+        .upload(&relay, request(1, 1, 100))
+        .within_for(crate::transport::CONNECT * 2, "the parser deadline")
+        .await
+        .unwrap();
+    assert_eq!(refused, Some(Reason::OuterFirstFrame));
+    assert!(control.try_recv().is_err(), "nothing on control");
+    assert_eq!(outer.state.lock().unwrap().refusals[slot], 2);
 }

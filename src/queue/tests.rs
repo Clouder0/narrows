@@ -19,6 +19,9 @@ fn job(id: u64, lane: usize, n: usize) -> Job {
         cancelled: false,
         tail: 1 << 20,
         timing: None,
+        // As if the inner had granted it all; window tests set their own.
+        credit: usize::MAX,
+        held: None,
         stream: stream::iter(frames.into_iter().map(Ok)).boxed(),
     }
 }
@@ -54,10 +57,16 @@ async fn admission_tracks_drr_turns_and_protects_earlier_deadlines() {
     huge.remaining = 100_000_000;
     q.submit(1, huge);
     assert_eq!(batch(&mut q, [true; 2])[0].0, OPEN);
-    assert!(full(&q, 1, 1_000_000, 337500));
+    // A tenant's own 100 MB upload does not refuse its next upload.
+    assert!(!full(&q, 1, 1_000_000, 337500));
     assert!(!full(&q, 2, 1_000_000, 337500));
-    assert!(full(&q, 2, 30_000_000, 337500));
+    // Another tenant gets its equal share of the 120 MB deadline budget,
+    // not the rest of it.
+    assert!(!full(&q, 2, 30_000_000, 337500));
+    assert!(full(&q, 2, 70_000_000, 337500));
     q.submit(2, job(2, 1, 1_000_000));
+    // Beyond its equal share, tenant 1 still takes budget nobody uses.
+    assert!(!full(&q, 1, 10_000_000, 337500));
     let start = Instant::now();
     loop {
         let frames = batch(&mut q, [true; 2]);
@@ -69,12 +78,13 @@ async fn admission_tracks_drr_turns_and_protects_earlier_deadlines() {
         tokio::time::advance(Duration::from_secs_f64(frames[0].len() as f64 / 3_375_000.)).await;
     }
     assert!(start.elapsed() < Duration::from_millis(100));
-    q.submit(3, job(3, 0, 140000));
-    // The tenant's own FIFO fits in 100 ms. Sharing turns with two
-    // other tenants while it drains no longer does.
-    assert!(full(&q, 3, 1_000_000, 337500));
+    // 30 s later the earliest deadline leaves 90 MB for 101 MB queued:
+    // tenant 1, beyond its share, gets nothing more, while a newcomer still
+    // gets its share of the budget by its own deadline, 120 MB away.
     tokio::time::advance(Duration::from_secs(30)).await;
-    assert!(full(&q, 4, 1_000_000, 337500));
+    assert!(full(&q, 1, 1_000_000, 337500));
+    assert!(!full(&q, 4, 35_000_000, 337500));
+    assert!(full(&q, 4, 50_000_000, 337500));
 }
 
 #[test]
@@ -146,7 +156,11 @@ fn small_preempts_large_and_saturated_lane_cannot_block_other_lane() {
     let mut q = Queue::default();
     q.submit(1, job(1, 0, 500000));
     assert_eq!(batch(&mut q, [true, true])[0].1, 1);
-    assert!(full(&q, 1, SMALL_UPLOAD + 1, 375000));
+    // Its own started upload holds a new one back by one BODY frame.
+    let turn = q.large.tenants[&1].jobs[0].turn();
+    assert_eq!(turn, Frame::encoded_len(1, MAX_BODY_FRAME));
+    assert!(full(&q, 1, SMALL_UPLOAD + 1, turn - 1));
+    assert!(!full(&q, 1, SMALL_UPLOAD + 1, turn));
     assert!(!full(&q, 1, SMALL_UPLOAD, 0));
     q.submit(1, job(2, 0, 500));
     q.submit(2, job(3, 1, 500));
@@ -219,20 +233,6 @@ fn drr_interleaves_by_bytes_not_request_count() {
     assert!(bytes.iter().all(|n| *n > 790000));
 }
 
-#[tokio::test(start_paused = true)]
-async fn bandwidth_and_downlink_limits() {
-    let mut q = Queue::default();
-    let now = Instant::now();
-    q.submit(1, job(1, 0, 240000));
-    assert!(!full(&q, 1, SMALL_UPLOAD + 1, 375000));
-    assert!(full(&q, 1, SMALL_UPLOAD + 1, 187500));
-    let mut traffic = DownlinkWindow::default();
-    traffic.add(now, 3750000);
-    assert_eq!(traffic.recent(now), 3750000);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert_eq!(traffic.recent(Instant::now()), 0);
-}
-
 #[test]
 fn downlink_window_keeps_one_sample_per_millisecond_for_one_second() {
     let mut window = DownlinkWindow::default();
@@ -286,6 +286,63 @@ fn inline_cancel_within_the_tail_lets_the_body_finish() {
 }
 
 #[test]
+fn a_tenants_uploads_share_its_turns_and_skip_one_without_a_body() {
+    let mut q = Queue::default();
+    // Upload 1 is admitted but its relay body has not arrived.
+    let mut waiting = job(1, 0, 5 * QUANTUM);
+    waiting.stream = stream::pending().boxed();
+    q.submit(1, waiting);
+    q.submit(1, job(2, 0, 5 * QUANTUM));
+    q.submit(1, job(3, 0, 5 * QUANTUM));
+    let sent: Vec<(u8, u64)> = (0..9)
+        .flat_map(|_| batch(&mut q, [true; 2]))
+        .map(|f| (f.0, f.1))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (OPEN, 1),
+            (OPEN, 2),
+            (OPEN, 3),
+            (BODY, 2),
+            (BODY, 3),
+            (BODY, 2),
+            (BODY, 3),
+            (BODY, 2),
+            (BODY, 3)
+        ]
+    );
+}
+
+#[test]
+fn a_body_beyond_the_upload_window_waits_for_a_grant() {
+    let mut q = Queue::default();
+    let mut large = job(1, 0, 5 * QUANTUM);
+    // Room for exactly two BODY pieces.
+    let piece = crate::upload::piece_cost(&[1; QUANTUM]);
+    large.credit = 2 * piece;
+    q.submit(1, large);
+    q.submit(2, job(2, 0, 5 * QUANTUM));
+    let sent = |q: &mut Queue| -> Vec<(u8, u64)> {
+        (0..8)
+            .flat_map(|_| batch(q, [true; 2]))
+            .map(|f| (f.0, f.1))
+            .collect()
+    };
+    let first = sent(&mut q);
+    assert_eq!(first.iter().filter(|&&f| f == (BODY, 1)).count(), 2);
+    assert!(first.contains(&(BODY, 2)), "the other upload keeps moving");
+    assert_eq!(q.large.tenants[&1].jobs[0].credit, 0);
+    q.grant(1, 1, piece - 1);
+    assert!(!sent(&mut q).contains(&(BODY, 1)), "one byte short");
+    q.grant(1, 1, 1);
+    assert_eq!(sent(&mut q).iter().filter(|&&f| f == (BODY, 1)).count(), 1);
+    // A grant for a stream the queue no longer holds changes nothing.
+    q.grant(1, 99, piece);
+    q.grant(3, 1, piece);
+}
+
+#[test]
 fn a_new_tenant_gets_its_quantum_on_its_first_turn() {
     let mut q = Queue::default();
     q.submit(1, job(1, 0, 3 * QUANTUM));
@@ -296,6 +353,42 @@ fn a_new_tenant_gets_its_quantum_on_its_first_turn() {
 }
 
 #[test]
+fn a_tenant_alone_may_fill_the_deadline_budget_but_others_keep_an_equal_share() {
+    // 119 s at 1.0125 MB/s: a 120.5 MB budget, in 5 MB uploads.
+    const SIZE: usize = 5_000_000;
+    let mut q = Queue::default();
+    let mut id = 0;
+    let mut fill = |q: &mut Queue, tenant| {
+        let mut admitted = 0;
+        while !full(q, tenant, SIZE, usize::MAX) {
+            id += 1;
+            let mut upload = job(id, 1, QUANTUM);
+            upload.remaining = SIZE;
+            q.submit(tenant, upload);
+            admitted += 1;
+        }
+        admitted
+    };
+    assert_eq!(fill(&mut q, 1), 24);
+    // Each newcomer is admitted up to budget / waiting tenants, and the
+    // tenant that filled the budget alone gets nothing more meanwhile.
+    assert_eq!(fill(&mut q, 2), 12);
+    assert_eq!(fill(&mut q, 3), 8);
+    assert!(full(&q, 1, SIZE, usize::MAX));
+    assert_eq!(
+        q.full(
+            1,
+            SIZE,
+            usize::MAX,
+            Instant::now(),
+            Instant::now() + Duration::from_secs(119),
+            1_012_500
+        ),
+        Some(Reason::OuterDeadlineAdmit)
+    );
+}
+
+#[test]
 fn admission_counts_competing_drr_credit_and_the_deadline_budget_exactly() {
     let now = Instant::now();
     let deadline = now + Duration::from_secs(1);
@@ -303,24 +396,33 @@ fn admission_counts_competing_drr_credit_and_the_deadline_budget_exactly() {
     let mut q = Queue::default();
     q.submit(1, job(1, 0, 400_000));
     q.submit(2, job(2, 1, 100_000));
+    // Three more uploads of tenant 2, each one quantum short of a frame.
+    for id in 3..6 {
+        q.submit(2, job(id, 1, 100_000));
+    }
     let other = q.large.tenants[&1].jobs[0].pending();
-    let own = q.large.tenants[&2].jobs[0].pending();
+    // Each own upload sends one frame (here its OPEN) before ours.
+    let own: usize = q.large.tenants[&2].jobs.iter().map(Job::turn).sum();
+    assert_eq!(own, 4 * Frame::control(OPEN, 2, b"a").len());
     // Tenant 1 may spend its credit plus one quantum per round tenant 2
-    // still needs, plus one indivisible frame, before tenant 2's OPEN.
-    let allowance = (own + 1 - QUANTUM).next_multiple_of(QUANTUM);
-    let ahead = own + (QUANTUM + allowance + MAX_BODY_FRAME).min(other);
-    assert!(ahead < own + other);
+    // still needs, plus one indivisible BODY frame, before tenant 2's OPEN.
+    let allowance = (own + 1).saturating_sub(QUANTUM).next_multiple_of(QUANTUM);
+    let ahead = own + (QUANTUM + allowance + Frame::encoded_len(1, MAX_BODY_FRAME)).min(other);
+    assert!(ahead < other);
     let budget = q.large.pending + 100_000;
     assert_eq!(full(&q, ahead, budget), None);
-    assert_eq!(full(&q, ahead - 1, budget), Some(Refusal::Uplink));
+    assert_eq!(full(&q, ahead - 1, budget), Some(Reason::OuterLargeBacklog));
     // All admitted large bytes must drain by the earliest deadline.
-    assert_eq!(full(&q, ahead, budget - 1), Some(Refusal::Deadline));
+    assert_eq!(
+        full(&q, ahead, budget - 1),
+        Some(Reason::OuterDeadlineAdmit)
+    );
     // Small backlog over the limit refuses even a small upload.
     let small = q.small.pending;
     q.submit(3, job(3, 0, 100));
     assert_eq!(
         q.full(3, 100, small, now, deadline, budget),
-        Some(Refusal::Uplink)
+        Some(Reason::OuterSmallBacklog)
     );
 }
 

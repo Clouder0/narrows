@@ -19,7 +19,9 @@ pub(super) fn frame(tag: u32, raw: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = vec![0; HEADER];
     let packed = if tag == DATA {
         out.resize(HEADER + zstd::zstd_safe::compress_bound(raw.len()), 0);
-        zstd::bulk::compress_to_buffer(raw, &mut out[HEADER..], 3)?
+        // Level 1 beats 3 on both disk bytes and worker CPU for 1 MiB
+        // records of request literals (docs/design/uplink.md §6).
+        zstd::bulk::compress_to_buffer(raw, &mut out[HEADER..], 1)?
     } else {
         raw.len()
     };

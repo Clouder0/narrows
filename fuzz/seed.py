@@ -10,7 +10,6 @@ SEEDS = {
     "wire": WIRE,
     "inner": ["outer-inner-0", "outer-inner-1"],
     "outer": ["relay-uploads", "inner-outer-0", "inner-outer-1"],
-    "relay": ["outer-relay"],
     "store": ["store-written", "store-reclaimed"],
     "hints": ["hints"],
 }
@@ -33,6 +32,11 @@ def main(target, out):
         for name in SEEDS[target]:
             text = (VECTORS / f"{name}.hex").read_text().replace("\n", "")
             (out / name).write_bytes(bytes.fromhex(text))
+    elif target == "relay":
+        # First byte: 0 compresses the frames, 1 feeds a zstd stream as is.
+        for name, select in [("outer-relay", b"\0"), ("outer-relay-zstd", b"\1")]:
+            text = (VECTORS / f"{name}.hex").read_text().replace("\n", "")
+            (out / name).write_bytes(select + bytes.fromhex(text))
     elif target == "config":
         for path in (ROOT / "examples").glob("*.toml"):
             (out / path.stem).write_bytes(path.read_bytes())

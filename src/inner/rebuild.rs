@@ -2,6 +2,7 @@
 use super::upstream::{WriteBudget, reserve_upstream, send_upstream};
 use super::{Inner, Piece, enqueue};
 use crate::budget::{Charge, WaitingPool};
+use crate::reason::Reason;
 use crate::{
     dedup::{Base, Op},
     ensure, invalid,
@@ -81,7 +82,11 @@ impl Batch {
         while !data.is_empty() {
             let n = data.len().min(limit - self.bytes.len());
             if self.bytes.is_empty() {
-                self.charge = Some(store.reserve(limit).ok_or(FULL)?);
+                self.charge = Some(
+                    store
+                        .reserve(limit)
+                        .ok_or(Reason::InnerRebuildMemory.code())?,
+                );
                 self.bytes.reserve_exact(limit);
             }
             self.bytes.extend_from_slice(&data[..n]);
@@ -104,10 +109,13 @@ pub(super) struct Rebuild {
     pub(super) open: Open,
     pub(super) id: u64,
     pub(super) stop: CancellationToken,
-    pub(super) rx: mpsc::Receiver<Piece>,
+    pub(super) rx: mpsc::UnboundedReceiver<Piece>,
     pub(super) control: mpsc::Sender<Frame>,
     pub(super) output: mpsc::Sender<Frame>,
     pub(super) queued: WaitingPool,
+    // This upload's window. A quarter consumed returns as GRANT, so the
+    // outer, blocked only within one piece of the window, always gets one.
+    pub(super) window: usize,
 }
 
 enum ResultFrame {
@@ -124,30 +132,28 @@ impl Rebuild {
     ) {
         let budget = self.queued.clone();
         let (id, control, output) = (self.id, self.control.clone(), self.output.clone());
-        let admission = self
-            .inner
-            .readers
-            .clone()
-            .try_acquire_owned()
-            .ok()
-            .and_then(|reader| {
+        let admission = match self.inner.readers.clone().try_acquire_owned() {
+            Err(_) => Err(Reason::InnerReaders),
+            Ok(reader) => {
                 // Small literal-only bodies cannot pin a full base window.
                 let scratch = if self.open.base == Base::None && self.open.size <= DIRECT_UPLOAD {
                     REBUILD / 2
                 } else {
                     REBUILD
                 };
-                let work = self.inner.store.reserve(scratch + RESPONSE)?;
-                Some((reader, work))
-            });
+                let work = self.inner.store.reserve(scratch + RESPONSE);
+                work.map(|work| (reader, work))
+                    .ok_or(Reason::InnerRebuildMemory)
+            }
+        };
         let result = match admission {
-            Some((reader, mut work)) => tokio::task::spawn_blocking(move || {
+            Ok((reader, mut work)) => tokio::task::spawn_blocking(move || {
                 let _reader = reader;
                 self.process(work.split(RESPONSE))
             })
             .await
             .unwrap_or(ResultFrame::Close(FAILED)),
-            _ => ResultFrame::Close(FULL),
+            Err(reason) => ResultFrame::Close(reason.code()),
         };
         drop(writing);
         drop(header);
@@ -174,7 +180,7 @@ impl Rebuild {
     fn process(mut self, response: Charge) -> ResultFrame {
         let suggest = || match self.inner.store.best(&self.open) {
             Some(reply) => ResultFrame::Control(BASE, reply),
-            None => ResultFrame::Close(FULL),
+            None => ResultFrame::Close(Reason::InnerReplies.code()),
         };
         let miss = || ResultFrame::Control(MISS, Bytes::new());
         if self.open.base == Base::Ask {
@@ -233,6 +239,7 @@ impl Rebuild {
         let mut failure = None;
         let mut batch = Batch::default();
         let mut decoder = crate::upload::Expansion::default();
+        let mut consumed = 0;
         let mut send =
             |bytes: Bytes| {
                 if bytes.is_empty() || self.stop.is_cancelled() {
@@ -272,6 +279,16 @@ impl Rebuild {
                 }
                 break;
             }
+            // Return the window once a quarter of it is consumed, before
+            // this piece's work, so the outer refills while we expand.
+            consumed += crate::upload::piece_cost(&piece.data);
+            if consumed >= self.window / 4 {
+                let grant = (consumed as u32).to_le_bytes();
+                let _ = self
+                    .control
+                    .blocking_send(Frame(GRANT, self.id, grant.to_vec().into()));
+                consumed = 0;
+            }
             let Ok(data) = decoder.expand(&piece.data, prefix.make_contiguous()) else {
                 return miss();
             };
@@ -310,7 +327,7 @@ impl Rebuild {
             }
             if result.is_err() || failure.is_some() {
                 return match failure {
-                    Some(FULL) => ResultFrame::Close(FULL),
+                    Some(code) if code != FAILED => ResultFrame::Close(code),
                     Some(_) => {
                         let _ = scopeguard::ScopeGuard::into_inner(abort);
                         ResultFrame::Upstream(task)
@@ -328,7 +345,7 @@ impl Rebuild {
                 batch.take()
             };
             match send(bytes) {
-                Err(FULL) => return ResultFrame::Close(FULL),
+                Err(code) if code != FAILED => return ResultFrame::Close(code),
                 Err(_) => {
                     let _ = scopeguard::ScopeGuard::into_inner(abort);
                     return ResultFrame::Upstream(task);

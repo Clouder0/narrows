@@ -68,16 +68,36 @@ impl Connection {
         }))
     }
 
-    pub(super) fn post(&self, body: Body) -> io::Result<impl Future<Output = io::Result<()>>> {
+    // The outer answers an upload it refuses before its first frame (it
+    // cannot address the stream yet) with one REFUSED in the POST body.
+    pub(super) fn post(
+        &self,
+        body: Body,
+    ) -> io::Result<impl Future<Output = Result<(), super::Error>>> {
         let req = Request::post(&self.url)
             .body(body)
             .map_err(|_| invalid("invalid upload POST"))?;
         let ack = self.client.clone().send_request(req);
         Ok(async move {
-            ensure(
-                ack.await.is_ok_and(|r| r.status() == 200),
-                "upload POST failed or rejected",
-            )
+            let response = ack.await.map_err(|_| invalid("upload POST failed"))?;
+            ensure(response.status() == 200, "upload POST rejected")?;
+            let body = http_body_util::Limited::new(response.into_body(), 16)
+                .collect()
+                .await
+                .map_err(|_| invalid("upload POST response failed"))?
+                .to_bytes();
+            if body.is_empty() {
+                return Ok(());
+            }
+            let mut frames = Frames::default();
+            frames.push(&body);
+            match (frames.next()?, frames.next()?) {
+                (Some(Frame(REFUSED, 0, data)), None) => {
+                    super::transfer::refusal(&data)?;
+                    Err(super::Error::Full)
+                }
+                _ => Err(invalid("invalid upload POST response").into()),
+            }
         })
     }
 

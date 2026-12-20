@@ -7,9 +7,19 @@ use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 
+// The first byte chooses: even compresses the rest as a valid zstd stream,
+// odd feeds it unchanged, so the zstd decoder's own guards see garbage too.
 pub(crate) fn receive(data: &[u8]) {
-    let Ok(compressed) = zstd::bulk::compress(data, 1) else {
+    let Some((&select, data)) = data.split_first() else {
         return;
+    };
+    let compressed = if select & 1 == 0 {
+        let Ok(compressed) = zstd::bulk::compress(data, 1) else {
+            return;
+        };
+        compressed
+    } else {
+        data.to_vec()
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

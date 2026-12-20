@@ -1,26 +1,22 @@
-//! WAN frames into a fresh worker receiver. The store and its directory
-//! persist across inputs, as a worker's do across connections.
+//! WAN frames into a fresh worker receiver with a fresh store, so a crash
+//! reproduces from its input alone. Uploads within one input share the store.
 use super::*;
-use std::sync::OnceLock;
 
 pub(crate) fn receive(data: &[u8]) {
-    static INNER: OnceLock<Arc<Inner>> = OnceLock::new();
+    let root = crate::fuzz::scratch();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
         .build()
         .unwrap();
     runtime.block_on(async {
-        let inner = INNER.get_or_init(|| {
-            let root = crate::fuzz::scratch();
-            let store = crate::store::fuzz::small(&root).unwrap();
-            // The vectors' allowed target; dials go to a closed port instead.
-            let target = "127.0.0.1:8123".parse().unwrap();
-            let mut inner = Inner::configured(vec![target], store, worker::write_timeout());
-            inner.upstream.dial = Some("127.0.0.1:9".parse().unwrap());
-            inner.ready.store(true, Ordering::Release);
-            Arc::new(inner)
-        });
+        let store = crate::store::fuzz::small(&root).unwrap();
+        // The vectors' allowed target; dials go to a closed port instead.
+        let target = "127.0.0.1:8123".parse().unwrap();
+        let mut inner = Inner::configured(vec![target], store, worker::write_timeout());
+        inner.upstream.dial = Some("127.0.0.1:9".parse().unwrap());
+        inner.ready.store(true, Ordering::Release);
+        let inner = &Arc::new(inner);
         let (data_tx, mut data_rx) = mpsc::channel(64);
         let (control_tx, mut control_rx) = mpsc::channel(64);
         tokio::spawn(async move { while data_rx.recv().await.is_some() {} });
@@ -41,6 +37,8 @@ pub(crate) fn receive(data: &[u8]) {
         tokio::time::timeout(Duration::from_secs(600), inner.writes.wait())
             .await
             .expect("inner writes hung after abort");
-        inner.writes.reopen();
     });
+    drop(runtime);
+    // run.sh removes the whole scratch directory if a late writer remains.
+    let _ = std::fs::remove_dir_all(&root);
 }

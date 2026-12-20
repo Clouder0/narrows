@@ -7,6 +7,7 @@ use crate::{
     dedup::{Base, MAX_PARTS, Name, Part, Parts, Plan, Points, point_count, read_parts},
     ensure, invalid, now,
     queue::UPLOAD_BLOCK,
+    reason::{Outcome, Reason},
     stream_body,
     upload::{self, Upload},
     wire::*,
@@ -350,6 +351,20 @@ pub(super) fn upload_body(
     })
 }
 
+// One reason the outer or inner decided before release. Until the relay
+// error carries its reason, both full and refused end the attempt as Full.
+pub(super) fn refusal(data: &[u8]) -> io::Result<Reason> {
+    let &[code] = data else {
+        return Err(invalid("invalid REFUSED payload"));
+    };
+    let reason = Reason::from_code(code)?;
+    ensure(
+        matches!(reason.outcome(), Outcome::Full | Outcome::Refused),
+        "REFUSED with a non-capacity reason",
+    )?;
+    Ok(reason)
+}
+
 pub(super) async fn drive(
     shared: Arc<Shared>,
     conn: Arc<Connection>,
@@ -436,7 +451,12 @@ pub(super) async fn drive(
                     continue
                 }
                 ack=&mut ack,if !acked=>{
-                    ack?;
+                    if let Err(error) = ack {
+                        if error == Error::Full {
+                            shared.stats.full.fetch_add(1, Relaxed);
+                        }
+                        return Err(error);
+                    }
                     // A control on another stream may have overtaken OPEN.
                     // After this ACK the outer has installed the route.
                     if cancelled{conn.cancel(id,&stream);}
@@ -472,10 +492,8 @@ pub(super) async fn drive(
                     .map_err(|_| invalid("ADMIT channel closed"))?;
                 }
                 REFUSED => {
-                    ensure(
-                        data.is_empty() && state.resend().is_some(),
-                        "invalid REFUSED payload or state",
-                    )?;
+                    refusal(data)?;
+                    ensure(state.resend().is_some(), "REFUSED after release")?;
                     shared.stats.full.fetch_add(1, Relaxed);
                     shared
                         .stats

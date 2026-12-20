@@ -16,7 +16,6 @@ use tokio::{
     sync::mpsc,
     time::Instant,
 };
-pub(super) const IPC_VERSION: u8 = 1;
 /// Settings inherited by each inner worker generation.
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,7 +120,9 @@ pub(super) async fn worker(
     config: WorkerConfig,
     memory: InnerMemory,
 ) -> io::Result<()> {
-    socket.write_u8(IPC_VERSION).await?;
+    // The same fingerprint as HELLO: an executable handover may start a
+    // worker built with other wire bytes, and the parent refuses it.
+    socket.write_all(&crate::wire::FORMAT).await?;
     match socket.read_u8().await? {
         0 => return Ok(()), // handover aborted, previous worker kept the lock
         1 => {}

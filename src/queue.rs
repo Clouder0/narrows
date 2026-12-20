@@ -1,6 +1,9 @@
 //! One scheduler for both WAN sockets. Only poll a relay's h2 body on
-//! its turn. A stalled upload or socket must not stall the other tenants.
-use crate::{FLUSH, wire::*};
+//! its turn. Tenants share a class by bytes, and a tenant's uploads share
+//! its turns, so an upload waiting for its relay body or behind a long one
+//! never holds back another upload. Every admitted upload is polled, so h2
+//! window held by an unread body is always released.
+use crate::{FLUSH, reason::Reason, wire::*};
 use futures_util::stream::BoxStream;
 use std::sync::{
     Arc,
@@ -41,6 +44,10 @@ pub struct Job {
     pub cancelled: bool,
     pub tail: usize,
     pub timing: Option<Arc<Timings>>,
+    // Piece cost the inner can still take (wire::INITIAL_WINDOW at first).
+    pub credit: usize,
+    // A relay frame read but beyond the credit, sent after the next GRANT.
+    pub held: Option<Frame>,
 }
 
 impl Job {
@@ -55,8 +62,20 @@ impl Job {
             }
             return Poll::Ready(self.remaining == 0);
         }
-        let item = std::task::ready!(self.stream.as_mut().poll_next(cx));
+        let item = match self.held.take() {
+            Some(frame) => Some(Ok(frame)),
+            None => std::task::ready!(self.stream.as_mut().poll_next(cx)),
+        };
         if let Some(Ok(mut frame)) = item {
+            if matches!(frame.0, BODY | END) {
+                let cost = crate::upload::piece_cost(&frame.2);
+                if cost > self.credit {
+                    // Outer::receive wakes the scheduler on GRANT.
+                    self.held = Some(frame);
+                    return Poll::Pending;
+                }
+                self.credit -= cost;
+            }
             if frame.0 == CANCEL {
                 // Inline CANCEL can beat the independent control stream.
                 Frame::control(CANCEL, self.id, &[]).write(out);
@@ -87,6 +106,23 @@ impl Job {
                 .as_ref()
                 .filter(|f| f.0 != RESERVE)
                 .map_or(0, Frame::len)
+    }
+    // The most the next turn sends: the OPEN (bounded by MAX_FRAME while
+    // only RESERVE is known) or one BODY.
+    fn turn(&self) -> usize {
+        match &self.open {
+            Some(open) if open.0 != RESERVE => open.len(),
+            Some(_) => Frame::encoded_len(self.id, MAX_FRAME),
+            None => self.body(),
+        }
+    }
+    fn body(&self) -> usize {
+        self.remaining
+            .min(Frame::encoded_len(self.id, MAX_BODY_FRAME))
+    }
+    // The largest single frame this upload can still send.
+    fn largest(&self) -> usize {
+        self.turn().max(self.body())
     }
 }
 
@@ -138,13 +174,22 @@ impl Class {
                 blocked = 0;
                 continue;
             }
-            let job = a.jobs.front_mut().unwrap();
-            let lane = job.lane;
-            let before = job.pending();
+            // Oldest first, skipping uploads whose relay body has not
+            // arrived. A served upload moves behind its siblings.
             let offset = buf.len();
-            if ready[lane]
-                && let Poll::Ready(done) = job.poll(cx, buf)
-            {
+            let served = a.jobs.iter_mut().enumerate().find_map(|(i, job)| {
+                let before = job.pending();
+                if !ready[job.lane] {
+                    return None;
+                }
+                match job.poll(cx, buf) {
+                    Poll::Ready(done) => Some((i, before, done)),
+                    Poll::Pending => None,
+                }
+            });
+            if let Some((i, before, done)) = served {
+                let job = a.jobs.remove(i).unwrap();
+                let lane = job.lane;
                 self.pending -= before - job.pending();
                 a.deficit -= (buf.len() - offset) as isize;
                 if done {
@@ -155,11 +200,12 @@ impl Class {
                         timing.count.fetch_add(1, Relaxed);
                     }
                     self.pending -= job.pending();
-                    a.jobs.pop_front();
                     if a.jobs.is_empty() {
                         self.tenants.remove(&tenant_id);
                         self.active.pop_front();
                     }
+                } else {
+                    a.jobs.push_back(job);
                 }
                 return Some(lane);
             }
@@ -200,15 +246,6 @@ impl DownlinkWindow {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    Uplink,
-    Downlink,
-    Inner,
-    Recovery,
-    Deadline,
-}
-
 #[derive(Default)]
 pub struct Queue {
     small: Class,
@@ -241,50 +278,61 @@ impl Queue {
         now: Instant,
         deadline: Instant,
         guaranteed: usize,
-    ) -> Option<Refusal> {
-        if self.control.len() >= MAX_IN_FLIGHT || self.small.pending > limit {
-            return Some(Refusal::Uplink);
+    ) -> Option<Reason> {
+        if self.control.len() >= MAX_IN_FLIGHT {
+            return Some(Reason::OuterControlQueue);
+        }
+        if self.small.pending > limit {
+            return Some(Reason::OuterSmallBacklog);
         }
         if size <= SMALL_UPLOAD {
             return None;
         }
-        // FIFO within a tenant. Each competing tenant can spend only
-        // its DRR credit plus one quantum per further round before our OPEN.
+        // Each upload of this tenant sends at most one frame before our
+        // OPEN. Each competing tenant can spend only its DRR credit plus
+        // one quantum per further round that this tenant needs for them.
         let tenants = &self.large.tenants;
         let (own, credit) = tenants.get(&tenant_id).map_or((0, QUANTUM as isize), |a| {
-            (a.jobs.iter().map(Job::pending).sum::<usize>(), a.deficit)
+            (a.jobs.iter().map(Job::turn).sum::<usize>(), a.deficit)
         });
         let needed = (own as isize + 1 - credit).max(0) as usize;
         let allowance = needed.next_multiple_of(QUANTUM);
         let mut ahead = self.small.pending + own;
         let mut earliest = deadline;
+        let mut mine = (size, deadline);
         for (&other, tenant) in tenants {
             let mut pending = 0;
             for job in &tenant.jobs {
                 earliest = earliest.min(job.deadline);
                 pending += job.pending();
             }
-            if other != tenant_id {
+            if other == tenant_id {
+                let first = tenant.jobs.iter().map(|j| j.deadline).min();
+                mine = (size + pending, first.map_or(deadline, |d| d.min(deadline)));
+            } else {
                 let share = (tenant.deficit + allowance as isize).max(0) as usize;
                 // DRR can overdraw by the last indivisible frame.
                 if share > 0 {
-                    let head = &tenant.jobs[0];
-                    let overshoot = head
-                        .open
-                        .as_ref()
-                        .map_or(MAX_BODY_FRAME, |open| open.len().max(MAX_BODY_FRAME));
+                    let overshoot = tenant.jobs.iter().map(Job::largest).max().unwrap_or(0);
                     ahead += pending.min(share + overshoot);
                 }
             }
         }
         // Even if small traffic never subsides, leave enough service to
         // drain ALL admitted bytes by the earliest outstanding deadline.
-        let budget =
-            earliest.saturating_duration_since(now).as_millis() * guaranteed as u128 / 1000;
+        // A tenant within its equal share of the budget, by its own
+        // deadline, is admitted even when the others have taken the rest:
+        // DRR gives each of n waiting tenants a 1/n share of the service.
+        let budget = |until: Instant| {
+            until.saturating_duration_since(now).as_millis() * guaranteed as u128 / 1000
+        };
+        let waiting = tenants.len() + usize::from(!tenants.contains_key(&tenant_id));
+        let fits = (self.large.pending + size) as u128 <= budget(earliest);
+        let fair = mine.0 as u128 * waiting as u128 <= budget(mine.1);
         if ahead > limit {
-            Some(Refusal::Uplink)
+            Some(Reason::OuterLargeBacklog)
         } else {
-            ((self.large.pending + size) as u128 > budget).then_some(Refusal::Deadline)
+            (!fits && !fair).then_some(Reason::OuterDeadlineAdmit)
         }
     }
     pub fn submit(&mut self, tenant_id: i64, job: Job) {
@@ -318,6 +366,18 @@ impl Queue {
         job.remaining = remaining;
         job.stream = stream;
         Ok(())
+    }
+    pub fn grant(&mut self, tenant_id: i64, id: u64, cost: usize) {
+        for class in [&mut self.small, &mut self.large] {
+            if let Some(job) = class
+                .tenants
+                .get_mut(&tenant_id)
+                .and_then(|a| a.jobs.iter_mut().find(|j| j.id == id))
+            {
+                job.credit = job.credit.saturating_add(cost);
+                return;
+            }
+        }
     }
     // False tells the router to abort the stream, including its inner reader.
     pub fn cancel(&mut self, tenant_id: i64, id: u64, lane: usize, tail: usize) -> bool {

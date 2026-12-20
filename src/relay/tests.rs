@@ -331,7 +331,11 @@ async fn full_before_compression_does_not_take_encoded_credit_or_send_content() 
     assert!(data.get_u32_le() > 100000);
     assert_eq!(data.get_i64_le(), 12);
     assert_eq!(data.get_u32_le(), 79000);
-    peer.reply(REFUSED, id, vec![]);
+    peer.reply(
+        REFUSED,
+        id,
+        vec![crate::reason::Reason::OuterSmallBacklog.code()],
+    );
     assert_eq!(
         task.within("the refused attempt")
             .await
@@ -343,7 +347,7 @@ async fn full_before_compression_does_not_take_encoded_credit_or_send_content() 
     let t = peer.relay.stats().traffic();
     assert_eq!((t.attempts, t.ask_bytes, t.base_bytes), (1, ask, 3));
     assert_eq!((t.lit_bytes, t.copy_bytes, t.resend_bytes), (0, 0, 0));
-    assert_eq!((t.up_control_bytes, t.down_control_bytes), (20, 3));
+    assert_eq!((t.up_control_bytes, t.down_control_bytes), (20, 4));
     assert_eq!(t.before_full_bytes, ask + 20);
     assert_eq!(Arc::strong_count(&hold), 1);
 }
@@ -658,10 +662,24 @@ mod credits;
 mod freeze;
 
 #[tokio::test]
-async fn refused_with_a_payload_is_a_protocol_error_not_capacity() {
+async fn refused_carries_exactly_one_capacity_reason() {
+    use crate::reason::Reason;
     let mut peer = Peer::new().await;
     peer.data = "small".repeat(100).into();
-    for (payload, expected, full) in [(vec![1], Error::Disconnected, 0), (vec![], Error::Full, 1)] {
+    let mut full = 0;
+    for (payload, expected) in [
+        (vec![], Error::Disconnected),
+        (vec![0x01], Error::Disconnected),
+        (vec![Reason::OuterNoLane.code()], Error::Disconnected),
+        (
+            vec![Reason::OuterLargeBacklog.code(); 2],
+            Error::Disconnected,
+        ),
+        (vec![Reason::OuterLargeBacklog.code()], Error::Full),
+        (vec![Reason::InnerIpc.code()], Error::Full),
+        (vec![Reason::OuterOversize.code()], Error::Full),
+    ] {
+        full += u64::from(expected == Error::Full);
         let task = peer.attempt(1, Arc::new(()));
         let (id, ..) = peer.next().await;
         peer.reply(REFUSED, id, payload);

@@ -179,13 +179,18 @@ async fn request(
             Ok(Response::new(send_batches(rx, config, None, Some(output))))
         }
         UPLOAD => {
-            outer
+            let refused = outer
                 .upload(
                     &connection,
                     upstream(req.into_body(), outer.unknown.clone()),
                 )
                 .await?;
-            Ok(Response::new(Body::default()))
+            Ok(Response::new(match refused {
+                None => Body::default(),
+                Some(reason) => crate::stream_body(futures_util::stream::once(async move {
+                    Ok(Frame(REFUSED, 0, vec![reason.code()].into()).bytes())
+                })),
+            }))
         }
         _ => Err(invalid("unknown relay path")),
     }

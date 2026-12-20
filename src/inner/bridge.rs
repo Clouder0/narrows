@@ -1,5 +1,6 @@
 //! Route each WAN stream to one worker generation. Process startup belongs to generation.
 use super::status::{Counters, Live, Sample};
+use crate::reason::Reason;
 use crate::{
     Volume,
     budget::{Charge, InnerMemory, Pool},
@@ -293,12 +294,12 @@ impl LaneRoutes {
                 "duplicate WAN OPEN stream id",
             )?;
             if routes.by_local.len() >= MAX_IN_FLIGHT {
-                return Ok(Some(FULL));
+                return Ok(Some(Reason::InnerRoutes.code()));
             }
             routes.next += 1;
             let id = routes.next;
             let Some(worker) = routes.current.clone() else {
-                return Ok(Some(RECOVERING));
+                return Ok(Some(Reason::InnerRecovering.code()));
             };
             routes.by_remote.insert(key, id);
             routes.by_local.insert(
@@ -339,7 +340,7 @@ impl LaneRoutes {
                 route.abort(id);
             }
             routes.remove(id);
-            return Ok(Some(FULL));
+            return Ok(Some(Reason::InnerIpc.code()));
         };
         if tag == END {
             route.ended = true;
@@ -441,7 +442,7 @@ async fn pump(
             let Some(r) = routes.by_local.get(&id) else {
                 continue;
             };
-            let tx = if matches!(tag, BASE | MISS | READY | STORED) {
+            let tx = if matches!(tag, BASE | MISS | READY | STORED | GRANT) {
                 &r.lane.control
             } else {
                 &r.lane.data

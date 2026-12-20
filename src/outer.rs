@@ -5,8 +5,9 @@ use crate::{
     Volume,
     budget::{OuterMemory as Memory, Pool, WaitingPool},
     ensure, invalid,
-    queue::{DownlinkWindow, MAX_IN_FLIGHT, QUANTUM, Queue, Refusal},
+    queue::{DownlinkWindow, MAX_IN_FLIGHT, QUANTUM, Queue},
     rate::{Estimate, MIN_RATE},
+    reason::{REFUSAL_NAMES, REFUSALS, Reason},
     wire::*,
 };
 use bytes::{Buf, Bytes};
@@ -121,8 +122,8 @@ struct State {
     volume: Option<Volume>,
     advertised: Option<Volume>,
     download: DownlinkWindow,
-    refusals: [u64; 5],
-    total_refusals: [u64; 5],
+    refusals: [u64; REFUSALS.len()],
+    total_refusals: [u64; REFUSALS.len()],
     last_progress: Option<Instant>,
     idle_since: Option<Instant>,
     pacing: Option<Pacing>,
@@ -137,7 +138,17 @@ struct Pacing {
 struct Stall {
     paced: usize,
     pending: [usize; 2],
-    full: [u64; 5],
+    full: [u64; REFUSALS.len()],
+}
+
+// " reason=count" for each nonzero refusal count.
+fn counts(full: &[u64; REFUSALS.len()]) -> String {
+    REFUSAL_NAMES
+        .iter()
+        .zip(full)
+        .filter(|(_, n)| **n != 0)
+        .map(|(name, n)| format!(" {name}={n}"))
+        .collect()
 }
 
 impl State {
@@ -246,7 +257,7 @@ impl State {
         settings: OuterLimits,
         now: Instant,
         deadline: Instant,
-    ) -> Option<Refusal> {
+    ) -> Option<Reason> {
         let rate = self.rate(settings.rate_bytes_per_second);
         let paced = rate * 9 / 10;
         self.queue
@@ -267,11 +278,11 @@ impl State {
                         .flatten()
                         .any(|l| l.backlog > rate / 10 && l.fresh(now))
                 {
-                    Some(Refusal::Downlink)
+                    Some(Reason::OuterDownlink)
                 } else if self.lanes.iter().flatten().any(|l| l.full && l.fresh(now)) {
-                    Some(Refusal::Inner)
+                    Some(Reason::OuterInnerLoad)
                 } else {
-                    (self.routes.len() >= MAX_IN_FLIGHT).then_some(Refusal::Uplink)
+                    (self.routes.len() >= MAX_IN_FLIGHT).then_some(Reason::OuterRoutes)
                 }
             })
     }
@@ -281,10 +292,14 @@ impl State {
                 / 1000) as usize,
         )
     }
-    fn refuse(&mut self, connection: &RelayConnection, local: u64, reason: Refusal) {
-        self.refusals[reason as usize] += 1;
-        self.total_refusals[reason as usize] += 1;
-        connection.deliver(Frame::control(REFUSED, local, &[]));
+    fn count(&mut self, reason: Reason) {
+        let slot = reason.refusal().expect("a capacity reason");
+        self.refusals[slot] += 1;
+        self.total_refusals[slot] += 1;
+    }
+    fn refuse(&mut self, connection: &RelayConnection, local: u64, reason: Reason) {
+        self.count(reason);
+        connection.deliver(Frame(REFUSED, local, vec![reason.code()].into()));
     }
     fn remove(&mut self, id: u64, disconnected: bool) -> Option<Route> {
         let r = self.routes.remove(&id)?;
@@ -442,7 +457,7 @@ impl Outer {
         // capacity. The lane timer runs independently of scheduler polls.
         for id in state.queue.expired(Instant::now()) {
             if let Some(route) = state.remove(id, true) {
-                state.refuse(&route.connection, route.local, Refusal::Deadline);
+                state.refuse(&route.connection, route.local, Reason::OuterDeadlineExpired);
                 self.changed.notify_one();
             }
         }
@@ -450,7 +465,7 @@ impl Outer {
         state.advertise();
         let cap = state.settings.rate_bytes_per_second;
         let stall = state.stall(cap);
-        let full = if state.refusals != [0; 5]
+        let full = if state.refusals != [0; REFUSALS.len()]
             && state
                 .last_report
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
@@ -464,19 +479,17 @@ impl Outer {
         if let Some(Stall {
             paced,
             pending: [small, large],
-            full: [uplink, downlink, inner, recovery, deadline],
+            full,
         }) = stall
         {
             narrows_log!(
                 Warn,
-                "STALL paced_bytes_per_second={paced} small_bytes={small} large_bytes={large} total_uplink_wait={uplink} total_downlink={downlink} total_inner_budget_disk={inner} total_handover_recovery={recovery} total_deadline_size={deadline}"
+                "STALL paced_bytes_per_second={paced} small_bytes={small} large_bytes={large} total_refusals{}",
+                counts(&full)
             );
         }
-        if let Some([uplink, downlink, inner, recovery, deadline]) = full {
-            narrows_log!(
-                Warn,
-                "FULL uplink_wait={uplink} downlink={downlink} inner_budget_disk={inner} handover_recovery={recovery} deadline_size={deadline}"
-            );
+        if let Some(full) = full {
+            narrows_log!(Warn, "FULL{}", counts(&full));
         }
     }
     pub fn downloaded(&self, n: usize) {
@@ -488,6 +501,16 @@ impl Outer {
         let mut state = self.state.lock().unwrap();
         ensure(!active.stop.is_cancelled(), "frame on stopped WAN lane")?;
         let lane = active.lane;
+        if frame.0 == GRANT {
+            ensure(frame.2.len() == 4, "invalid GRANT length")?;
+            if let Some(r) = state.routes.get(&frame.1) {
+                ensure(r.lane == lane, "GRANT on another lane")?;
+                let (tenant, id) = (r.tenant, frame.1);
+                state.queue.grant(tenant, id, frame.2.get_u32_le() as usize);
+                self.changed.notify_one();
+            }
+            return Ok(());
+        }
         if frame.0 == LOAD {
             ensure(
                 frame.1 == 0 && frame.2.len() == 12,
@@ -521,12 +544,13 @@ impl Outer {
         )?;
         frame.1 = r.local;
         let terminal = matches!(frame.0, BASE | MISS | CLOSE);
-        if frame.0 == CLOSE && matches!(frame.2.as_ref(), [FULL] | [RECOVERING]) {
-            let reason = if frame.2[0] == RECOVERING {
-                Refusal::Recovery
-            } else {
-                Refusal::Inner
-            };
+        // The inner names its capacity refusals. Forward them unchanged.
+        let inner = match (frame.0, frame.2.as_ref()) {
+            (CLOSE, &[code]) if code != OK && code != FAILED => Some(Reason::from_code(code)?),
+            _ => None,
+        };
+        if let Some(reason) = inner {
+            ensure(reason.refusal().is_some(), "invalid inner CLOSE reason")?;
             let connection = r.connection.clone();
             state.refuse(&connection, frame.1, reason);
         } else {

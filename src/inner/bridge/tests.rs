@@ -175,7 +175,10 @@ async fn worker_ipc_charges_expanded_bodies_and_full_aborts_only_opened_streams(
     );
     for id in [5, 3] {
         let Frame(tag, got, code) = replies.try_recv().unwrap();
-        assert_eq!((tag, got, code.as_ref()), (CLOSE, id, &[FULL][..]));
+        assert_eq!(
+            (tag, got, code.as_ref()),
+            (CLOSE, id, &[crate::reason::Reason::InnerIpc.code()][..])
+        );
     }
     // A policy change pays its bytes and one frame of overhead.
     let (worker, mut frames) = mpsc::unbounded_channel();

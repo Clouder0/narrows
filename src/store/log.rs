@@ -358,6 +358,9 @@ impl Log {
         let kind = if group { 'g' } else { 'h' };
         let path = self.root.join(format!("{id:04}-{kind}{expires}.log"));
         let file = create(&path)?;
+        // An empty new file before its space is reserved.
+        #[cfg(test)]
+        super::tests::crash::at("created", 0, |_| Ok(()));
         let allocated = fallocate(&file, FallocateFlags::empty(), 0, self.file_bytes)
             .map_err(io::Error::from)
             .and_then(|()| self.dir.sync_all());

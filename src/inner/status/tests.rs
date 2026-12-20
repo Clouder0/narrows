@@ -8,15 +8,17 @@ fn replies_count_by_outcome_and_gauges_count_held_permits() {
         (BASE, &[][..]),
         (MISS, &[]),
         (CLOSE, &[OK]),
-        (CLOSE, &[FULL]),
+        (CLOSE, &[crate::reason::Reason::InnerReaders.code()]),
+        (CLOSE, &[crate::reason::Reason::InnerIpc.code()]),
         (CLOSE, &[FAILED]),
         (CLOSE, &[OK]),
         (READY, &[]),
     ] {
         counters.record(tag, data);
     }
+    // Any capacity reason counts as full; FAILED does not.
     let replies = counters.replies.each_ref().map(|n| n.load(Relaxed));
-    assert_eq!(replies, [1, 1, 2, 1, 1]);
+    assert_eq!(replies, [1, 1, 2, 2, 1]);
 
     let inner = Inner::new(vec![]);
     let _readers = inner.readers.clone().try_acquire_many_owned(3).unwrap();

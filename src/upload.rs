@@ -35,6 +35,15 @@ fn prefix(chunks: &[Bytes], index: usize, pos: usize) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
+// Level 1 beats the default 3 on both WAN bytes and relay CPU for 16 KiB
+// literals with a 16 KiB prefix (docs/design/uplink.md §6).
+fn lit_context<'a>() -> CCtx<'a> {
+    let mut ctx = CCtx::default();
+    ctx.set_parameter(zstd_safe::CParameter::CompressionLevel(1))
+        .expect("level 1 is valid");
+    ctx
+}
+
 fn compress<'a>(
     ctx: &mut CCtx<'a>,
     dict: &'a [u8],
@@ -202,13 +211,13 @@ impl Upload {
                             // Only input-backed prefixes live long enough to reuse the context.
                             match prefix(chunks, index, offset - start) {
                                 Cow::Borrowed(dict) => compress(
-                                    compressor.get_or_insert_with(CCtx::default),
+                                    compressor.get_or_insert_with(lit_context),
                                     dict,
                                     raw,
                                     &mut compressed,
                                 )?,
                                 Cow::Owned(dict) => {
-                                    compress(&mut CCtx::default(), &dict, raw, &mut compressed)?
+                                    compress(&mut lit_context(), &dict, raw, &mut compressed)?
                                 }
                             }
                         }
@@ -283,6 +292,12 @@ pub fn charge(data: &[u8]) -> usize {
     } else {
         data.len()
     }
+}
+
+/// Worker memory for one BODY or END piece. The outer's upload window and
+/// the worker's upload credit both count it.
+pub fn piece_cost(data: &[u8]) -> usize {
+    charge(data) + 128
 }
 
 // One decoder per reconstruction. Only this request's preceding output

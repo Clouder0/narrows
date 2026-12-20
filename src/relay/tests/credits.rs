@@ -185,7 +185,11 @@ async fn ready_releases_source_and_only_stored_adds_a_tenant_scoped_hint() {
         let (id, open, _) = peer.next().await;
         assert_eq!(open.tenant, tenant);
         assert_eq!(open.base == Base::Ask, tenant == 2);
-        peer.reply(REFUSED, id, vec![]);
+        peer.reply(
+            REFUSED,
+            id,
+            vec![crate::reason::Reason::OuterSmallBacklog.code()],
+        );
         assert_eq!(
             task.within("task to finish").await.unwrap().unwrap_err(),
             Error::Full
@@ -235,7 +239,11 @@ async fn stored_releases_metadata_before_close() {
                 let next = peer.attempt(tenant, Arc::new(()));
                 let (second, open, _) = peer.next().await;
                 assert_eq!(open.base == Base::Ask, !saved || tenant == 2);
-                peer.reply(REFUSED, second, vec![]);
+                peer.reply(
+                    REFUSED,
+                    second,
+                    vec![crate::reason::Reason::OuterSmallBacklog.code()],
+                );
                 assert_eq!(
                     next.within("next to finish").await.unwrap().unwrap_err(),
                     Error::Full

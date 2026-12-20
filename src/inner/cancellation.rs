@@ -35,13 +35,31 @@ async fn load_reports_actual_queue_and_readers_every_100ms() {
     }
 }
 #[tokio::test(start_paused = true)]
-async fn upstream_failure_is_not_congestion() {
-    let (tx, rx) = mpsc::channel(1);
-    handoff(&tx, Bytes::new()).await.unwrap();
-    assert_eq!(handoff(&tx, Bytes::new()).await, Err(FULL));
-    drop(rx);
-    assert_eq!(handoff(&tx, Bytes::new()).await, Err(FAILED));
+async fn a_rebuild_that_takes_nothing_does_not_hold_the_receive_loop() {
+    let inner = Arc::new(Inner::new(vec![]));
+    let (mut receiver, _data, mut replies) = crate::test_support::receiver(inner.clone(), 8);
+    // An upload whose rebuild takes no piece: the outer's window, not a
+    // timeout in this loop, bounds what it can queue.
+    let (tx, mut pieces) = mpsc::unbounded_channel();
+    let stop = CancellationToken::new();
+    receiver.uploads.insert(1, Upload { tx, stop });
+    let body = Bytes::from(vec![0; 1000]);
+    let start = tokio::time::Instant::now();
+    for _ in 0..100 {
+        receiver
+            .receive(Frame(BODY, 1, body.clone()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(replies.try_recv().is_err(), "no refusal");
+    assert_eq!(inner.uploads.used(), 100 * crate::upload::piece_cost(&body));
+    for _ in 0..100 {
+        drop(pieces.try_recv().unwrap());
+    }
+    assert_eq!(inner.uploads.used(), 0);
 }
+
 #[tokio::test]
 async fn aborted_tail_cannot_commit_even_if_all_literals_arrived() {
     let target = "127.0.0.1:0".parse().unwrap();
@@ -163,7 +181,10 @@ async fn open_header_needs_upload_credit_before_any_work() {
         .await
         .unwrap();
     let Frame(tag, id, code) = replies.try_recv().unwrap();
-    assert_eq!((tag, id, code.as_ref()), (CLOSE, 1, &[FULL][..]));
+    assert_eq!(
+        (tag, id, code.as_ref()),
+        (CLOSE, 1, &[crate::reason::Reason::InnerUploads.code()][..])
+    );
     assert!(receiver.uploads.is_empty());
     held.shrink(held.bytes() - 1);
     receiver

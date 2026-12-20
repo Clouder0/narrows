@@ -80,7 +80,7 @@ impl Outer {
             "refusals_total",
             "counter",
             "reason",
-            ["uplink", "downlink", "inner", "recovery", "deadline"],
+            crate::reason::REFUSAL_NAMES,
             full,
         );
         r

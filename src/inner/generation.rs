@@ -120,12 +120,16 @@ impl Launch {
                 self.config.memory,
             ));
         }
-        ensure(
-            timeout(CONNECT, socket.read_u8()).await?? == super::worker::IPC_VERSION,
-            "worker protocol version mismatch",
-        )?;
+        worker_format(&mut socket).await?;
         Ok(socket)
     }
+}
+
+// A worker built with other wire bytes is refused, with no compatibility path.
+async fn worker_format(socket: &mut UnixStream) -> io::Result<()> {
+    let mut format = [0; 8];
+    timeout(CONNECT, socket.read_exact(&mut format)).await??;
+    ensure(format == crate::wire::FORMAT, "worker format mismatch")
 }
 
 async fn acquire(socket: &mut UnixStream) -> io::Result<Volume> {
@@ -312,5 +316,28 @@ pub async fn serve_inner(config: InnerConfig, mode: WorkerMode) -> io::Result<()
     tokio::select! {
         r=parent.serve(mode)=>r,
         _=async {while hup.recv().await.is_some(){parent.switch.notify_one();}}=>Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn a_worker_with_another_format_is_refused() {
+        let mut other = crate::wire::FORMAT;
+        other[7] ^= 1;
+        // The old one-byte IPC version, another fingerprint, this one.
+        for (hello, ok) in [
+            (&[1][..], false),
+            (&other[..], false),
+            (&crate::wire::FORMAT[..], true),
+        ] {
+            let (mut parent, mut worker) = UnixStream::pair().unwrap();
+            worker.write_all(hello).await.unwrap();
+            drop(worker);
+            assert_eq!(worker_format(&mut parent).await.is_ok(), ok, "{hello:?}");
+        }
     }
 }

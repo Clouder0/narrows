@@ -12,7 +12,7 @@ use crate::{
     dedup::Base,
     inner::{Inner, Receiver},
     upload::digest_body,
-    wire::{Frame, Open},
+    wire::{Frame, GRANT, Open},
 };
 use bytes::Bytes;
 use std::{net::SocketAddr, sync::Arc};
@@ -41,6 +41,16 @@ pub(crate) fn receiver(
     let (tx, data) = mpsc::channel(capacity);
     let (control, replies) = mpsc::channel(capacity);
     (Receiver::new(inner, tx, control), data, replies)
+}
+
+// The next worker reply other than a window GRANT.
+pub(crate) async fn reply(replies: &mut mpsc::Receiver<Frame>) -> Frame {
+    loop {
+        let frame = replies.recv().within("a worker reply").await.unwrap();
+        if frame.0 != GRANT {
+            return frame;
+        }
+    }
 }
 
 // A handler can only observe the request after the entire body arrived.

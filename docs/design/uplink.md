@@ -1,0 +1,174 @@
+# Uplink admission and scheduling
+
+Status: implemented for 0.1.0. Base: main 15bb3fa. The reason codes used here
+are those of [observability.md](observability.md) §1.1.
+
+The workload this page is built for is badjack: one tenant is one customer
+account, usually a relay with many users behind one key. Requests up to
+100 MB are interleaved with many small ones. T-391 measured three failures
+on that workload. This page fixes them with one scheduler and one flow
+control.
+
+| Failure (T-391) | Cause | Change |
+|---|---|---|
+| Uplink stall: one large upload stops, every new upload POST times out after 10 s | The outer polled only the oldest upload of a tenant. Each admitted upload behind it may hold up to one h2 stream window (256 KiB) of unread body on the shared relay connection window (1 MiB since 42b6fe0, 4 MiB before). Four of them leave the oldest upload no window for its own body. | Every admitted upload is polled (§1) |
+| A large upload makes its own tenant's next uploads over 64 KiB fail with `Uplink` | Admission counted all of the tenant's queued bytes as ahead of the new upload | Count one frame per own upload; share the deadline budget equally between tenants (§2) |
+| 100 MB fails 0.6–1.2 s into the transfer with inner FULL | A worker slower than the WAN for one upload: a 10 ms handoff wait, then the 32 MiB IPC credit | Per-upload window granted by the worker (§3) |
+
+## 1 · Two-level deficit round robin
+
+**What.** Within each class (small ≤ 64 KiB, large), tenants share the class
+by bytes in deficit round robin, as before. Within a tenant, the turn goes to
+the oldest upload that has a frame ready, and an upload that sent a frame
+moves behind the tenant's other uploads. An upload whose relay body has not
+arrived, or whose window is used up, is skipped.
+
+**Why.** A stall needs an upload that waits for h2 window while the window
+is held by bodies that nobody reads. Now every admitted upload is polled, so
+every body that holds window is read and releases it. Whether an upload moves
+depends on the WAN lane and on its own window, never on another upload's
+relay body. The same rule ends head-of-line blocking inside a tenant: a 1 MB
+upload behind a 100 MB upload of the same tenant gets every other frame
+instead of waiting for the whole 100 MB.
+
+**Cost.** Uploads of one tenant now finish in processor-sharing order rather
+than in arrival order. Under load the oldest upload finishes later than with
+FIFO. Fairness between tenants is unchanged: a tenant still gets one quantum
+per round however many uploads it has. Finding a ready upload polls a
+tenant's uploads in order, so a turn costs one poll per waiting upload ahead
+of the first ready one.
+
+`tests/uplink.rs` stalls on 15bb3fa (12 concurrent 1 MiB uploads of one
+tenant at 20 MB/s). It passes there with the old 4 MiB connection window and
+stalls again with 24 uploads, so the deadlock existed in cc58a65 and 42b6fe0
+only made it reachable.
+
+## 2 · Admission counts turns, and shares the deadline budget
+
+**What.** A large upload is admitted if the bytes sent before its first
+frame fit `max_wait_ms` at the paced rate. Those bytes are the small backlog,
+one frame per queued upload of the same tenant, each other tenant's DRR
+credit plus one quantum per round this tenant needs, and one indivisible
+frame. The deadline rule then admits it if either of two conditions holds:
+
+- all admitted large bytes plus it drain at the guaranteed share by the
+  earliest deadline, as before; or
+- the tenant's own large bytes plus it fit an equal share of that service
+  by the tenant's own earliest deadline. The service is split among the
+  tenants with queued large uploads, counting this one.
+
+**Why.** Under §1 a new upload waits for one frame of each own upload, not
+for their remaining bytes. Counting the remaining bytes refused requests that
+would have started at once. Without the bound on the tenant's own bytes, the
+deadline budget would be the only limit, and every tenant shares it. One
+account sending large requests faster than they drain would then fill it, and
+every other tenant's large requests would get `outer_deadline_admit` (T-410
+review B1). DRR gives each of n waiting tenants at least 1/n of the service,
+so an upload within its share is served in time whatever the others hold. A
+tenant alone may still use the whole budget, and a tenant beyond its share
+takes budget that nobody else uses.
+
+**Cost.** The first condition no longer protects every admitted deadline.
+Suppose a tenant took most of the budget while alone, and others then arrive
+within their share. Its last uploads drain at its share of the service, and
+they can reach their deadline (`outer_deadline_expired`). In total, admitted
+large bytes are bounded by the budget plus one share per tenant, and the
+tenants by `MAX_IN_FLIGHT` routes and the OPEN credit. The bytes they hold
+at the outer are bounded by the relay connection's h2 window.
+
+## 3 · Per-upload window, granted by the worker
+
+**What.** Each upload starts with `INITIAL_WINDOW` (256 KiB) of piece cost:
+the worker's memory for a BODY or END piece, the expanded literal plus 128
+bytes (`upload::piece_cost`). The outer sends no BODY or END beyond the
+upload's credit. When the worker accepts the OPEN of an upload larger than
+`DIRECT_UPLOAD`, it widens the window to an eighth of its upload credit
+(4 MiB at the default 532 MiB) with a `GRANT` frame. As the rebuild consumes
+pieces, it returns them in a `GRANT` each time a quarter of the window is
+used. The worker's receive loop no longer waits for any upload: the handoff
+queue per upload is unbounded and the window bounds it. So the 10 ms handoff
+wait and the `inner_handoff` reason are gone.
+
+**Why.** Without a window, a single upload is pushed at the WAN rate whatever
+the worker can take, and the inner can only refuse it in the middle. With the
+window, a slow worker slows only that upload. The outer skips it (§1) until
+the grant arrives, and other uploads continue. The outer blocks only with less
+than one piece of credit left, so at least the window minus one piece (16 KiB)
+is then outstanding at the worker. The worker returns credit each quarter
+window it consumes, so a blocked upload always gets a grant.
+
+**Cost.** One upload's throughput is at most window / RTT. That is 4 MiB per
+round trip between outer and worker, about 80 MB/s at 50 ms. A large upload
+waits one round trip for the widening grant after its first 256 KiB. Up to
+eight large uploads hold a full window of the default upload credit. Beyond
+that, the worker's upload credit still refuses with `inner_uploads`. There is
+one `GRANT` (8 bytes on the WAN) per quarter window consumed, about 100 for a
+100 MB upload. An upload that waits for a grant keeps up to one stream window
+(256 KiB) of unread relay body in the relay connection's 1 MiB h2 window.
+While four of them wait at once, new upload POSTs on that connection wait for
+the next grant. That is a delay at the pace of the worker and its upstream,
+not a stall. The grant depends only on them, and the rebuild waits for the
+upstream at most its connect timeout (5 s) plus its write budget. One relay
+connection carries every account of a badjack gateway, so this delay reaches
+all tenants on it.
+
+## 4 · Lanes by class
+
+**What.** Small uploads take WAN lane 0 and large ones lane 1. Each takes the
+other lane while its own is not usable. Before this change the lane was
+`hash(tenant) & 1`.
+
+**Why.** With one tenant per customer account, the hash put all of a key's
+traffic on one lane, so small requests shared a socket, an h2 window and the
+inner's lane reader with that key's 100 MB upload. By class, a small request
+never queues behind large bytes below the scheduler, and a single-tenant
+deployment uses both TCP connections.
+
+**Cost.** A deployment with only small or only large traffic uses one lane,
+as a single tenant did before. Large uploads share one TCP connection's
+congestion window. Above the scheduler, small and large bodies still share
+the relay connection's 1 MiB h2 window. While four or more large uploads
+queue, a small request's body waits there for window at the WAN pace: the
++25 ms first byte measured for small requests during a 100 MB upload.
+
+## 5 · Refusals carry their reason
+
+The relay hop's `REFUSED` carries one reason byte, and the inner's WAN
+`CLOSE` carries its capacity reason, which the outer forwards unchanged.
+`FULL` and `RECOVERING` are gone; `FAILED` stays until the next slice splits
+it. An upload POST that the outer refuses before its first frame is
+answered in the POST body with one `REFUSED` frame on stream 0.
+`outer_first_frame` covers both the parser pool and a relay that sends nothing
+for 10 s. The relay reports every full or refused reason as `Error::Full`,
+never as `Disconnected`, until its error carries the reason (observability
+slice S1).
+
+## 6 · Compression levels
+
+**What.** Relay literals (each ≤ 16 KiB with the preceding 16 KiB as prefix)
+and journal records (1 MiB, no dictionary) now use zstd level 1 instead of 3.
+
+**Why.** Measured with one core of a load slot on 67 MB of bodies: narrows'
+bench transcripts (`bench/corpus`, shapes cc, codex and image, turns 0, 15
+and 31) and 40 badjack prod-scenario bodies, which are random text over 16
+letters. "Ratio" is output over input bytes.
+
+| Corpus | Relay literal level 3 → 1: ratio, ms/MB | Journal level 3 → 1: ratio, ms/MB |
+|---|---|---|
+| cc | 0.339 → 0.302, 2.33 → 1.51 | 0.349 → 0.311, 2.45 → 1.46 |
+| codex | 0.341 → 0.304, 2.37 → 1.51 | 0.350 → 0.312, 2.49 → 1.48 |
+| image | 0.657 → 0.650, 1.34 → 0.95 | 0.651 → 0.646, 1.11 → 0.87 |
+| prod | 0.507 → 0.502, 2.27 → 0.71 | 0.519 → 0.502, 3.08 → 0.50 |
+
+Level 1 is smaller and faster on every corpus. Negative levels are faster
+again but lose the entropy stage: 0.54 on cc and no compression at all on
+the prod text. A 4 KiB prefix saves 5–10 % of literal time at the same
+ratio, but the inner decodes with a 16 KiB prefix, so the prefix stays.
+
+The measurement compressed each body as the two sites do: literals of up
+to 16,383 bytes, each with the preceding 16 KiB as `ref_prefix` and kept raw
+when not smaller, and 1 MiB records with `zstd::bulk::compress`. It took the
+mean of three passes.
+
+**Cost.** None measured. The data are synthetic, and real request bodies may
+rank the levels differently.

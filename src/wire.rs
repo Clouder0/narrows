@@ -16,6 +16,11 @@ pub const MAX_RECORD: usize = 16 * 1024;
 pub const SEQUENCE_SLOTS: usize = 8192;
 // A larger upload requires RESERVE. Reserved jobs enter the large queue.
 pub const DIRECT_UPLOAD: usize = 64 * 1024;
+// Worker memory an upload may hold before the worker grants more, in
+// piece cost (crate::upload::piece_cost). The outer sends no BODY or END
+// beyond its credit, so a worker slower than the WAN slows that upload
+// only. Every upload starts with this much; the worker widens a large one.
+pub const INITIAL_WINDOW: usize = 256 << 10;
 
 const READ_BUFFER: usize = 16 * 1024;
 
@@ -29,7 +34,8 @@ pub const READY: u8 = 5;
 pub const MISS: u8 = 6;
 pub const BASE: u8 = 7;
 pub const STORED: u8 = 8;
-// Capacity refusal on the relay hop, with no payload. The WAN uses CLOSE FULL.
+// Refusal on the relay hop before release. Payload: one reason code
+// (crate::reason) whose outcome is full or refused.
 pub const REFUSED: u8 = 9;
 pub const LOAD: u8 = 14;
 // Compact OPEN and grant on the relay hop only.
@@ -37,16 +43,17 @@ pub const RESERVE: u8 = 16;
 pub const ADMIT: u8 = 17;
 // Outer to relay only, stream zero, no payload.
 pub const STALL: u8 = 18;
+// Inner to outer only: u32 more upload window for the stream, in piece cost.
+pub const GRANT: u8 = 19;
 pub const RELAY: &[u8] = &hello_prefix(3);
 pub const EVENT: u8 = 10;
 pub const CLOSE: u8 = 11;
 pub const CANCEL: u8 = 12;
 pub const HEADERS: u8 = 13;
 pub const DELTAS: u8 = 15;
+// CLOSE payload: OK, FAILED, or an inner reason code with outcome full.
 pub const OK: u8 = 0;
-pub const FULL: u8 = 1;
 pub const FAILED: u8 = 2;
-pub const RECOVERING: u8 = 3;
 pub const OUTER: &[u8] = &hello_prefix(1);
 pub const INNER: &[u8] = &hello_prefix(2);
 
@@ -160,6 +167,7 @@ impl Frame {
             RESERVE => "RESERVE",
             ADMIT => "ADMIT",
             STALL => "STALL",
+            GRANT => "GRANT",
             BODY => "BODY",
             END => "END",
             READY => "READY",

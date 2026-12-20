@@ -169,7 +169,7 @@ async fn shared_floor_never_multiplies_by_lane_or_exceeds_configured_cap() {
         assert!(state.pacing.as_ref().unwrap().due - now < Duration::from_secs(1));
         assert_eq!(
             state.full(1, 200000, settings, now, now + Duration::from_secs(2)),
-            Some(Refusal::Deadline)
+            Some(Reason::OuterDeadlineAdmit)
         );
     }
     // A real lower rate on both flows still constrains the aggregate.
@@ -372,7 +372,14 @@ async fn one_stall_notification_per_inactive_period_across_both_lane_ticks() {
         assert!(!relay.stop.is_cancelled() && !other.stop.is_cancelled());
         assert_eq!(stall.paced, RATE * 9 / 10);
         assert_eq!(stall.pending, [111, 200011]);
-        assert_eq!(stall.full, [0, 1, 0, 0, 0]);
+        let downlink = Reason::OuterDownlink.refusal().unwrap();
+        assert!(
+            stall
+                .full
+                .iter()
+                .enumerate()
+                .all(|(i, &n)| n == u64::from(i == downlink))
+        );
     }
     for _ in 0..3 {
         heartbeat(&outer, &active);
@@ -449,7 +456,7 @@ async fn pacing_limited_tcp_cannot_expire_a_busy_link_back_to_the_cap() {
         let now = Instant::now();
         assert_eq!(
             state.full(2, 5_000_000, settings, now, now + Duration::from_secs(10)),
-            Some(Refusal::Deadline)
+            Some(Reason::OuterDeadlineAdmit)
         );
     }
     outer
@@ -617,7 +624,10 @@ async fn lane_frames_are_checked_and_only_close_full_refuses() {
     // A backlog of a tenth of the rate still admits; one byte more is
     // downlink pressure.
     let rate = RATE as u32;
-    for (backlog, refusal) in [(rate / 10, None), (rate / 10 + 1, Some(Refusal::Downlink))] {
+    for (backlog, refusal) in [
+        (rate / 10, None),
+        (rate / 10 + 1, Some(Reason::OuterDownlink)),
+    ] {
         let load = [backlog.to_le_bytes(), [0; 4], [0; 4]].concat();
         outer.receive(&active, Frame(LOAD, 0, load.into())).unwrap();
         let mut state = outer.state.lock().unwrap();
@@ -633,10 +643,16 @@ async fn lane_frames_are_checked_and_only_close_full_refuses() {
         .unwrap();
     // An EVENT whose payload is the FULL code is data, not a refusal.
     outer
-        .receive(&active, Frame::control(EVENT, 1, &[FULL]))
+        .receive(
+            &active,
+            Frame(EVENT, 1, vec![Reason::InnerIpc.code()].into()),
+        )
         .unwrap();
     let event = data.recv().within("the EVENT").await.unwrap();
-    assert_eq!((event.0, event.2.as_ref()), (EVENT, &[FULL][..]));
+    assert_eq!(
+        (event.0, event.2.as_ref()),
+        (EVENT, &[Reason::InnerIpc.code()][..])
+    );
     assert!(ctl.try_recv().is_err());
     // An inner never sends OPEN downstream.
     assert!(
@@ -704,4 +720,55 @@ async fn only_uploads_up_to_the_small_limit_are_timed() {
         .store(1_500_000, std::sync::atomic::Ordering::Relaxed);
     let text = outer.report_status().text;
     assert!(text.contains("small_upload_max_seconds 1.5\n"), "{text}");
+}
+
+#[test]
+fn refusal_counts_list_only_nonzero_reasons() {
+    let mut full = [0; REFUSALS.len()];
+    full[Reason::OuterLargeBacklog.refusal().unwrap()] = 2;
+    full[Reason::InnerIpc.refusal().unwrap()] = 1;
+    assert_eq!(counts(&full), " outer_large_backlog=2 inner_ipc=1");
+    assert_eq!(counts(&[0; REFUSALS.len()]), "");
+}
+
+#[tokio::test(start_paused = true)]
+async fn small_uploads_take_lane_0_and_large_ones_lane_1_or_the_other_when_down() {
+    let outer = Outer::new(OuterLimits::default());
+    let lanes = [
+        outer.online(0, sender().await, [1; 16]).unwrap(),
+        outer.online(1, sender().await, [1; 16]).unwrap(),
+    ];
+    for lane in &lanes {
+        heartbeat(&outer, lane);
+    }
+    let (relay, _rx, _control) = connection(&outer);
+    let lane_of = |local| {
+        let state = outer.state.lock().unwrap();
+        let id = state.ids[&(Arc::as_ptr(&relay) as u64, local)];
+        state.routes[&id].lane
+    };
+    // An OPEN of exactly SMALL_UPLOAD bytes is small; a RESERVE is large.
+    // The outer forwards the OPEN with only its tenant field.
+    let open = Frame::encoded_len(1, 8);
+    for (local, n, lane) in [(1, crate::queue::SMALL_UPLOAD - open, 0), (2, 100_000, 1)] {
+        outer
+            .upload(&relay, request(1, local, n as u32))
+            .within("an admitted upload")
+            .await
+            .unwrap();
+        assert_eq!(lane_of(local), lane, "{n}");
+    }
+    assert_eq!(
+        outer.state.lock().unwrap().queue.pending()[0],
+        crate::queue::SMALL_UPLOAD
+    );
+    // Lane 1 stops reporting LOAD: large uploads fall back to lane 0.
+    tokio::time::advance(crate::transport::DEAD).await;
+    heartbeat(&outer, &lanes[0]);
+    outer
+        .upload(&relay, request(1, 3, 100_000))
+        .within("an upload on the other lane")
+        .await
+        .unwrap();
+    assert_eq!(lane_of(3), 0);
 }

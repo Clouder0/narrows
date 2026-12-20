@@ -221,3 +221,13 @@ fn literals_expand_against_short_and_dictionary_like_prefixes() {
         assert_eq!(expanded[1..], raw, "prefix of {} bytes", prefix.len());
     }
 }
+
+#[test]
+fn a_piece_costs_its_expanded_literal_plus_128() {
+    let raw = [&[LIT_RAW][..], &[7; 999]].concat();
+    assert_eq!(piece_cost(&raw), 1000 + 128);
+    let packed = zstd::bulk::compress(&[0; MAX_LITERAL], 1).unwrap();
+    let packed = [&[LIT_ZSTD][..], &packed].concat();
+    assert!(packed.len() < 100);
+    assert_eq!(piece_cost(&packed), 1 + MAX_LITERAL + 128);
+}

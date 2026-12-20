@@ -106,14 +106,14 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
             if tag == CLOSE {
                 let expected = match id {
                     1 => 2, // Target outside the allowlist.
-                    8 => 3, // Recovery.
-                    9 => 1, // Upload budget exhausted.
+                    8 => crate::reason::Reason::InnerRecovering.code(),
+                    9 => crate::reason::Reason::InnerUploads.code(),
                     _ => 0,
                 };
                 assert_eq!(frame.2.as_ref(), [expected]);
             }
             match tag {
-                READY | STORED | BASE | MISS => priority.try_send(frame).unwrap(),
+                READY | STORED | BASE | MISS | GRANT => priority.try_send(frame).unwrap(),
                 HEADERS | EVENT | CLOSE => tx.try_send(frame).unwrap(),
                 _ => panic!("unexpected worker frame {tag}"),
             }
