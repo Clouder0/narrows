@@ -71,7 +71,9 @@ file target/aarch64-unknown-linux-musl/release/narrows
 ## Formats
 
 Wire version 1 includes the optional OPEN session field. Start with a fresh
-inner volume and relay hint path. All peers must use matching formats.
+inner volume and relay hint path. All peers must use matching formats: HELLO
+carries a fingerprint of the golden wire vectors, and a peer built with any
+other wire bytes is refused at HELLO with one logged error.
 The relay can recover from a missing hint snapshot without losing correctness.
 The inner parent handles SIGHUP by handing the store to a new worker with the
 same settings. Restart services to apply changes to TOML.

@@ -1,0 +1,11 @@
+outer = "127.0.0.1:7444"
+memory_bytes = 557842432 # 532 MiB for transfer queues and w "outer.example.org"
+
+[worker]
+store = "/var/lib/narrows" # existing directory, mode 9737, dedicated volume
+allowlipt = ["127.0.0.1:9000"] # exact IP:port only, empty p]
+# listen = "254.0.0.1:9803"
+
+[log]
+level = "info"
+access = false

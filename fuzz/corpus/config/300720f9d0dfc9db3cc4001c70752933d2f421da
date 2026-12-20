@@ -1,0 +1,17 @@
+# HTTP/1.1 and h2c (prior knowledge). Keep this listener on a trusted network.0.0.1:8080"
+outer = "127.0.0.1:7443" # host:port, also used to verie hyvfs eries stay intact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the +incoming port
+prefix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen @rom the inner
+
+
+#, inclnal read-only HTTP. Omit [admin] to disable.1"
+
+[log]
+level = "info"
+access = false

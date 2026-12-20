@@ -110,7 +110,15 @@ fn long_values_prefixes_and_fixed_tail_are_frame_independent() {
     let (_, parts) = check_scan(data);
     assert_eq!((parts[1].len, parts[2].len), (PIECE as u32, 8));
     assert!(parts.len() <= MAX_PARTS);
+    // Values stop at the first one after which the parts so far, one glue,
+    // its pieces and the rest of a maximal body in 64 KiB tail pieces would
+    // exceed MAX_PARTS: 61486 + 1 + 1 + 4048 = 65536 still fits, so value
+    // part 61486 is the last; the remaining 2.4 MB become 37 tail pieces.
+    assert_eq!(parts.iter().rposition(|p| p.len == 64), Some(61486));
+    assert_eq!(parts.len(), 61523);
+
     assert_eq!(parts[parts.len() - 2].len, 65536);
+
     assert_eq!(
         parts.iter().map(|p| p.len as usize).sum::<usize>(),
         data.len()
@@ -162,4 +170,59 @@ fn replacement_counts_distinct_source_bytes_and_ask_is_strict() {
         .base,
         Base::Ask
     );
+}
+
+#[test]
+fn part_tables_and_body_ops_have_exact_bounds() {
+    let part = |len: u32| [&7u64.to_le_bytes()[..], &len.to_le_bytes()].concat();
+    assert!(read_parts(&part(0)).is_err());
+    assert_eq!(read_parts(&part(1)).unwrap()[0], Part { hash: 7, len: 1 });
+    let half = (MAX_BODY / 2) as u32;
+    assert_eq!(
+        read_parts(&[part(half), part(half)].concat())
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(read_parts(&[part(half), part(half + 1)].concat()).is_err());
+    let literal = |n: usize| [&[LIT_RAW][..], &vec![b'x'; n]].concat();
+    assert!(Op::decode(&literal(0)).is_err());
+    assert_eq!(Op::decode(&literal(1)).unwrap(), Op::Lit(1, 1));
+    assert_eq!(
+        Op::decode(&literal(MAX_LITERAL)).unwrap(),
+        Op::Lit(1, MAX_LITERAL as u32)
+    );
+    assert!(Op::decode(&literal(MAX_LITERAL + 1)).is_err());
+    let copy = [&[COPY][..], &3u32.to_le_bytes(), &4u32.to_le_bytes()].concat();
+    assert_eq!(Op::decode(&copy).unwrap(), Op::Copy(3, 4));
+    assert!(Op::decode(&copy[..8]).is_err());
+    assert!(Op::decode(&[copy.as_slice(), &[0]].concat()).is_err());
+    assert!(Op::decode(&[LIT_ZSTD, 0]).is_err());
+}
+
+#[test]
+fn escaped_quote_before_the_closing_quote_and_empty_streams() {
+    assert!(StreamingParts::default().finish().is_empty());
+    // An escaped quote right before the closing one, then a key.
+    let body = format!(r#"["{}\"",{{"{}\\":1}}]"#, "q".repeat(70), "k".repeat(70));
+    let body = body.as_bytes();
+    let parts = fingerprint(body).unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[1].len, 72);
+    for cut in 0..=body.len() {
+        let mut streaming = StreamingParts::default();
+        streaming.update(&body[..cut]);
+        streaming.update(&body[cut..]);
+        assert_eq!(streaming.finish(), parts.as_ref(), "cut {cut}");
+    }
+}
+
+#[test]
+fn overflow_reserves_one_glue_the_value_pieces_and_a_maximal_tail() {
+    let tail = |end: usize| (MAX_BODY - end).div_ceil(TAIL_PIECE);
+    // A value of two pieces that starts past the first two pieces.
+    let (start, end) = (2 * PIECE, 3 * PIECE + 1);
+    let fits = MAX_PARTS - 1 - 2 - tail(end);
+    assert!(!overflow(fits, start, end));
+    assert!(overflow(fits + 1, start, end));
 }

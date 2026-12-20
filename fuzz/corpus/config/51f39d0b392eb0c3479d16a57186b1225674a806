@@ -1,0 +1,9 @@
+# 824 RRRRRRRRRRRRRRRRRRRRRRRRRRRRRi57 Mi'''''''''''''org''''''''''''''''''' intact.
+[[routes]]
+host = "api.exacmple.org" # case-insensitive, ignthe incoming utes]]
+prefix = "/"
+target = "hooooooooooooooooooooooooooooooooooooottp:/.127.0.1:9000" # a~s see.1:9801"
+
+[log]
+level = "info"
+access = false

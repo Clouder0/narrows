@@ -1,7 +1,7 @@
 //! Bounded lane delivery and route isolation without process handover.
 use super::*;
+use crate::test_support::Within;
 use crate::transport::DEAD;
-use tokio::time::timeout;
 #[tokio::test]
 async fn cancel_at_bridge_capacity_still_terminates_both_routes() {
     let (worker, mut frames) = mpsc::unbounded_channel();
@@ -66,7 +66,7 @@ async fn only_current_worker_load_reaches_both_lanes() {
         .await
         .unwrap();
     for peer in [&mut a_rx, &mut b_rx] {
-        let Frame(tag, id, payload) = peer.recv().await.unwrap();
+        let Frame(tag, id, payload) = peer.recv().within("peer.recv()").await.unwrap();
         assert_eq!((tag, id, payload.as_ref()), (LOAD, 0, &[1; 12][..]));
     }
     assert!(bridge.snapshot().worker);
@@ -95,19 +95,114 @@ async fn only_current_worker_load_reaches_both_lanes() {
     send(&mut worker, Frame::control(CLOSE, 0, &[]))
         .await
         .unwrap();
-    assert!(matches!(markers.recv().await, Some(Notice::Released)));
+    assert!(matches!(
+        markers.recv().within("markers.recv()").await,
+        Some(Notice::Released)
+    ));
     assert!(a_rx.try_recv().is_err() && b_rx.try_recv().is_err());
     assert_eq!(bridge.snapshot().sample.readers, 0);
     assert_eq!(
         routes.lock().unwrap().counters.store[0].load(std::sync::atomic::Ordering::Relaxed),
         8
     );
-    task.abort();
+    // A worker whose store was invalidated asks for a new generation.
+    send(&mut worker, Frame::control(MISS, 0, &[]))
+        .await
+        .unwrap();
+    assert!(
+        task.within("the pump to end on MISS")
+            .await
+            .unwrap()
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn wan_frames_on_stream_zero_or_a_later_hello_stop_the_lane() {
+    for frame in [Frame::control(OPEN, 0, &[]), Frame::control(HELLO, 3, &[])] {
+        let bridge = Bridge {
+            volume: [1; 16],
+            routes: Default::default(),
+            budget: Pool::default(),
+            memory: InnerMemory::default(),
+        };
+        let (tx, _replies) = mpsc::channel(2);
+        let binding = bridge.lane_routes(tx.clone(), tx, 0);
+        let input = futures_util::stream::iter([Ok(frame)]).boxed();
+        let error = binding
+            .run(input)
+            .within("the lane to stop")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unexpected WAN stream zero or HELLO");
+    }
+}
+
+#[tokio::test]
+async fn worker_ipc_charges_expanded_bodies_and_full_aborts_only_opened_streams() {
+    let body = zstd::bulk::compress(&[b'a'; 1000], 3).unwrap();
+    let body = bytes::Bytes::from([&[crate::dedup::LIT_ZSTD][..], &body].concat());
+    let charge = crate::upload::charge(&body);
+    assert!(charge > body.len());
+    let (worker, mut frames) = mpsc::unbounded_channel();
+    let bridge = Bridge {
+        volume: [1; 16],
+        routes: Default::default(),
+        budget: Pool::default(),
+        memory: InnerMemory {
+            ipc: 2 * FRAME_OVERHEAD + charge,
+            ..Default::default()
+        },
+    };
+    bridge.routes.lock().unwrap().current = Some(worker);
+    let (tx, mut replies) = mpsc::channel(4);
+    let binding = bridge.clone().lane_routes(tx.clone(), tx, 0);
+    binding.receive(Frame::control(OPEN, 3, &[])).unwrap();
+    binding.receive(Frame(BODY, 3, body.clone())).unwrap();
+    assert_eq!(bridge.snapshot().ipc, 2 * FRAME_OVERHEAD + charge);
+    // Full: a new OPEN never reaches the worker; an opened stream is aborted.
+    binding.receive(Frame::control(OPEN, 5, &[])).unwrap();
+    binding.receive(Frame(BODY, 3, body)).unwrap();
+    let mut sent = vec![];
+    while let Ok((Frame(tag, id, _), _)) = frames.try_recv() {
+        sent.push((tag, id));
+    }
+    // The worker sees the local id of stream 3 only.
+    let local = sent[0].1;
+    assert_eq!(
+        sent,
+        [(OPEN, local), (BODY, local), (CANCEL, local), (END, local)]
+    );
+    for id in [5, 3] {
+        let Frame(tag, got, code) = replies.try_recv().unwrap();
+        assert_eq!((tag, got, code.as_ref()), (CLOSE, id, &[FULL][..]));
+    }
+    // A policy change pays its bytes and one frame of overhead.
+    let (worker, mut frames) = mpsc::unbounded_channel();
+    bridge.routes.lock().unwrap().current = Some(worker);
+    assert_eq!(bridge.snapshot().ipc, 0);
+    bridge
+        .configure(bytes::Bytes::from(vec![
+            0;
+            2 * FRAME_OVERHEAD + charge
+                - FRAME_OVERHEAD
+        ]))
+        .unwrap();
+    assert_eq!(bridge.snapshot().ipc, 2 * FRAME_OVERHEAD + charge);
+    assert!(bridge.configure(bytes::Bytes::new()).is_err());
+    assert_eq!(frames.try_recv().unwrap().0.0, ADMIT);
 }
 
 #[tokio::test(start_paused = true)]
 async fn small_event_burst_fits_the_lane_byte_budget() {
     let (data, control, mut output) = wan_queues(InnerMemory::default());
+    // Exactly as many slots as the byte budget pays for at the minimum
+    // charge per frame: bytes, not slots, bound a burst of tiny frames.
+    let slots = InnerMemory::default().lane / FRAME_OVERHEAD;
+    assert_eq!(
+        (data.max_capacity(), control.max_capacity()),
+        (slots, slots)
+    );
     let bridge = Bridge {
         volume: [1; 16],
         routes: Default::default(),
@@ -126,9 +221,12 @@ async fn small_event_burst_fits_the_lane_byte_budget() {
     lane.deliver(&lane.control, Frame::control(READY, 2, &[]));
     assert!(!lane.stop.is_cancelled());
     assert_eq!(output.data.len(), 4096);
-    assert_eq!(output.next().await.unwrap().0, READY);
+    assert_eq!(
+        output.next().within("output.next()").await.unwrap().0,
+        READY
+    );
     for seq in 0..4096 {
-        let Frame(tag, id, bytes) = output.next().await.unwrap();
+        let Frame(tag, id, bytes) = output.next().within("output.next()").await.unwrap();
         assert_eq!((tag, id), (EVENT, 1));
         assert_eq!(
             number(&mut &bytes[..], "invalid EVENT sequence").unwrap(),
@@ -174,10 +272,31 @@ async fn slow_lane(slots: usize) {
     for binding in [&a, &b] {
         binding.receive(Frame::control(OPEN, 7, &[])).unwrap();
     }
-    let first = frames.read(&mut worker).await.unwrap().unwrap().1;
-    let second = frames.read(&mut worker).await.unwrap().unwrap().1;
+    let first = frames
+        .read(&mut worker)
+        .within("frames.read(&mut worker)")
+        .await
+        .unwrap()
+        .unwrap()
+        .1;
+    let second = frames
+        .read(&mut worker)
+        .within("frames.read(&mut worker)")
+        .await
+        .unwrap()
+        .unwrap()
+        .1;
     a.receive(Frame::control(END, 7, &[])).unwrap();
-    assert_eq!(frames.read(&mut worker).await.unwrap().unwrap().0, END);
+    assert_eq!(
+        frames
+            .read(&mut worker)
+            .within("frames.read(&mut worker)")
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        END
+    );
     let limit = a.lane.limit;
     let reserve = a.lane.control_reserve;
     let credit = a.lane.credit.clone();
@@ -197,7 +316,7 @@ async fn slow_lane(slots: usize) {
             .await
             .unwrap();
     }
-    let ready = priority.recv().await.unwrap();
+    let ready = priority.recv().within("priority.recv()").await.unwrap();
     assert_eq!(ready.0, READY);
     if held.is_some() {
         assert_eq!(limit - credit.used(), reserve - cost);
@@ -215,16 +334,24 @@ async fn slow_lane(slots: usize) {
         .await
         .unwrap();
     assert!(matches!(
-        timeout(DEAD, markers.recv()).await,
-        Ok(Some(Notice::Released))
+        markers.recv().within_for(DEAD, "the Released notice").await,
+        Some(Notice::Released)
     ));
     // The notice follows all the preceding frames on the same socket.
     assert!(
         stopped.is_cancelled(),
         "lane accepted data in reserved control space or past the slot limit"
     );
-    assert!(timeout(DEAD, slow).await.unwrap().unwrap().is_err());
-    assert_eq!(load.recv().await.unwrap().2.as_ref(), &[3; 12]);
+    assert!(
+        slow.within_for(DEAD, "the slow lane to stop")
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        load.recv().within("load.recv()").await.unwrap().2.as_ref(),
+        &[3; 12]
+    );
     assert!(priority.try_recv().is_err());
     assert_eq!(stalled.try_recv().unwrap().0, HEADERS);
     assert_eq!(stalled.try_recv().unwrap().0, EVENT);
@@ -239,7 +366,12 @@ async fn slow_lane(slots: usize) {
         assert_eq!(r.by_remote.len(), 1);
         assert_eq!(r.by_remote[&(b.peer, 7)], second);
     }
-    let frame = frames.read(&mut worker).await.unwrap().unwrap();
+    let frame = frames
+        .read(&mut worker)
+        .within("frames.read(&mut worker)")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((frame.0, frame.1), (CANCEL, first));
 
     // The old worker drains B's stream in FIFO order after handover.
@@ -254,7 +386,14 @@ async fn slow_lane(slots: usize) {
             .await
             .unwrap();
     }
-    assert!(!timeout(DEAD, task).await.unwrap().unwrap().unwrap());
+    assert!(
+        !task
+            .within_for(DEAD, "the burst to drain")
+            .await
+            .unwrap()
+            .unwrap()
+    );
+
     for (tag, payload) in burst {
         let frame = healthy.try_recv().unwrap();
         assert_eq!((frame.0, frame.1, frame.2[0]), (tag, 7, payload));

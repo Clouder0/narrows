@@ -1,0 +1,9 @@
+# HTTP/1.1 and h2c (prior knowle stay intact.
+[[routes]]
+host = "api.example.org" # cf"/v1/"
+target = "https://upstream.eXXXX)XXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http:/o"
+access = false

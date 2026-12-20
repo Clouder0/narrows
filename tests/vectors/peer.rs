@@ -4,6 +4,7 @@
 use super::*;
 use crate::outer::server::relay_server;
 use crate::relay::{Attempt, Relay};
+use crate::test_support::Within;
 use hyper::service::service_fn;
 use std::io::Write;
 use tokio::sync::oneshot;
@@ -30,7 +31,14 @@ fn attempt(tenant: i64, data: Bytes) -> Attempt {
 
 async fn read(body: &mut Incoming, out: &mut Vec<u8>, minimum: usize) {
     while out.len() < minimum {
-        let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        let data = body
+            .frame()
+            .within("body.frame()")
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
         out.extend_from_slice(&data);
     }
     assert_eq!(out.len(), minimum);
@@ -63,7 +71,14 @@ pub(super) async fn capture() -> Capture {
     let socket = tls()
         .server()
         .unwrap()
-        .accept(listener.accept().await.unwrap().0)
+        .accept(
+            listener
+                .accept()
+                .within("listener.accept()")
+                .await
+                .unwrap()
+                .0,
+        )
         .await
         .unwrap();
     let (tx, mut requests) = mpsc::channel(4);
@@ -80,12 +95,15 @@ pub(super) async fn capture() -> Capture {
             .serve_connection(TokioIo::new(socket), service)
             .await;
     });
-    let (req, ack) = requests.recv().await.unwrap();
+    let (req, ack) = requests.recv().within("requests.recv()").await.unwrap();
     assert_eq!(req.uri().path(), "/narrows/v1");
     let mut control = req.into_body();
     let mut commands = vec![];
-    read(&mut control, &mut commands, 5).await;
-    assert_eq!(commands, [1, 0, 2, 1, 3]);
+    let hello = Frame::control(HELLO, 0, RELAY).bytes();
+    read(&mut control, &mut commands, hello.len())
+        .within("the relay HELLO")
+        .await;
+    assert_eq!(commands, hello);
     let (tx, mut rx) = mpsc::channel::<Bytes>(8);
     ack.send(crate::test_support::server::stream(
         async_stream::try_stream! {
@@ -99,8 +117,8 @@ pub(super) async fn capture() -> Capture {
         z.flush().unwrap();
         tx.try_send(std::mem::take(z.get_mut()).into()).unwrap();
     };
-    send(&[&[1, 0, 18, 1, 1][..], &VOLUME].concat());
-    relay.ready().await.unwrap();
+    send(&Frame(HELLO, 0, [OUTER, &VOLUME].concat().into()).bytes());
+    relay.ready().within("relay.ready()").await.unwrap();
 
     let mut seed = [0; 1024];
     blake3::Hasher::new()
@@ -132,8 +150,14 @@ pub(super) async fn capture() -> Capture {
                 .unwrap()
         });
         if id == 2 || id == 4 {
-            let (req, ack) = requests.recv().await.unwrap();
-            let ask = req.into_body().collect().await.unwrap().to_bytes();
+            let (req, ack) = requests.recv().within("requests.recv()").await.unwrap();
+            let ask = req
+                .into_body()
+                .collect()
+                .within("collect()")
+                .await
+                .unwrap()
+                .to_bytes();
             assert_eq!(ask[..2], [2, id - 1]);
             uploads.push(ask.to_vec());
             ack.send(Body::default()).unwrap();
@@ -143,17 +167,26 @@ pub(super) async fn capture() -> Capture {
                 send(&[&[7, 3, 68][..], &base(&first)].concat());
             }
         }
-        let (req, ack) = requests.recv().await.unwrap();
+        let (req, ack) = requests.recv().within("requests.recv()").await.unwrap();
         assert_eq!(req.uri().path(), "/narrows/v1/upload");
         let mut body = req.into_body();
         let mut buf = vec![];
         if id == 2 {
-            read(&mut body, &mut buf, 20).await;
+            read(&mut body, &mut buf, 20)
+                .within("read(&mut body, &mut buf, 20)")
+                .await;
             assert_eq!(buf[..3], [16, 2, 17]);
             assert_eq!(buf[15..], [192, 212, 1, 0, 0]);
             send(&[17, 2, 0]); // ADMIT
         }
-        buf.extend_from_slice(&body.collect().await.unwrap().to_bytes());
+        buf.extend_from_slice(
+            &body
+                .collect()
+                .within("body.collect()")
+                .await
+                .unwrap()
+                .to_bytes(),
+        );
         assert_eq!(buf[buf.len() - 3..], [4, id, 0]);
         if id == 4 {
             // Named base with selected and replace flags, then its digest.
@@ -171,13 +204,22 @@ pub(super) async fn capture() -> Capture {
         if id == 6 {
             send(&reply);
             // Hold the upload ACK so there can only be one CANCEL.
-            drop(task.await.unwrap());
-            read(&mut control, &mut commands, 8).await;
-            assert_eq!(commands[5..], [12, 6, 0]);
+            drop(task.within("task to finish").await.unwrap());
+            read(&mut control, &mut commands, hello.len() + 3)
+                .within("CANCEL after the HELLO")
+                .await;
+            assert_eq!(commands[hello.len()..], [12, 6, 0]);
         } else {
             reply.extend_from_slice(&[11, id, 1, 0]);
             send(&reply);
-            let body = task.await.unwrap().collect().await.unwrap();
+            let body = task
+                .within("task to finish")
+                .await
+                .unwrap()
+                .collect()
+                .within("collect()")
+                .await
+                .unwrap();
             assert!(body.to_bytes().is_empty());
         }
         ack.send(Body::default()).unwrap();

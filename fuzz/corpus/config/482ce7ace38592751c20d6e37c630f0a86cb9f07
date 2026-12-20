@@ -1,0 +1,7 @@
+#[HTTPs amutes]]
+prefix= "/"
+target = "6\\11/1:9(0" ##[HTTPs ample.org:443"
+
+[[routes]]
+prefix= "/"
+target = "6\\11/1:9(0" # om e

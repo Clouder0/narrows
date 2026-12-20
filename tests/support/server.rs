@@ -1,5 +1,5 @@
 //! Local HTTP fixtures for tests. No external network dependencies.
-use super::Body;
+use super::{Body, Within};
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
 use http::{Request, Response};
@@ -24,7 +24,12 @@ where
     B: hyper::body::Body<Data = Bytes>,
     B::Error: std::fmt::Debug,
 {
-    response.collect().await.unwrap().to_bytes()
+    response
+        .collect()
+        .within("the response body")
+        .await
+        .unwrap()
+        .to_bytes()
 }
 
 // Only dispatch complete requests. The gate tests deliberately truncate uploads.

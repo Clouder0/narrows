@@ -1,0 +1,7 @@
+POST /t1-chat/cos
+host: api.a
+x-aPi-key: b
+x-tenant-key: t
+x-session-id: s
+connection:-dr
+x-drop: 5

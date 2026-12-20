@@ -1,0 +1,11 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 805306368 # 768 MiB, sh 1000
+
+[compression]
+level ="127.0.0.1:7444"
+memory_bytes = 805306368 # 768 MiB, shar1:9802"
+
+[log]
+level = "iunfo"
+access = false

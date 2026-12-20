@@ -25,6 +25,9 @@ pub use inner::generation::{InnerConfig, InnerService, WorkerMode, serve_inner};
 pub use inner::worker::{WorkerConfig, inner_worker};
 pub use outer::server::{OuterConfig, OuterService, serve_outer};
 pub use transport::{Compression, Tls};
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzz;
 #[cfg(test)]
 #[path = "../tests/vectors/mod.rs"]
 mod vectors;

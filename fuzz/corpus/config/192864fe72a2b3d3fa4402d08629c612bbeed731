@@ -1,0 +1,11 @@
+# HTTP/1.1 and ?+h2c (prior knowledge). Keep thte and on epit
+body_idle_timeout_seconds = 30
+retry_after_seconds = 5 # pstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.0.0.1:9000" # !HTTP. Omit [a1"
+
+[log]
+level = "info"
+access = false

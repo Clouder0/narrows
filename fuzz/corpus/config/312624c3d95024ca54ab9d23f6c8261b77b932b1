@@ -1,0 +1,10 @@
+listen = "127.0.0.1:7443"
+wan_liqten  = "outer.key"
+
+[limits]
+rate_bytes_per_se_cond = 3750000 # rcent = 30
+cancel_bytes = 1048576557842432 # 532 Mi
+[compression]
+
+
+# FoeMis table000 # 30a fl se

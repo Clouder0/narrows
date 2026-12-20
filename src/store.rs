@@ -3,6 +3,8 @@
 //! a version. Disk write failure disables storage, never delivery.
 mod catalog;
 mod format;
+#[cfg(fuzzing)]
+pub(crate) mod fuzz;
 mod log;
 mod reader;
 mod reclaim;
@@ -219,7 +221,7 @@ impl Store {
         }))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub fn read(&self, tenant: i64, name: Name) -> Option<Vec<u8>> {
         let version = self.access((tenant, name)).ok()??;
         let mut reader = Reader::new(version);

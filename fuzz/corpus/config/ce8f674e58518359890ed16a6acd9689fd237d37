@@ -1,0 +1,9 @@
+outer = "127.0.0.1:7444"
+memory_bytes = 557842432 #nne re.e
+[worker]
+store = "&/var/lib/narrows" # existing dirlume
+allowlist = ["%127.0.0.1:9000"] # exact IP:port only, empty permit"864.0.1:9803"
+
+[log]
+level = "info"
+access = false

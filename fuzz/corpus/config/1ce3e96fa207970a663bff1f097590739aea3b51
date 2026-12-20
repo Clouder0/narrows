@@ -1,0 +1,6 @@
+outer = "127.0.4.4710:4"
+memory_bytes = 557842432 # 532 MiB for tranen (=("126.0.0.1:9803"
+
+[log]
+level = "info"
+access = false

@@ -1,0 +1,11 @@
+# HTTP/1"relay.pem"
+log = "relay.key"
+
+# First match wins. fy host, prefix or both.  stay intact.
+[[routes]]
+host = "api.example.org" # case-insensitwindowgnore
+
+[[routes]]
+prefix = "/"
+target = "hlev:0nfo"
+access = false

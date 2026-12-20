@@ -1,6 +1,7 @@
 //! Drain and checkpoint timing without a WAN connection.
 use super::*;
 use crate::inner::bridge::send;
+use crate::test_support::Within;
 use tokio::net::TcpListener;
 #[tokio::test(start_paused = true)]
 async fn drain_deadline_aborts_only_unfinished_uploads() {
@@ -30,18 +31,18 @@ async fn drain_deadline_aborts_only_unfinished_uploads() {
     send(&mut client, Frame::control(HELLO, 0, &[]))
         .await
         .unwrap();
-    draining.recv().await.unwrap();
+    draining.recv().within("draining.recv()").await.unwrap();
     tokio::time::advance(Duration::from_millis(4999)).await;
     assert!(control.try_recv().is_err());
     assert_eq!(state.writes.len(), 1);
     tokio::time::advance(Duration::from_millis(1)).await;
-    let Frame(tag, id, _) = control.recv().await.unwrap();
+    let Frame(tag, id, _) = control.recv().within("control.recv()").await.unwrap();
     assert_eq!((tag, id), (MISS, 1));
     send(&mut client, Frame::control(END, 1, &[]))
         .await
         .unwrap();
     drop(client);
-    task.await.unwrap().unwrap();
+    task.within("task to finish").await.unwrap().unwrap();
     assert!(state.writes.is_empty());
     assert!(state.store.read(1, open.hash).is_none());
     assert!(data.try_recv().is_err() && control.try_recv().is_err());
@@ -59,11 +60,12 @@ async fn maintenance_ticks_without_real_time() {
     tokio::time::advance(Duration::from_secs(59)).await;
     assert_eq!(state.store.test_sequence(), 0);
     tokio::time::advance(Duration::from_secs(2)).await;
-    while state.store.test_sequence() == 0 {
+    crate::test_support::wait_while("the first checkpoint", || {
         assert!(!task.is_finished());
-        tokio::task::yield_now().await;
-    }
+        state.store.test_sequence() == 0
+    })
+    .await;
     assert_eq!(state.store.test_sequence(), 1);
-    drain.send(()).await.unwrap();
-    task.await.unwrap().unwrap();
+    drain.send(()).within("drain.send(())").await.unwrap();
+    task.within("task to finish").await.unwrap().unwrap();
 }

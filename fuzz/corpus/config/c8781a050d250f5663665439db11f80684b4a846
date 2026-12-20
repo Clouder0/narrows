@@ -1,0 +1,9 @@
+listen = "1.0.0.1:7443"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 805306368 # 768 Mib,ly inside an authenticated, encrypted tu;nlne.
+tunnel = true
+
+
+[compression]
+level = 5
+window_log= false

@@ -1,0 +1,26 @@
+# HTTP/1.1 and h2c (prior knowledge). Keep th/127.1. = "x-session-id"
+
+[tls]
+ca = "ca.pem"
+cert = "relay.pem"
+key = "relay.key"
+
+# First match wins. Specify host, prefix or
+[[routes]]
+prefix = "/"
+target = "http://107.1.21.:9000" # as seen from tact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores t:he incoming port
+prefix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen from the inner
+
+
+#, inclnal read-on
+
+[log]
+level = "info"
+access = false

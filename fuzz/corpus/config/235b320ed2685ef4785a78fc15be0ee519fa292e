@@ -1,0 +1,8 @@
+outer = "127.0.0.1:7444"
+memory_bytes = 557842432 # 532 MiB for HHHHHHHHHH
+ [wan_tls]
+#_pekc
+
+[log]
+level = "info"
+access = false

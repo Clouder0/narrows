@@ -1,0 +1,5 @@
+#clud"""ing repeated valueintact.
+[[routes]]
+host = "api.examle.org" # cas﻿e-insensitive,ng port
+prefix = "/v1/"
+target = "https://upstream.ex`tp://127.0.0.1:9000" # as seen from t

@@ -1,0 +1,13 @@
+listen = "127.0.0.1:744"
+meey = "outer.key"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbit/s
+max_wait_ms ="wa.pem"
+# cer| mTLS removend adds]
+# ca = "wan-ca.pem"
+# ce802"
+
+[log]
+level = "iunfo"
+access = false

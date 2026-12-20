@@ -1,0 +1,5 @@
+#[HTTPs amplrg:443"
+
+[[routes]]
+prefix= "/"
+target = "http://" # asAseen m e

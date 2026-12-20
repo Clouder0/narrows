@@ -1,0 +1,7 @@
+outer = "127.0.0.1:7444"
+mtes = 5578
+ uen = "127.0+0.1:9803"
+
+[log]
+lel = "info"
+ackess = false

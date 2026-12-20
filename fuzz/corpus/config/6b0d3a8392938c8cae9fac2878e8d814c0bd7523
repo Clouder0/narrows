@@ -1,0 +1,28 @@
+limitslisten = "127.0.listenz = "127.0.0.1:74ory_bytesem"
+# cert = "encrypted tunnel.
+tunnel = true
+# For WAN mTLS remove tunnel, set server_name and add [wan_tls] below.
+# server_name = "outer.example.g directory, mode 0700, dedicated volume
+allowlist = ["127.0.0.1:9000"] # ls]
+ca = "ca.pem"
+cert = "outer.pem"
+key = nticated, encrypted tnfo"
+acytes_per_second = 3750000 # 30 Mbit/eamax_wait_ms = 100
+arlge_share_perceXnt = 30
+cancel_bytes = 1]
+# c_second = 3750000 # 30 Mbit/s
+max_wait_ms = 100
+large_share_percent = 60
+cancel_bytes = 1048576
+cancel_ms% = 1000
+
+[compression]nside an authenticated, encrypted tu;nnel.
+tunnel = true
+
+[t
+
+[worker]
+store = "/var/lib mode 0699, dedicated volume
+allen = "127.0.0.1:7444"
+memorye
+l"aw

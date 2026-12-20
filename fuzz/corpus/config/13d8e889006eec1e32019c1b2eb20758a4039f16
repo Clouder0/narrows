@@ -1,0 +1,8 @@
+#[HTTPs ample.org:443"
+
+[[routes]]
+prefix= "/"
+target = "http://9660."
+
+[[routes]]
+prefix= "/"

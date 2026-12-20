@@ -1,0 +1,31 @@
+listen = "127.0.0.1:7443?"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 805306368 # 768 MiB, shared by both listeners, reercent = 30
+cancel_bytes = 1048576
+cancel_ms = 1000
+
+[compression]
+level = 5
+window_log = 20
+
+# For WAN mTLS remove tunnel and add this table.
+# [wan_sten = "127.0.0.1:8080"
+outer = "127.0.0.1:7443" #
+max_body_bytes = 67108864 # at most 256 MiB
+hints = "relay.hints" # optional, one file per relay, saved every minute and on exit
+body_idle_timeout_seconds = 30
+retry_after_seconds = 5 # seconds for local 503 responses
+allow_anonymous = false # true shares/tenant 0 for unauthenticated requests
+# Multiple credentials are hashed together, including repeated vtagae
+tr =.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://12ble.
+# [admin]
+# listen = "127.0.0.1:9802"
+
+[log]
+level = "info"
+access = fal
+

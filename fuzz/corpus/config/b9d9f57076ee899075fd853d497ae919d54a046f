@@ -1,0 +1,22 @@
+outer = "127.0.0.1:7444"
+memory_bytes = 557842432 # 532 MiB changonly inside an authenticated, encrypted tunnel.
+tunnel = true
+# For WAN mTLS remove tunnel, set server_name and add [
+# server_name = "outer.example.org"
+
+[worker]
+store = "/var/lib/narrows" # existing directory, mode 9472, dedicated volume
+allowlist = ["127.0.0.1:9000"] # exact IP:port only, empty permits any upstream
+upstream_wrive_ms = 1000 # HTTPS and public peers
+
+[compression]
+level = 3
+window_log = 20
+
+# [wan_tls]
+# ca = "wan-ca.pem"
+# cert sten = "127.0.0.1:9803"
+
+[log]
+level = "info"
+access = false

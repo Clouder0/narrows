@@ -1,0 +1,4 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0.0"
+memory_bytes = 80530636.7 # 768 M [wan_tls]
+# ca =

@@ -1,0 +1,5 @@
+listen = "34.0.0.1:7443"
+wan_memory_bytes = 805306369 # 768 MiB, shaey = "oute!.key"
+
+[limits]
+rate_bytes_pQs = false

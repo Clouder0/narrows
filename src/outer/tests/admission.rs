@@ -1,12 +1,38 @@
 //! Check byte accounting and rejection across connections without a live WAN.
-use super::super::admission::wan_bytes;
+use super::super::admission::{checked, wan_bytes};
 use super::*;
+use crate::test_support::Within;
 #[test]
 fn charge_the_rewritten_stream_id_on_every_frame() {
     let n = wan_bytes(100, 5, 1, 16384).unwrap();
     assert_eq!(n, 110);
     assert_eq!(wan_bytes(n, 5, 16384, 1).unwrap(), 100);
     assert!(wan_bytes(3, 2, 1, 1).is_err());
+    // Each frame holds at least a tag, its stream id and a length byte.
+    assert_eq!(wan_bytes(6, 2, 1, 1).unwrap(), 6);
+    assert!(wan_bytes(5, 2, 1, 1).is_err());
+    assert!(wan_bytes(10, 0, 1, 1).is_err());
+}
+
+#[tokio::test]
+async fn an_upload_stream_carries_only_its_own_body_frames() {
+    let body = Bytes::from(vec![0; MAX_BODY_FRAME]);
+    for (frame, ok) in [
+        (Frame(BODY, 7, body.clone()), true),
+        (Frame::control(END, 7, &[]), true),
+        (Frame::control(CANCEL, 7, &[]), true),
+        (Frame(BODY, 8, body.clone()), false),
+        (Frame::control(OPEN, 7, &[]), false),
+        (
+            Frame(BODY, 7, Bytes::from(vec![0; MAX_BODY_FRAME + 1])),
+            false,
+        ),
+    ] {
+        let tag = frame.0;
+        let mut stream = checked(7, stream::iter([Ok(frame)]).boxed());
+        let result = stream.next().within("the checked frame").await.unwrap();
+        assert_eq!(result.is_ok(), ok, "{tag}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -16,7 +42,11 @@ async fn full_is_counted_once_per_cause_including_worker_refusals() {
     let (relay, _rx, mut control) = connection(&outer);
     assert_eq!(control.try_recv().unwrap().0, HELLO);
     for (id, code) in [(1, FULL), (2, RECOVERING)] {
-        outer.upload(&relay, request(1, id, 100)).await.unwrap();
+        outer
+            .upload(&relay, request(1, id, 100))
+            .within("outer.upload(&relay, request(1, id, 100))")
+            .await
+            .unwrap();
         outer
             .receive(&lane, Frame(CLOSE, id, vec![code].into()))
             .unwrap();
@@ -27,12 +57,24 @@ async fn full_is_counted_once_per_cause_including_worker_refusals() {
         .await
         .unwrap();
     assert_eq!(control.try_recv().unwrap().0, REFUSED);
-    outer.upload(&relay, request(1, 4, 500_000)).await.unwrap();
+    outer
+        .upload(&relay, request(1, 4, 500_000))
+        .within("outer.upload(&relay, request(1, 4, 500_000))")
+        .await
+        .unwrap();
     assert_eq!(control.try_recv().unwrap().0, ADMIT);
-    outer.upload(&relay, request(1, 5, 500_000)).await.unwrap();
+    outer
+        .upload(&relay, request(1, 5, 500_000))
+        .within("outer.upload(&relay, request(1, 5, 500_000))")
+        .await
+        .unwrap();
     assert_eq!(control.try_recv().unwrap().0, REFUSED);
     outer.downloaded(RATE);
-    outer.upload(&relay, request(2, 6, 100)).await.unwrap();
+    outer
+        .upload(&relay, request(2, 6, 100))
+        .within("outer.upload(&relay, request(2, 6, 100))")
+        .await
+        .unwrap();
     assert_eq!(control.try_recv().unwrap().0, REFUSED);
     assert_eq!(outer.state.lock().unwrap().refusals, [1; 5]);
     outer.report();
@@ -89,7 +131,14 @@ async fn reservation_charged_before_encoding_and_released_on_abort_timeout_or_ba
         outer.cancel(&relay, 1);
         assert!(outer.state.lock().unwrap().routes.is_empty());
     }
-    outer.upload(&relay, waiting()).await.unwrap();
+    outer
+        .upload(&relay, waiting())
+        .within_for(
+            crate::MAX_UPLOAD_TIME,
+            "the stalled upload to reach its deadline",
+        )
+        .await
+        .unwrap();
     assert_eq!(ctl.try_recv().unwrap().0, ADMIT);
     assert_eq!(ctl.try_recv().unwrap().0, REFUSED);
     heartbeat(&outer, &lane);
@@ -101,7 +150,13 @@ async fn reservation_charged_before_encoding_and_released_on_abort_timeout_or_ba
                     .filter(|frame| std::future::ready(frame.as_ref().unwrap().0 == OPEN)),
             )
             .boxed();
-        assert!(outer.upload(&relay, bad).await.is_err());
+        assert!(
+            outer
+                .upload(&relay, bad)
+                .within("outer.upload(&relay, bad)")
+                .await
+                .is_err()
+        );
         assert_eq!(ctl.try_recv().unwrap().0, ADMIT);
         let state = outer.state.lock().unwrap();
         assert!(state.routes.is_empty() && state.ids.is_empty());
@@ -123,7 +178,11 @@ async fn duplicate_worker_load_and_completion_cap() {
             let load = [backlog, 0, 0].map(u32::to_le_bytes).concat();
             outer.receive(lane, Frame(LOAD, 0, load.into())).unwrap();
         }
-        outer.upload(&relay, request(1, id, 100)).await.unwrap();
+        outer
+            .upload(&relay, request(1, id, 100))
+            .within("outer.upload(&relay, request(1, id, 100))")
+            .await
+            .unwrap();
     }
     assert_eq!(ctl.try_recv().unwrap().0, HELLO);
     let frame = ctl.try_recv().unwrap();
@@ -194,7 +253,11 @@ async fn cancel_aborts_long_upload_and_finishes_only_a_bounded_tail() {
             busy_sample(&outer, &lane, &mut sample).await;
         }
         assert_eq!(outer.state.lock().unwrap().rate(RATE), rate);
-        outer.upload(&relay, request(1, id, tail)).await.unwrap();
+        outer
+            .upload(&relay, request(1, id, tail))
+            .within("outer.upload(&relay, request(1, id, tail))")
+            .await
+            .unwrap();
         assert_eq!(next().unwrap().0, OPEN);
         outer.cancel(&relay, id);
         assert_eq!(next().unwrap().0, CANCEL);
@@ -210,9 +273,16 @@ async fn measured_rate_download_and_inner_pressure_refuse_at_open() {
     let outer = Outer::new(Default::default());
     let active = ready_lane(&outer).await;
     let (relay, mut data, mut control) = connection(&outer);
-    assert_eq!(control.recv().await.unwrap().0, HELLO);
+    assert_eq!(
+        control.recv().within("control.recv()").await.unwrap().0,
+        HELLO
+    );
     outer.sample(&active, crate::rate::Sample::default());
-    outer.upload(&relay, request(0, 1, 230000)).await.unwrap();
+    outer
+        .upload(&relay, request(0, 1, 230000))
+        .within("outer.upload(&relay, request(0, 1, 230000))")
+        .await
+        .unwrap();
     assert_eq!(control.try_recv().unwrap().0, ADMIT);
     let mut sample = crate::rate::Sample {
         rate: RATE / 2,
@@ -227,10 +297,18 @@ async fn measured_rate_download_and_inner_pressure_refuse_at_open() {
         .await
         .unwrap();
     assert_eq!(control.try_recv().unwrap().1, 2);
-    outer.upload(&relay, request(1, 3, 2000)).await.unwrap();
+    outer
+        .upload(&relay, request(1, 3, 2000))
+        .within("outer.upload(&relay, request(1, 3, 2000))")
+        .await
+        .unwrap();
     assert!(control.try_recv().is_err());
     outer.downloaded(RATE / 2 * 9 / 10);
-    outer.upload(&relay, request(2, 4, 1500)).await.unwrap();
+    outer
+        .upload(&relay, request(2, 4, 1500))
+        .within("outer.upload(&relay, request(2, 4, 1500))")
+        .await
+        .unwrap();
     let frame = control.try_recv().unwrap();
     assert_eq!((frame.0, frame.1, frame.2.as_ref()), (REFUSED, 4, &[][..]));
     assert_eq!(start, Instant::now());
@@ -248,7 +326,11 @@ async fn measured_rate_download_and_inner_pressure_refuse_at_open() {
             )
             .unwrap();
         let id = 5 + i as u64;
-        outer.upload(&relay, request(2, id, 1500)).await.unwrap();
+        outer
+            .upload(&relay, request(2, id, 1500))
+            .within("outer.upload(&relay, request(2, id, 1500))")
+            .await
+            .unwrap();
         assert_eq!(control.try_recv().unwrap().1, id);
     }
     assert_eq!(outer.state.lock().unwrap().routes.len(), 2);
@@ -281,7 +363,11 @@ async fn same_local_id_different_relays_and_disk_change() {
     let (a, mut a_rx, mut a_control) = connection(&outer);
     let (b, mut b_rx, mut b_control) = connection(&outer);
     for s in [&a, &b] {
-        outer.upload(s, request(1, 7, 0)).await.unwrap();
+        outer
+            .upload(s, request(1, 7, 0))
+            .within("outer.upload(s, request(1, 7, 0))")
+            .await
+            .unwrap();
     }
     outer
         .receive(&active, Frame::control(BASE, 2, b"second"))
@@ -289,8 +375,8 @@ async fn same_local_id_different_relays_and_disk_change() {
     outer
         .receive(&active, Frame::control(BASE, 1, b"first"))
         .unwrap();
-    let left = a_rx.recv().await.unwrap();
-    let right = b_rx.recv().await.unwrap();
+    let left = a_rx.recv().within("a_rx.recv()").await.unwrap();
+    let right = b_rx.recv().within("b_rx.recv()").await.unwrap();
     assert_eq!((left.1, left.2.as_ref()), (7, b"first".as_slice()));
     assert_eq!((right.1, right.2.as_ref()), (7, b"second".as_slice()));
     outer.offline(&active);
@@ -302,7 +388,7 @@ async fn same_local_id_different_relays_and_disk_change() {
         for v in [1, 0, 2] {
             let frame = rx.try_recv().unwrap();
             assert_eq!(frame.0, HELLO);
-            assert_eq!(frame.2[2..], [v; 16]);
+            assert_eq!(frame.2[OUTER.len()..], [v; 16]);
         }
     }
 }
@@ -388,7 +474,11 @@ async fn parser_waits_before_poll_and_open_refusal_keeps_control_alive() {
     let _lane = ready_lane(&outer).await;
     let (relay, _rx, mut ctl) = connection(&outer);
     assert_eq!(ctl.try_recv().unwrap().0, HELLO);
-    let held = outer.parsers.wait(outer.memory.parsers).await;
+    let held = outer
+        .parsers
+        .wait(outer.memory.parsers)
+        .within("outer.parsers.wait(outer.memory.parsers)")
+        .await;
     let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = polls.clone();
     let stream = request(1, 1, 0)
@@ -412,7 +502,7 @@ async fn parser_waits_before_poll_and_open_refusal_keeps_control_alive() {
         )
         .unwrap();
     drop(held);
-    upload.await.unwrap();
+    upload.within("upload to finish").await.unwrap();
     assert_eq!(ctl.try_recv().unwrap().0, REFUSED);
     assert_eq!(
         outer.memory.parsers - outer.parsers.used(),
@@ -420,7 +510,11 @@ async fn parser_waits_before_poll_and_open_refusal_keeps_control_alive() {
     );
     assert!(outer.state.lock().unwrap().routes.is_empty());
     drop(open);
-    outer.upload(&relay, request(1, 2, 100)).await.unwrap();
+    outer
+        .upload(&relay, request(1, 2, 100))
+        .within("outer.upload(&relay, request(1, 2, 100))")
+        .await
+        .unwrap();
     assert_eq!(outer.opens.used(), 272);
     let report = outer.report_status();
     assert_eq!(report.status["budgets"]["parsers"]["used_bytes"], 256 << 10);
@@ -466,4 +560,170 @@ async fn disconnect_during_admit_reclaims_parser_without_request_bytes() {
         outer.memory.parsers - outer.parsers.used(),
         outer.memory.parsers
     );
+}
+
+fn first(tag: u8, local: u64, payload: Vec<u8>) -> BoxStream<'static, io::Result<Frame>> {
+    stream::iter([Ok(Frame(tag, local, payload.into()))])
+        .chain(stream::pending())
+        .boxed()
+}
+fn open(remaining: u32, count: u32) -> Vec<u8> {
+    [
+        &remaining.to_le_bytes()[..],
+        &count.to_le_bytes(),
+        &1i64.to_le_bytes(),
+    ]
+    .concat()
+}
+fn reserve(remaining: usize, cancelled: u8) -> Vec<u8> {
+    let remaining = remaining as u32;
+    [
+        &remaining.to_le_bytes()[..],
+        &1i64.to_le_bytes(),
+        &120000u32.to_le_bytes(),
+        &[cancelled],
+    ]
+    .concat()
+}
+
+// A refused first frame returns at once; an admitted RESERVE then waits
+// for its OPEN, so still waiting after a virtual second means admitted.
+async fn checked_first(
+    outer: &Outer,
+    relay: &Arc<RelayConnection>,
+    stream: BoxStream<'static, io::Result<Frame>>,
+) -> Result<(), String> {
+    match tokio::time::timeout(Duration::from_secs(1), outer.upload(relay, stream)).await {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(_) => Ok(()),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_upload_frame_is_checked_before_admission() {
+    let tail = {
+        let outer = Outer::new(Default::default());
+        let state = outer.state.lock().unwrap();
+        state.tail(state.settings)
+    };
+    assert!(tail > DIRECT_UPLOAD);
+    // The OPEN frame the outer forwards: tag, one-byte id and length, tenant.
+    let forwarded = 1 + 1 + 1 + 8;
+    let prefix = "invalid OPEN or RESERVE prefix";
+    let size = "invalid RESERVE size or length";
+    let large = "large OPEN without RESERVE";
+    type Case<'a> = (u8, u64, Vec<u8>, Result<(), &'a str>);
+    let cases: Vec<Case> = vec![
+        (OPEN, 1, open(100, 2), Ok(())),
+        (OPEN, 0, open(100, 2), Err(prefix)),
+        (OPEN, 1, open(100, 2)[..15].to_vec(), Err(prefix)),
+        (BODY, 1, open(100, 2), Err(prefix)),
+        (RESERVE, 1, reserve(DIRECT_UPLOAD + 1, 0), Ok(())),
+        (RESERVE, 1, reserve(DIRECT_UPLOAD, 0), Err(size)),
+        (
+            RESERVE,
+            1,
+            [reserve(DIRECT_UPLOAD + 1, 0), vec![0]].concat(),
+            Err(size),
+        ),
+        // The direct limit counts the forwarded OPEN and the WAN stream ids:
+        // ten frames from local id 200 lose one id byte each on the WAN.
+        (OPEN, 1, open((DIRECT_UPLOAD - forwarded) as u32, 2), Ok(())),
+        (
+            OPEN,
+            1,
+            open((DIRECT_UPLOAD - forwarded + 1) as u32, 2),
+            Err(large),
+        ),
+        (
+            OPEN,
+            200,
+            open((DIRECT_UPLOAD - forwarded + 10) as u32, 10),
+            Ok(()),
+        ),
+        (
+            OPEN,
+            200,
+            open((DIRECT_UPLOAD - forwarded + 11) as u32, 10),
+            Err(large),
+        ),
+    ];
+    for (tag, local, payload, expected) in cases {
+        let outer = Outer::new(Default::default());
+        let _lane = ready_lane(&outer).await;
+        let (relay, _data, _ctl) = connection(&outer);
+        let len = payload.len();
+        let result = checked_first(&outer, &relay, first(tag, local, payload)).await;
+        assert_eq!(
+            result,
+            expected.map_err(str::to_owned),
+            "{tag} {local} {len}"
+        );
+    }
+    // The OPEN after a RESERVE keeps its stream id and full prefix.
+    let reserved = DIRECT_UPLOAD + 1;
+    for (local, payload, ok) in [
+        (1, open(reserved as u32, 2), true),
+        (2, open(reserved as u32, 2), false),
+        (1, open(reserved as u32, 2)[..15].to_vec(), false),
+    ] {
+        let outer = Outer::new(Default::default());
+        let _lane = ready_lane(&outer).await;
+        let (relay, _data, _ctl) = connection(&outer);
+        let frames = [
+            Ok(Frame(RESERVE, 1, reserve(reserved + 32, 0).into())),
+            Ok(Frame(OPEN, local, payload.into())),
+        ];
+        let stream = stream::iter(frames).chain(stream::pending()).boxed();
+        let result = checked_first(&outer, &relay, stream).await;
+        let expected = Err("invalid reserved OPEN id or length".to_owned());
+        assert_eq!(result, if ok { Ok(()) } else { expected }, "{local}");
+    }
+    // A cancelled reservation is refused only if its tail cannot finish.
+    for (remaining, refused) in [(tail, false), (tail + 1, true)] {
+        let outer = Outer::new(Default::default());
+        let _lane = ready_lane(&outer).await;
+        let (relay, mut data, _ctl) = connection(&outer);
+        checked_first(&outer, &relay, first(RESERVE, 1, reserve(remaining, 1)))
+            .await
+            .unwrap();
+        let closed = data.try_recv().is_ok_and(|f| f.0 == CLOSE);
+        assert_eq!(closed, refused, "{remaining}");
+    }
+    // An upload id is unique per relay connection.
+    let outer = Outer::new(Default::default());
+    let _lane = ready_lane(&outer).await;
+    let (relay, _data, _ctl) = connection(&outer);
+    for expected in [true, false] {
+        let result = outer
+            .upload(&relay, first(OPEN, 1, open(100, 2)))
+            .within("the OPEN")
+            .await;
+        assert_eq!(result.is_ok(), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_base_query_within_the_tail_waits_for_the_inner() {
+    let tail = {
+        let outer = Outer::new(Default::default());
+        let state = outer.state.lock().unwrap();
+        state.tail(state.settings)
+    };
+    for (query, closed) in [(tail, false), (tail + 1, true)] {
+        let outer = Outer::new(Default::default());
+        let _lane = ready_lane(&outer).await;
+        let (relay, mut data, _ctl) = connection(&outer);
+        outer
+            .upload(&relay, first(OPEN, 1, open(0, query as u32)))
+            .within("the BASE query")
+            .await
+            .unwrap();
+        outer.cancel(&relay, 1);
+        assert_eq!(
+            data.try_recv().is_ok_and(|f| f.0 == CLOSE),
+            closed,
+            "{query}"
+        );
+    }
 }

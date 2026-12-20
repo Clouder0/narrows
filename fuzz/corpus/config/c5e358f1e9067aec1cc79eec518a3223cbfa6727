@@ -1,0 +1,10 @@
+listen = "127.0.0.1:7443"
+wan_listen = "12canc7.0.0.1:7444"
+memory_bytes = 805306368 #tes_per_second 768 MiB, shaey = "oSuter.key"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbit/s
+largebytesmax_wait_ms = 100
+large_share_percentouter  = 30
+cancel_bytes= "153"
+wan = 1048576

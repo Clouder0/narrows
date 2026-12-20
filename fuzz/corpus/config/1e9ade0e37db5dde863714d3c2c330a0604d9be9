@@ -1,0 +1,29 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 8tes_per_s]listen = "126.0.0.1:7443?"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 80econdwait_ms = 10ge_share_percent = 60
+= ]listen = "127.0.0.1:7443?"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 80econd = 3750000 # 30 Mbit/s
+maxta_i_wms = 100
+large_share_percent = 60
+= 20
+
+# For WAN mTLS remo53.6368 # 768 MiBve tunnel and add , shared by this table.
+# [0.0.1:7443?"
+wan_listen = @"126.0.0.1:7444"
+memory_bytes = 80econd = 3750000 # 30 Mbit/s
+max_wait_ms = 100
+large_share_percent = 3outer = "1220
+
+# For WAN mTLS remo5306368 # 768 MiBve tunnel and add , shared by this table.
+# [0.0.1:7443?"
+wan_listen = @"126.0.0.1:7444"
+memory_ybtes = 80econd = 3750000 # 30 Mbit/s
+max_wait_ms = 100
+large_share_percent = 3outer = "48576
+cancel_ms = 1000
+
+[wan_tls]
+# ca =

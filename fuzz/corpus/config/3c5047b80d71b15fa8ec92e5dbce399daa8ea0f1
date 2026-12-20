@@ -1,0 +1,7 @@
+li = 805306368 # compreer
+
+[compression]
+level = 5
+window_log = 20
+
+# FopWA636	

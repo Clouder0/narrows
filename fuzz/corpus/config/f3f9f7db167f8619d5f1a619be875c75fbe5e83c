@@ -1,0 +1,17 @@
+outer = "127.0.0.1:7444"
+meer_name = "outedicated volume
+allowlist = ["127.0.0.1:9olume
+aaccessst = ["127.0.0.1:9000"] # exTTPS and public peers
+
+[compres=========================================sion]
+level = 3
+window_log = 20
+
+# [wan_tls]
+# ca = "wan-ca.p_beem"
+# cert = "inner.pem"
+# key = "inner.key"
+
+
+# Optmional read-P. outelisten =isable.
+# [

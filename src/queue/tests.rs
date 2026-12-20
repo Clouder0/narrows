@@ -232,3 +232,155 @@ async fn bandwidth_and_downlink_limits() {
     tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(traffic.recent(Instant::now()), 0);
 }
+
+#[test]
+fn downlink_window_keeps_one_sample_per_millisecond_for_one_second() {
+    let mut window = DownlinkWindow::default();
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    window.add(t0, 1);
+    window.add(t0 + Duration::from_micros(500), 2);
+    window.add(t0 + ms(1), 4);
+    window.add(t0 + ms(500), 8);
+    assert_eq!(window.samples.len(), 3);
+    assert_eq!(window.recent(t0 + ms(999)), 15);
+    assert_eq!(window.recent(t0 + ms(1000)), 12);
+    assert_eq!(window.recent(t0 + ms(1001)), 8);
+    assert_eq!(window.recent(t0 + ms(1500)), 0);
+}
+
+#[test]
+fn a_relay_frame_beyond_its_reservation_truncates_the_upload() {
+    // An END one byte too long, the exact size without END, or a BODY
+    // longer than what is left all end the upload with CANCEL and END(1)
+    // instead of passing the frame on.
+    let body = || Frame(BODY, 1, vec![1; 100].into());
+    for (last, short, passed) in [(END, 1, 1), (BODY, 0, 1), (END, body().len() + 2, 0)] {
+        let mut q = Queue::default();
+        let mut upload = job(1, 0, 100);
+        let frames = [body(), Frame::control(last, 1, &[])];
+        upload.remaining = frames.iter().map(Frame::len).sum::<usize>() - short;
+        upload.stream = stream::iter(frames.map(Ok)).boxed();
+        q.submit(1, upload);
+        let out = batch(&mut q, [true; 2]);
+        let tags: Vec<_> = out.iter().map(|f| f.0).collect();
+        let expected = [&[OPEN, BODY][..1 + passed], &[CANCEL, END]].concat();
+        assert_eq!(tags, expected, "{last} {short}");
+        assert_eq!(out.last().unwrap().2.as_ref(), [1]);
+    }
+}
+
+#[test]
+fn inline_cancel_within_the_tail_lets_the_body_finish() {
+    let mut q = Queue::default();
+    let mut upload = job(1, 0, 100);
+    upload.tail = upload.remaining;
+    upload.stream = stream::iter([Ok(Frame::control(CANCEL, 1, &[]))])
+        .chain(upload.stream)
+        .boxed();
+    q.submit(1, upload);
+    let out = batch(&mut q, [true; 2]);
+    let tags: Vec<_> = out.iter().map(|f| f.0).collect();
+    assert_eq!(tags, [OPEN, CANCEL, BODY, END]);
+    assert!(out[3].2.is_empty());
+}
+
+#[test]
+fn a_new_tenant_gets_its_quantum_on_its_first_turn() {
+    let mut q = Queue::default();
+    q.submit(1, job(1, 0, 3 * QUANTUM));
+    let first = batch(&mut q, [true; 2]);
+    assert!(first.iter().all(|f| f.1 == 1));
+    q.submit(2, job(2, 0, 100));
+    assert_eq!(batch(&mut q, [true; 2])[0].1, 2);
+}
+
+#[test]
+fn admission_counts_competing_drr_credit_and_the_deadline_budget_exactly() {
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(1);
+    let full = |q: &Queue, limit, guaranteed| q.full(2, 100_000, limit, now, deadline, guaranteed);
+    let mut q = Queue::default();
+    q.submit(1, job(1, 0, 400_000));
+    q.submit(2, job(2, 1, 100_000));
+    let other = q.large.tenants[&1].jobs[0].pending();
+    let own = q.large.tenants[&2].jobs[0].pending();
+    // Tenant 1 may spend its credit plus one quantum per round tenant 2
+    // still needs, plus one indivisible frame, before tenant 2's OPEN.
+    let allowance = (own + 1 - QUANTUM).next_multiple_of(QUANTUM);
+    let ahead = own + (QUANTUM + allowance + MAX_BODY_FRAME).min(other);
+    assert!(ahead < own + other);
+    let budget = q.large.pending + 100_000;
+    assert_eq!(full(&q, ahead, budget), None);
+    assert_eq!(full(&q, ahead - 1, budget), Some(Refusal::Uplink));
+    // All admitted large bytes must drain by the earliest deadline.
+    assert_eq!(full(&q, ahead, budget - 1), Some(Refusal::Deadline));
+    // Small backlog over the limit refuses even a small upload.
+    let small = q.small.pending;
+    q.submit(3, job(3, 0, 100));
+    assert_eq!(
+        q.full(3, 100, small, now, deadline, budget),
+        Some(Refusal::Uplink)
+    );
+}
+
+#[test]
+fn open_after_reserve_releases_the_unused_reservation() {
+    let mut q = Queue::default();
+    let mut reserved = job(1, 0, 100_000);
+    reserved.open = Some(Frame::control(RESERVE, 1, &[]));
+    reserved.remaining = 200_000;
+    q.submit(1, reserved);
+    assert_eq!(q.large.pending, 200_000);
+    let open = Frame::control(OPEN, 1, b"abc");
+    let total = open.len() + 100_000;
+    q.activate(1, open, 100_000, stream::empty().boxed())
+        .unwrap();
+    assert_eq!(q.large.pending, total);
+    // An OPEN may not exceed its reservation, counting its own frame.
+    let mut reserved = job(1, 0, 100_000);
+    reserved.id = 2;
+    reserved.open = Some(Frame::control(RESERVE, 2, &[]));
+    reserved.remaining = 200_000;
+    q.submit(1, reserved);
+    let open = Frame::control(OPEN, 2, b"abc");
+    let over = 200_000 - open.len() + 1;
+    assert!(q.activate(1, open, over, stream::empty().boxed()).is_err());
+}
+
+#[test]
+fn controls_for_an_offline_lane_are_dropped() {
+    let mut q = Queue::default();
+    // A disconnected relay's unknown stream still gets a CANCEL queued.
+    q.remove(1, 1, 0, true);
+    assert!(!q.is_empty());
+    q.offline(0);
+    assert!(q.is_empty());
+    assert!(batch(&mut q, [true; 2]).is_empty());
+}
+
+#[test]
+fn a_batch_stops_at_exactly_one_quantum() {
+    let mut q = Queue::default();
+    // OPEN (4 bytes), one BODY with a two-byte length (n + 4) and END (3).
+    let exact = job(1, 0, QUANTUM - 11);
+    assert_eq!(exact.pending(), QUANTUM);
+    q.submit(1, exact);
+    q.submit(2, job(2, 0, 100));
+    assert!(batch(&mut q, [true; 2]).iter().all(|f| f.1 == 1));
+    assert!(batch(&mut q, [true; 2]).iter().all(|f| f.1 == 2));
+}
+
+#[test]
+fn large_uploads_are_owed_a_turn_only_after_their_share_of_a_quantum() {
+    let mut q = Queue::default();
+    q.submit(1, job(1, 0, 200_000));
+    q.submit(2, job(2, 0, 1000));
+    q.submit(3, job(3, 1, 1000));
+    // A batch stays on one lane. Each small batch adds 30 (percent) per
+    // byte to the debt; one thousand-byte batch is far below 30 quanta,
+    // so the small upload on the other lane still goes first.
+    assert!(batch(&mut q, [true; 2]).iter().all(|f| f.1 == 2));
+    assert!(batch(&mut q, [true; 2]).iter().all(|f| f.1 == 3));
+    assert_eq!(batch(&mut q, [true; 2])[0].1, 1);
+}

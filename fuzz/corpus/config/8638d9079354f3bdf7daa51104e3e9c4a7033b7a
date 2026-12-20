@@ -1,0 +1,14 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 805306368 # 7, shared by coth listeners, restarts]
+rate_bytes_per_slisten = "128.0.0.1:7443?"
+wan_nt = 30
+cancel_bytes = 1048576
+cancel_ms = 1000
+
+[compression]
+level = 5
+window_log = 20
+
+# For WAN mTLS remo5306368 ls]
+# ca =

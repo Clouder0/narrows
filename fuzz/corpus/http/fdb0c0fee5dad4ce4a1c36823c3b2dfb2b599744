@@ -1,0 +1,3 @@
+POST /v1/cat/chm
+host: api.example.org
+ro: 0

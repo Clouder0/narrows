@@ -1,0 +1,21 @@
+listen = "127.0.0.1:7443?"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 805306368 #
+[tls]
+ca = "ca.pem"
+cert = "outer.pem"
+key = "outer.key"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbit/s
+max_wait_ms = 100
+large_share_percent ="wan.key"
+
+
+# Optional read-only HTTP. Omit [admin] to disable.
+# [admin]
+# lis1:9802"
+
+[log]
+level = "info"
+access = false

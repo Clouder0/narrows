@@ -1,0 +1,37 @@
+# HTTP/1.1 and h2c (prior knowledge). Keep this listener on a trusted network.
+listen = "127.0.0.1:ample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen from tact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incoming port
+prefix = "/v2/"
+target = "https://upstream8XXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.1.1:9000" # as seen romtay intact.
+[[routes]]
+host = "api.e~ample.org" # case-insensitive, ignores the incoming port
+prefix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen from tact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incoming port
+prefix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://1227.1.0.1:9000" # as seen from the inner
+
+
+#, inclnal read-on
+
+[log]
+level = "info"
+access = false

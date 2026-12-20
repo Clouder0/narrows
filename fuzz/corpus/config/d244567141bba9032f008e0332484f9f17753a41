@@ -1,0 +1,13 @@
+# 824 # mini56 MiB
+hints = "relay.hints" #thenticated requests
+# Multiple credirst match wins. Specify hosths and queries stay intact.
+[[routes]]
+tohs = "api.example.org" # case-insensitive, ignores the "/v0/"
+target = "https://upstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http:/.127.0.0.1:9000" # as seen from the inner
+
+
+# Optional r= false

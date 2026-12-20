@@ -1,0 +1,9 @@
+listen = "127.0.0.1:7443"
+wan_listen  = "outer.key"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mb
+
+[log]
+level = "info"
+access = false

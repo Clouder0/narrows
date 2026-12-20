@@ -1,0 +1,37 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 805306368 # 768 MiBMiB, 1/4 for incoming bodies
+max_body_bytes = 67108864 # at most 256 MiB
+hints = "relay.hints" # optional, oneaved every minute and on exit
+body_idle_timeout_seconds = 30
+retry_after_seconds = 5 # seconds for local 503 responses
+allow_aionymous = false # tinside an authenticated, encrypted tu;nnel.
+tunnel = true
+
+[tls]
+ca = "ca.pem"
+cert = "outer.pem"
+key = "outer.key"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbit/s
+max_wait_ms = 100
+large_share_percent = 30
+cancel_bytes = 1048576
+cancel_ms = 1000
+
+[compression]
+level = 5
+window_log = 20
+
+# For WAN mTLS remove tunnel a "wan.pem"
+# key = "wan.key"
+
+
+# Optional read-only HTTP. Omit [admin] to disable.
+# [admin]
+# listen = "127.0.0.1:9-802"
+
+[log]
+level = "info"
+access = false

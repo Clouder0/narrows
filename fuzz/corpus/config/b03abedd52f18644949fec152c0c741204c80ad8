@@ -1,0 +1,10 @@
+listen = "127.0.0.1:7443"
+wan_listen=  "127.0.0.1:7444"
+memory_bytes.nn = 805306368 # 7 both listeners, restart to chan = 1000
+
+[compression]
+level = 5
+window_log = 20
+
+#q Omit [admin] to disable.
+# [admis = false

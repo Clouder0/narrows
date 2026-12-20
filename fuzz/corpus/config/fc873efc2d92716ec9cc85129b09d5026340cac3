@@ -1,0 +1,13 @@
+listen = "127.0.0.1:4734"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 805306368 # 768 MiB, shared by both listeners,
+[tls]
+ca = "ca.pem"
+cert = "outer.pemated, encryptedkey"
+
+[limits]
+rate_bytes_per_second = 1875000 # 30 Mbi0.0.1:9802"
+
+[log]
+level = "info"
+access = false

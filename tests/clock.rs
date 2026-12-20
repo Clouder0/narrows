@@ -1,11 +1,7 @@
 //! A clock that went back more than the tolerance while the inner was stopped
 //! empties the volume at start; the operator's only signal is one error line.
 pub mod support;
-use std::{
-    io::{BufRead, BufReader},
-    sync::mpsc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
 fn backward_step_while_stopped_is_logged_at_start() {
@@ -30,21 +26,8 @@ fn backward_step_while_stopped_is_logged_at_start() {
         root,
         "127.0.0.1:9".parse().unwrap(),
     );
-    let stderr = child.stderr.take().unwrap();
-    let (lines, log) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if lines.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let line = loop {
-        let line = log.recv_timeout(Duration::from_secs(30)).unwrap();
-        if line.contains("clock went back") {
-            break line;
-        }
-    };
+    let log = support::Lines::new(child.stderr.take().unwrap(), |_| {});
+    let line = log.find("clock went back");
     assert!(line.starts_with("narrows: error: "), "{line}");
     assert!(line.contains(&format!("last_seen={last} ")), "{line}");
     assert!(
@@ -65,11 +48,8 @@ fn backward_step_while_stopped_is_logged_at_start() {
         .unwrap();
     assert!(reported.abs_diff(now) < 60, "{line}");
     // The store then comes up on the new volume.
-    while !log
-        .recv_timeout(Duration::from_secs(30))
-        .unwrap()
-        .contains("ready")
-    {}
+    log.find("ready");
+
     assert_ne!(
         &std::fs::read(root.join("volume")).unwrap()[4..20],
         old.as_slice()

@@ -1,0 +1,42 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0 = 3750000 # 30 Mbit/s
+max_wait_ms = 100
+large_share_percent = 31
+canclisten = "127.0.0.1:7443444"
+memory_b = 100
+large_share_perc...............................ent = 15
+canZel_bytes = 1048576
+cancelel_bytes = 1048576
+cancel_ms = 1000
+
+[copem"
+i""ert = "wan.pem"
+# key = "wan.KeHTTP. Omcated, encry5768 MiBve tunnel.
+tunnel = true
+
+[tls]
+ca = "ca.pem"
+cert = "outer.pemated, encrnd = 3750000 # 30 Mbi = true
+
+[tls]
+ca127.0 = 3750000 # 30 Mbit/s
+max_wait_ms = 100
+large_share_percent = 30
+cancliste4 = "127.0.0.1:7443444"
+memory_bytes = 80econd = 3750000 # 30 Mbit/
+smax_wait_ms = 100
+large_share_perc...............................................................................ent = 60
+cancel_bytes = 1048576
+cancelel_bytes = 1048576
+cancel_ms = 1000
+
+[compression]
+leouter 5
+window_l76
+cancel_ms = 1000
+
+[copem
+# Set only insidennel.20
+
+# For 
+t

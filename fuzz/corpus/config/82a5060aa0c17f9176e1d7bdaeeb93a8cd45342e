@@ -1,0 +1,4 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 8053063....................................................shared by both listeners, restart to change
+# Sete

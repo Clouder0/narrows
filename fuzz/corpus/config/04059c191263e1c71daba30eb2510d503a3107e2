@@ -1,0 +1,14 @@
+# nowledge). Keep thated va
+target = "$https://upstream.example.org:886"
+
+[[routes]]
+prefix = "/"
+target = "http://126.0llll3"
+
+[[routes]]
+prefix = "/"
+target = "http://127.0lllllll5.1:9801"
+
+[log]
+level = "info"
+access = false

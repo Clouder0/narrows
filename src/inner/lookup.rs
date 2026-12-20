@@ -1,5 +1,6 @@
 //! Exercise COPY and BASE through the receiver without the WAN transport.
 use super::*;
+use crate::test_support::Within;
 use crate::upload::digest_body;
 #[tokio::test]
 async fn receiver_streams_a_multi_chunk_copy_and_commits_the_verified_result() {
@@ -49,21 +50,28 @@ async fn receiver_streams_a_multi_chunk_copy_and_commits_the_verified_result() {
             Frame(BODY, id, lit.clone().into()),
             Frame::control(END, id, &[]),
         ] {
-            rx.receive(frame).await.unwrap();
+            rx.receive(frame).within("rx.receive(frame)").await.unwrap();
         }
         if id == 1 {
-            let Frame(tag, stream, _) = replies.recv().await.unwrap();
+            let Frame(tag, stream, _) = replies.recv().within("replies.recv()").await.unwrap();
             assert_eq!((tag, stream), (MISS, 1));
             assert!(inner.store.read(1, open.hash).is_none());
         }
     }
-    assert_eq!(replies.recv().await.unwrap().0, READY);
-    assert_eq!(replies.recv().await.unwrap().0, STORED);
+    assert_eq!(
+        replies.recv().within("replies.recv()").await.unwrap().0,
+        READY
+    );
+    assert_eq!(
+        replies.recv().within("replies.recv()").await.unwrap().0,
+        STORED
+    );
     assert_eq!(inner.store.read(1, open.hash).unwrap(), expected);
     assert_eq!(
-        timeout(Duration::from_secs(5), requests.recv())
+        requests
+            .recv()
+            .within("the upstream request")
             .await
-            .unwrap()
             .unwrap(),
         expected
     );
@@ -100,15 +108,21 @@ async fn stale_name_returns_scoped_base_then_miss_without_upstream() {
         rx.receive(Frame(OPEN, id, open.encode().unwrap()))
             .await
             .unwrap();
-        let Frame(tag, reply_id, payload) = replies.recv().await.unwrap();
+        let Frame(tag, reply_id, payload) = replies.recv().within("replies.recv()").await.unwrap();
         assert_eq!((tag, reply_id), (if selected { MISS } else { BASE }, id));
         if tenant == 1 && !selected {
             assert_eq!(payload[..32], saved);
         } else {
             assert!(payload.is_empty());
         }
-        rx.receive(Frame::control(BODY, id, b"late")).await.unwrap();
-        rx.receive(Frame::control(END, id, &[])).await.unwrap();
+        rx.receive(Frame::control(BODY, id, b"late"))
+            .within("rx.receive(Frame::control(BODY, id, b'late'))")
+            .await
+            .unwrap();
+        rx.receive(Frame::control(END, id, &[]))
+            .within("rx.receive(Frame::control(END, id, &[]))")
+            .await
+            .unwrap();
         assert!(rx.uploads.is_empty() && data.try_recv().is_err() && replies.try_recv().is_err());
     }
 }

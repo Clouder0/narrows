@@ -20,11 +20,38 @@ fn examples_and_limits() {
         .replace("outer.pem", cert.to_str().unwrap())
         .replace("outer.key", key.to_str().unwrap());
     outer::parse(&example).unwrap();
+    // WAN mTLS instead of the tunnel loads the [wan_tls] identity.
+    let wan_tls = format!(
+        "{}\n[wan_tls]\nca='{cert}'\ncert='{cert}'\nkey='{key}'\n",
+        example.replace("tunnel = true", "tunnel = false"),
+        cert = cert.display(),
+        key = key.display()
+    );
+    outer::parse(&wan_tls).unwrap();
+
     assert!(outer::parse(&example.replace("805306368", "268435455")).is_err());
     assert!(outer::parse(&example.replace("3750000", "0")).is_err());
     assert!(outer::parse(&example.replace("cancel_ms", "cancel_seconds")).is_err());
 
     inner::parse(INNER).unwrap();
+    // WAN mTLS for the inner needs the outer's certificate name, and only then.
+    let identity = format!(
+        "\n[wan_tls]\nca='{cert}'\ncert='{cert}'\nkey='{key}'\n",
+        cert = cert.display(),
+        key = key.display()
+    );
+    let named = "tunnel = false\nserver_name = \"127.0.0.1\"";
+    for (tunnel, wan_tls, ok) in [
+        (named, true, true),
+        ("tunnel = false", true, false),
+        ("tunnel = true\nserver_name = \"127.0.0.1\"", false, false),
+    ] {
+        let mut text = INNER.replace("tunnel = true", tunnel);
+        if wan_tls {
+            text.push_str(&identity);
+        }
+        assert_eq!(inner::parse(&text).is_ok(), ok, "{tunnel} {wan_tls}");
+    }
     inner::parse(&INNER.replace("memory_bytes = 557842432", "")).unwrap();
     for (key, invalid) in [
         ("557842432", "38797311"),

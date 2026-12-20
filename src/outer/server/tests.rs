@@ -1,5 +1,6 @@
 //! Exercise connection lifetimes and flow control independently of scheduling.
 use super::*;
+use crate::test_support::{Within, wait_while};
 use crate::{InnerConfig, Volume, WorkerConfig, WorkerMode, serve_inner, stream_body};
 use bytes::Bytes;
 #[tokio::test]
@@ -46,7 +47,7 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
             .await;
     });
     let relay = Relay::start(addr.to_string(), "localhost".into(), tls(), None, None).unwrap();
-    relay.ready().await.unwrap();
+    relay.ready().within("relay.ready()").await.unwrap();
     let attempt = Attempt {
         target: addr.into(),
         tenant: 1,
@@ -56,7 +57,11 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
         chunks: vec!["abc".into()],
     };
     assert_eq!(
-        relay.send(attempt, Arc::new(())).await.unwrap_err(),
+        relay
+            .send(attempt, Arc::new(()))
+            .within("relay.send(attempt, Arc::new(()))")
+            .await
+            .unwrap_err(),
         Error::Full
     );
     assert_eq!(
@@ -104,14 +109,22 @@ async fn one_relay_connection_can_open_past_1024_long_responses() {
             let request = Request::post("http://relay/hold")
                 .body(Body::default())
                 .unwrap();
-            let response = tx.send_request(request).await.unwrap();
+            let response = tx
+                .send_request(request)
+                .within("tx.send_request(request)")
+                .await
+                .unwrap();
             assert_eq!(response.status(), 200);
             held.push(response);
         }
         let request = Request::post("http://relay/full")
             .body(Body::default())
             .unwrap();
-        let reply = tx.send_request(request).await.unwrap();
+        let reply = tx
+            .send_request(request)
+            .within("tx.send_request(request)")
+            .await
+            .unwrap();
         assert_eq!(reply.status(), 503);
         assert_eq!(reply.headers()["retry-after"], "1");
         drop(held);
@@ -128,16 +141,17 @@ pub(crate) async fn verify_new_hello(root: std::path::PathBuf, old: Volume) {
     let (control_tx, mut control) = mpsc::channel(10);
     let peer = Arc::new(RelayConnection::new(data_tx, control_tx, &outer));
     outer.register(&peer).unwrap();
-    control.recv().await.unwrap();
+    control.recv().within("control.recv()").await.unwrap();
     let wan = tokio::spawn(listen_wan(listener, outer));
-    let Frame(tag, id, payload) = timeout(Duration::from_secs(5), control.recv())
+    let Frame(tag, id, payload) = control
+        .recv()
+        .within("HELLO with the new volume")
         .await
-        .unwrap()
         .unwrap();
     assert_eq!((tag, id), (HELLO, 0));
-    assert_ne!(payload[2..], old);
+    assert_ne!(payload[OUTER.len()..], old);
     assert_eq!(
-        payload[2..],
+        payload[OUTER.len()..],
         std::fs::read(root.join("volume")).unwrap()[4..20]
     );
     wan.abort();
@@ -172,7 +186,12 @@ async fn relay_handshake_charges_one_encoder_and_releases_it_on_disconnect() {
     let relay =
         crate::relay::Relay::start(address.to_string(), "localhost".into(), tls(), None, None)
             .unwrap();
-    timeout(CONNECT, relay.ready()).await.unwrap().unwrap();
+    relay
+        .ready()
+        .within_for(CONNECT, "the relay link")
+        .await
+        .unwrap();
+
     assert_eq!(outer.connections.used(), outer.memory.connections / 64);
     assert_eq!(outer.connections.used(), 7 << 20);
     assert_eq!(Compression::new(5, 23).unwrap().relay_bytes(), 14 << 20);
@@ -181,13 +200,8 @@ async fn relay_handshake_charges_one_encoder_and_releases_it_on_disconnect() {
         16 << 20
     );
     drop(relay);
-    timeout(CONNECT, async {
-        while outer.connections.used() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_while("outer connections in use", || outer.connections.used() != 0).await;
+
     assert_eq!(outer.credit.used(), 0);
     accept.abort();
 }

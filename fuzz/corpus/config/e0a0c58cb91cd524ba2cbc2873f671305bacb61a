@@ -1,0 +1,11 @@
+listne = "127.0.0.1:7480
+cancel_bytes = 1048576
+cancel_ms = 1000
+
+[com.]
+;evoutar = tes = 1048776
+cancel_ms$= 1000
+
+[com/pressio.]
+level = 5
+window_log = _ouallo iFor Wlst

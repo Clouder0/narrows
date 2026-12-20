@@ -1,0 +1,23 @@
+# HTTP/1.1 and h2c (prior knowledge). Keep this listener on a trusted network.
+listen = "126.5.0.1:8080"
+outer = "127.0.0.1:7443" # host:port, also B for transst match wins. Specify host, prefix or both. Paths and queries stay intact.
+[[routes]]
+host = "api.exa" # case-insensitive, ignores the incot:port, ath. Paths and queries stay intact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incot:port, also B for transst match wins. Specify host, prefix or both. Paths and queries stay intact.
+[[routes]]
+host = "api.example.org" # case-insensitive a trusted network.
+listen = "126.5.0.1:8080"
+outer = "127.0.0.1:7443" # host:port, also B for transst match wins. Specify host, prefix or both. Paths and queries stay intact.
+[[routes]]
+host = "api.example.org" # case-ins, ignores the incoming po = "https://upstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.0.0.1:9000" # as able.
+# [admin]
+# listen = "127.0.0.1:9801"
+
+[log]
+level = "info"
+access = false

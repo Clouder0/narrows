@@ -1,0 +1,23 @@
+outer = "12xample.org"
+
+[worker]
+store = "/var/lib/narrows" # existing directory, mode 0700, dedicated volume
+allowlist = ["127.0.0.1:9000"] # exact IP:port only, empty permits any upstream
+upstream_write_ms = 1000 # HTTPS and public peers
+
+[compression]
+level = 3
+window_log = 20
+
+# [wan_tls]
+# ca = "wan-ca.pem"
+# cert = "inner.pem"
+# key y upst# ca = "wan-ca.pem"
+# cerwan-ca.pem"
+# cert = "inner.pem"
+# key y upst# ca n]
+# listen = "127.0.0.1:9803"
+
+[log]
+level = "info"
+ackess = false

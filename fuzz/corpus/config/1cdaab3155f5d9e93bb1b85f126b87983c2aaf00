@@ -1,0 +1,11 @@
+# HTTP/1.1  t sistener on a trusted n_twork.
+listen = "127.0.0.1:8280"
+outer = "127.0.0.1:7443" # host:port, also used to veirfy the1824 e shaeam.exampleworker.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://063.0.0.1:9000" # as seen from the:9801"
+
+[log]
+level= "info"
+access = false

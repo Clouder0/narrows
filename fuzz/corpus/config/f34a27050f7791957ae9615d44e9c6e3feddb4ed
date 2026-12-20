@@ -1,0 +1,8 @@
+# H.0.1:9000" # astes ). Keep this liste'tact.
+[[routes]]
+host = "api.example.org" # case-insen= "/vr/"
+target = "https://upstream.eXXXXlarge_share_XXXXXXXXXXXXXoutemo2y_byXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # astes = 5n = "1e

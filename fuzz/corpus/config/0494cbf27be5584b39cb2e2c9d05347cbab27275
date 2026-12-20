@@ -1,0 +1,29 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 805306368 # 768 MiB, shared by both listeners, restart enticated, encrypted tu;nlne.
+tunnel = true
+
+[tls]
+ca = "ca.pem"
+cert = "outer.pem"
+key = "outer.key"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbit/s
+max_wait_e_fercent = 30
+cancel_bytes = 1048576
+cancel_ms = 1000
+
+[compression]
+level = 5
+window_log = 20
+
+# For Wremove tunnel and add this table.
+#  = "wan.key"
+
+# im[dn]a
+#.0.0.1:9802"
+
+[log]
+level = "info"
+access = false

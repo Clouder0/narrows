@@ -123,3 +123,50 @@ fn reject_invalid_columns_before_emitting_any_delta() {
         assert!(Unpack::default().next(&mut frames).is_err());
     }
 }
+
+#[test]
+fn controls_split_runs_and_long_values_stay_events() {
+    let mut pack = Pack::default();
+    let close = || Frame::control(CLOSE, 1, &[OK]);
+    let mut wire = vec![];
+    let mut frames = [delta(2, 0, b"b"), close(), delta(1, 0, b"a")];
+    pack.write(&mut frames, &mut wire).unwrap();
+    // Sorting by stream never moves a delta across the control frame.
+    let expected = [
+        &[DELTAS, 1, 3, 2, 1, b'b'][..],
+        &close().bytes(),
+        &[DELTAS, 1, 3, 1, 1, b'a'],
+    ];
+    assert_eq!(wire, expected.concat());
+    for (len, packed) in [(127, true), (128, false)] {
+        let event = || delta(3 + len as u64, 0, &vec![7; len]);
+        let mut wire = vec![];
+        pack.write(&mut [event()], &mut wire).unwrap();
+        assert_eq!(wire[0] == DELTAS, packed, "{len}");
+        assert_eq!(wire == event().bytes(), !packed, "{len}");
+    }
+}
+
+#[test]
+fn delta_sequences_stop_at_the_maximum_and_tails_at_their_credit() {
+    let mut frames = Frames::default();
+    frames.push(&delta(5, u64::MAX - 1, b"x").bytes());
+    frames.push(&[DELTAS, 1, 3, 5, 1, b'y']);
+    let mut unpack = Unpack::default();
+    assert_eq!(unpack.next(&mut frames).unwrap().unwrap().0.1, 5);
+    assert!(unpack.next(&mut frames).is_err());
+    // Three same-stream deltas: the first plus a tail of at most `limit`.
+    let run = [DELTAS, 3, 9, 1, 0, 0, 1, 1, 1, b'a', b'b', b'c'];
+    let tail = |limit| {
+        let mut frames = Frames::default();
+        frames.push(&run);
+        let mut unpack = Unpack::default();
+        unpack.next(&mut frames).unwrap().unwrap();
+        let tail = unpack.following(1, limit, 0).unwrap();
+        (tail.iter().len(), tail.credit)
+    };
+    let (n, both) = tail(usize::MAX);
+    assert_eq!(n, 2);
+    assert_eq!(tail(both / 2), (1, both / 2));
+    assert_eq!(tail(both / 2 + 1), (2, both));
+}

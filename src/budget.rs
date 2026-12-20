@@ -172,7 +172,7 @@ impl InnerMemory {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 impl Default for InnerMemory {
     fn default() -> Self {
         Self::new(Self::DEFAULT).unwrap()

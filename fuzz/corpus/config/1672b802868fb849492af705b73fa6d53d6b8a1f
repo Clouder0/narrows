@@ -1,0 +1,15 @@
+listen = "1306368 # GGGed tuter.key"
+
+[limits]
+rate_bytes_per_second = 3750001 # 30 Mbit/s
+max_wfit_ms = 100
+large_share_percent = 30
+cancel_bytes = 6258856
+cancel_ms = 1000
+
+[compression]
+level = 5
+window_log = 20
+
+# For WAN mTL- remove tunnel and add thwCn_tls]
+# ca = "wan-ca.pe = false

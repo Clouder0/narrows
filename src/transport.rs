@@ -244,16 +244,27 @@ pub async fn hello(
     hello_fields(&frame, role, volume)
 }
 
-// Check version, role and length. Return the volume, if any.
+const MISMATCH: &str =
+    "peer speaks a different narrows wire format; run the same version on relay, outer and inner";
+
+// Check the format fingerprint before anything else, so a peer of another
+
+// version gets one clear refusal. Return the volume, if any.
 pub(crate) fn hello_fields(frame: &Frame, role: &[u8], volume: bool) -> io::Result<Bytes> {
+    ensure(frame.0 == HELLO && frame.1 == 0, "expected HELLO first")?;
+    if !frame.2.starts_with(&FORMAT) {
+        // Every hop logs this refusal; the caller only sees a failed link.
+        narrows_log!(Error, "HELLO refused: {MISMATCH}");
+        return Err(invalid(MISMATCH));
+    }
+    // The fingerprint is checked once, above; the rest is role and volume.
+    let fields = frame.2.slice(FORMAT.len()..);
+    let role = &role[FORMAT.len()..];
     ensure(
-        frame.0 == HELLO
-            && frame.1 == 0
-            && frame.2.starts_with(role)
-            && frame.2.len() == if volume { 18 } else { 2 },
-        "invalid HELLO tag, stream, version, role or length",
+        fields.starts_with(role) && fields.len() == role.len() + if volume { 16 } else { 0 },
+        "invalid HELLO role or length",
     )?;
-    Ok(frame.2.slice(2..))
+    Ok(fields.slice(role.len()..))
 }
 
 pub(crate) struct Downstream {

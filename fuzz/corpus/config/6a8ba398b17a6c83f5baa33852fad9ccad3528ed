@@ -1,0 +1,40 @@
+# HTTP/1.1 and h2c xample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen romtay intact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incoming port
+prefix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen from tacs and queries sam.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen romtay intact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incoming port
+prefix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen from tact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incoming port
+prefix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen from the inner
+
+
+#, inclnal read-on
+
+[log]
+level = "info"
+access = false

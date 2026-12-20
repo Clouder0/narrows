@@ -1,0 +1,5 @@
+mory_bytes = 457842432 #00 # HTTPS a
+
+[compression]
+level = 3
+window_log =805805306368 # 76 "w = falmTL

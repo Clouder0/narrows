@@ -51,6 +51,10 @@ fn same_frame_edit_two_rewrites_two_moves_and_downtime_purge() {
     store.checkpoint().unwrap();
     let second = store.access((1, y.hash)).unwrap().unwrap();
     assert_ne!(second.spans[0].addr.file, first_move.spans[0].addr.file);
+    // The checkpoint unlinked the first move's file but keeps the bucket
+    // the second move went to.
+    let buckets = store.log.lock().unwrap().groups_for_test();
+    assert!(buckets.values().any(|&id| id == second.spans[0].addr.file));
     assert_eq!(store.read(1, y.hash).unwrap(), bytes[..90000]);
     expect(&store, &o, &bytes);
     assert!(!contains_x(&dir.0, x));
@@ -80,13 +84,29 @@ fn watermark_uses_expiry_not_creation_or_file_number() {
     let second = store.access((2, two.hash)).unwrap().unwrap().spans[0]
         .addr
         .file;
+    assert!(!store.full());
     let mut log = store.log.lock().unwrap();
     assert!(first > second && log.segments[&first].expires < log.segments[&second].expires);
     log.capacity = log.segments.len();
+    let (head, groups) = (log.head_for_test(), log.groups_for_test());
+    assert!(head.is_some_and(|h| h != first));
     drop(log);
+    assert!(store.full());
+    let kept = store.access((2, two.hash)).unwrap().unwrap().spans[0].addr;
     store.checkpoint().unwrap();
+    // Only entries in the retired file move.
+    assert_eq!(
+        store.access((2, two.hash)).unwrap().unwrap().spans[0].addr,
+        kept
+    );
     let log = store.log.lock().unwrap();
     assert!(!log.segments.contains_key(&first));
+    // Unlinking a file keeps the head and every bucket of the others.
+    assert_eq!(log.head_for_test(), head);
+    for (exp, id) in groups.iter().filter(|(_, id)| **id != first) {
+        assert_eq!(log.groups_for_test().get(exp), Some(id));
+    }
+    assert!(log.groups_for_test().values().all(|id| *id != first));
     assert!(log.segments.contains_key(&second) && log.segments.len() < log.capacity);
     drop(log);
     assert!(store.read(1, one.hash).is_none());
@@ -136,8 +156,10 @@ fn reversed_time_invalidates_live_and_offline_volumes() {
     at(&store, 95);
     store.clock().unwrap();
     assert_eq!(store.read(1, o.hash).unwrap(), b"expired");
+    assert!(!store.invalidated());
     at(&store, 94);
     assert!(store.clock().is_err());
+    assert!(store.invalidated());
     assert!(fs::read_dir(&dir.0).unwrap().next().is_none());
     let fresh = simulated(&dir.0, 94);
     assert_ne!(fresh.volume, id);
@@ -179,6 +201,16 @@ fn torn_group_does_not_gain_new_meaning_after_two_restarts() {
             .file,
         addr.file
     );
+    // The torn bucket is sealed on disk and never appended to again.
+    let log = store.log.lock().unwrap();
+    let name = log.path_for_test(addr.file).file_name().unwrap();
+    assert!(
+        name.to_str()
+            .unwrap()
+            .starts_with(&format!("{:04}-s", addr.file))
+    );
+    assert!(log.groups_for_test().values().all(|&id| id != addr.file));
+    drop(log);
     drop(store);
     for name in ["index.0", "index.1"] {
         fs::remove_file(dir.0.join(name)).unwrap();
@@ -186,6 +218,25 @@ fn torn_group_does_not_gain_new_meaning_after_two_restarts() {
     let store = simulated(&dir.0, 3900);
     store.recover().unwrap();
     assert_eq!(store.read(1, o.hash).unwrap(), b"abc");
+    let log = store.log.lock().unwrap();
+    assert!(log.groups_for_test().values().all(|&id| id != addr.file));
+}
+
+#[test]
+fn a_restart_keeps_appending_to_the_head_only_with_more_than_retention_left() {
+    // A head opened at 0 expires at 3900: at 100 it has more than an hour
+    // left, at 300 exactly an hour.
+    for (restart, reused) in [(100, true), (300, false)] {
+        let dir = Temp::create();
+        let store = simulated(&dir.0, 0);
+        save(&store, 1, b"head");
+        let head = store.log.lock().unwrap().head_for_test();
+        drop(store);
+        let store = simulated(&dir.0, restart);
+        store.recover().unwrap();
+        let after = store.log.lock().unwrap().head_for_test();
+        assert_eq!(after == head, reused, "{restart}");
+    }
 }
 
 #[test]
@@ -313,4 +364,112 @@ fn in_flight_requests_cannot_starve_expiry() {
     at(&store, SEGMENT_LIFETIME_SECS);
     store.checkpoint().unwrap();
     assert!(!contains_x(&dir.0, &marker));
+}
+
+#[test]
+fn a_full_head_expires_one_retention_after_it_rotates() {
+    let dir = Temp::create();
+    let store = simulated(&dir.0, 0);
+    let mut bytes = vec![0; 2_400_000];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    let (first, second) = bytes.split_at(1_200_000);
+    save(&store, 1, first);
+    let head = store.log.lock().unwrap().head_for_test().unwrap();
+    // The next upload does not fit the 2 MiB head: it rotates at 100 s.
+    at(&store, 100);
+    save(&store, 1, second);
+    let log = store.log.lock().unwrap();
+    assert_ne!(log.head_for_test(), Some(head));
+    let expires = EPOCH + 100 + crate::RETENTION_SECS;
+    assert_eq!(log.segments[&head].expires, expires);
+    assert_eq!(
+        log.path_for_test(head)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("{head:04}-h{expires}.log")
+    );
+}
+
+#[test]
+fn a_range_shared_by_moved_versions_is_written_once_after_other_ranges() {
+    let dir = Temp::create();
+    let store = simulated(&dir.0, 0);
+    let common = vec![b'C'; 4096];
+    let base = save(&store, 1, &common);
+    let b = child(&store, &base, &[b'B'; 300], false);
+    let a = child(&store, &base, &[b'A'; 300], false);
+    // A moves first (newest use) and moves two ranges; B shares the first.
+    at(&store, 900);
+    store.read(1, b.hash).unwrap();
+    at(&store, 3500);
+    store.read(1, a.hash).unwrap();
+    at(&store, 3900);
+    store.checkpoint().unwrap();
+    let log = store.log.lock().unwrap();
+    let version = |o: &Open| {
+        let addr = log.index.entries[&(1, o.hash)].addr;
+        Version::decode(&reader::load(&log.file(addr).unwrap(), addr, VERSION).unwrap()).unwrap()
+    };
+    let (first, second) = (version(&a), version(&b));
+    assert!(first.moved.is_some() && second.moved.is_some());
+    assert_eq!(first.spans[0].addr, second.spans[0].addr);
+    assert_ne!(first.spans[1].addr, second.spans[1].addr);
+}
+
+#[test]
+fn recovery_ignores_a_checkpoint_of_another_volume() {
+    let (mine, theirs) = (Temp::create(), Temp::create());
+    let other = simulated(&theirs.0, 0);
+    let foreign = save(&other, 2, b"foreign entry");
+    // A later sequence than ours, in both slots.
+    for _ in 0..4 {
+        other.checkpoint().unwrap();
+    }
+    drop(other);
+    let store = simulated(&mine.0, 0);
+    let own = save(&store, 1, b"own entry");
+    store.checkpoint().unwrap();
+    drop(store);
+    let mut copied = 0;
+    for entry in fs::read_dir(&theirs.0).unwrap() {
+        let name = entry.unwrap().file_name();
+        let target = mine.0.join(&name);
+        if name.to_str().unwrap().starts_with("index.") && !target.exists() {
+            fs::copy(theirs.0.join(&name), target).unwrap();
+            copied += 1;
+        }
+    }
+    assert_eq!(copied, 1);
+    let store = simulated(&mine.0, 0);
+    store.recover().unwrap();
+    assert_eq!(store.read(1, own.hash).unwrap(), b"own entry");
+    assert!(store.access((2, foreign.hash)).unwrap().is_none());
+}
+
+#[test]
+fn a_journal_cut_below_its_checkpoint_replays_only_whole_records() {
+    let dir = Temp::create();
+    let store = simulated(&dir.0, 0);
+    let a = save(&store, 1, b"kept entry");
+    let (head, cut) = {
+        let log = store.log.lock().unwrap();
+        let head = log.head_for_test().unwrap();
+        (head, log.ends[&head])
+    };
+    let b = save(&store, 1, b"lost entry");
+    store.checkpoint().unwrap();
+    let path = store.log.lock().unwrap().path_for_test(head).to_owned();
+    drop(store);
+    // Lose B and half of the next frame header: the checkpoint now points
+    // past the end of the file and the tail ends inside a header.
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(cut as u64 + HEADER as u64 / 2).unwrap();
+    drop(file);
+    let store = simulated(&dir.0, 0);
+    store.recover().unwrap();
+    assert_eq!(store.read(1, a.hash).unwrap(), b"kept entry");
+    assert!(store.access((1, b.hash)).unwrap().is_none());
+    assert_eq!(store.read_errors.load(Relaxed), 0);
 }

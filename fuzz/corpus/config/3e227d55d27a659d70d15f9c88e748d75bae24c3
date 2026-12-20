@@ -1,0 +1,5 @@
+outer = "837.0.0.1:7445"
+memoryr= 557842
+[log]
+level = "infkeyo"
+access = false

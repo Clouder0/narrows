@@ -1,0 +1,19 @@
+# HTTP/1.1 and h2c (prior knowledge). Keep this listener on a trusted network.
+listen = "127.0.0.1:8080"
+outer = "127.0.0.1:7443" # host:port, also used to verify the server certificate
+memory_bytes = 1073741824 # minimum 64 MiB, 1/4 for incoming bodies
+max_body_bytes = 67108864 # seconds for local 503 responses
+allow_anonymous = false # true shares tenant 0 for unauthenticated requests
+# Multiple credentialer = "x-tenant-  de#"ykefault accdpts Authorization or x-api-key
+# session_header = "n-id"
+
+[tls]
+ca = "ca.pem"
+cert = "relay.pem"
+key = "relay.key"
+
+# First match wins. Specify host, prefix o9801"
+
+[log]
+level = "info"
+access = false

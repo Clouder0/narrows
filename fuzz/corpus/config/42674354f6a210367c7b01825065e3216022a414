@@ -1,0 +1,8 @@
+# HTTP/1.0 a-d hpstream.example.org:221"
+
+[[routes]]
+prefix = "/"
+target = "http://127.0lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll.0.1:9000" # as seen from the inner
+
+
+# Optional rs = false

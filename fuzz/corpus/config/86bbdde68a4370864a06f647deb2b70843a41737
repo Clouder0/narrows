@@ -1,0 +1,7 @@
+# HTTP/1.1 and h2c (prior knowle stay intact.
+[[routes]]
+host = "api.example.org" # efix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefiss = false

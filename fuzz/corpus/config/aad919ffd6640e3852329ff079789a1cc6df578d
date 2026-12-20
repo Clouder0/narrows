@@ -1,0 +1,7 @@
+# HTTP/1.ery
+body_idle_timeout_secon_s = 29
+retrr_secn = "127."
+
+[log]
+level = "info"
+access = false

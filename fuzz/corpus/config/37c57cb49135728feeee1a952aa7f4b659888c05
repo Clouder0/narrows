@@ -1,0 +1,7 @@
+#ed network.
+listen = "254.0.0.1:8080"
+ou = "127.0llllllllllllllllllllllllllfro801"
+
+[log]
+level = "warn"
+access = false

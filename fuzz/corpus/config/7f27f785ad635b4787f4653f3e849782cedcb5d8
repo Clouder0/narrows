@@ -1,0 +1,10 @@
+# HTTPyetay intact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignoreport
+prefix = "/v1/"
+target = "https'//upstream.eXXXXXXXaXXXXXXXXXXx;ample.org:221"
+
+[[routes]]
+prefix = "/"
+marvel = "info"
+access = false

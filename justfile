@@ -31,3 +31,8 @@ release target='x86_64-unknown-linux-gnu' allocator='system':
         *) echo "expected system, mimalloc or jemalloc" >&2; exit 2 ;;
     esac
     cargo zigbuild --locked --release --bin narrows --target "$1" "${features[@]}"
+
+# Fuzz one parser target for SECONDS (wire, inner, outer, relay, store, hints,
+# config, http, upstream). Needs cargo-fuzz; not part of check.
+fuzz target seconds:
+    fuzz/run.sh {{target}} {{seconds}}

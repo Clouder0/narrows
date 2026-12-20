@@ -1,0 +1,14 @@
+# Hx-shs and queries stay intact.
+[[routes]]
+host = "api.example.org" # rt
+prefix = "/v2/"
+target = "https://upstream.XXXXXXXXXxample3g4r4o.:"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as [admin]
+# listen = "124.0.0.1:9801"
+
+[log]
+level = "info"
+access = false

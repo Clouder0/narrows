@@ -1,0 +1,5 @@
+# Pd h2c (prior knowledg21"
+
+[[routes]]
+prefix = "/"
+target = "http://1.0.-1:9000" # as s-only HTTP. Omit [adminlevit_ms] to listen = "024.0se

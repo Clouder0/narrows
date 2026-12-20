@@ -1,0 +1,6 @@
+POST /v1/chat/ori
+x-api-key: b
+------------------x-tenant-key: t
+x-sb--------------x-tenant-key: tho-key: b
+------------------x-tenant-key: t
+x-sb------s 1

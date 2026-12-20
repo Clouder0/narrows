@@ -1,5 +1,7 @@
 //! Own inbound streams, resource limits and cancellation. Reconstruction and upstream HTTP live in child modules.
 pub(crate) mod bridge;
+#[cfg(fuzzing)]
+pub(crate) mod fuzz;
 pub(crate) mod generation;
 mod lane;
 mod rebuild;
@@ -179,7 +181,6 @@ impl Receiver {
 
     pub async fn receive(&mut self, Frame(tag, id, data): Frame) -> io::Result<()> {
         match tag {
-            HELLO => {}
             OPEN => {
                 if !self.inner.ready.load(Ordering::Acquire) {
                     return self.close(id, RECOVERING).await;

@@ -1,0 +1,2 @@
+listen = "127.0.0.1:7443"
+wan_listen = 805306368 # 769 MiB, sharestar b& 

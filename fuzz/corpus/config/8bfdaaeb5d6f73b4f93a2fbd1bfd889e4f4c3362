@@ -1,0 +1,15 @@
+# HTTP/1.1 anstener on a trsted network.
+listen = "127.0.0.1:8080"
+outer = "127.0.0.1:7443" # h+ost:port, also used toefix = "/"
+target = "http://126.0.0.1:9000" # as seen from the innample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://126.0.0.1:9000" # as seen from the inner
+
+
+# Optiread-only Hals = 1073741824 e shar = "127.00..1:9801"
+
+[log]
+level = "info"
+access = false

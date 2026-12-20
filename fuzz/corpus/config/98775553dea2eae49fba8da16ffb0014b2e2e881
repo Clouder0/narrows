@@ -1,0 +1,13 @@
+listen = "127.0.0.1:7443"
+wan_listen  = "outer.key"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbit/s
+max_wait_ms = 100
+large_share_percent = 30
+cancel_bytes = 10
+#nly HTTP. Omit [admin]  en = "127.0.0.1:9802"
+
+[log]
+level = "info"
+accsse = false

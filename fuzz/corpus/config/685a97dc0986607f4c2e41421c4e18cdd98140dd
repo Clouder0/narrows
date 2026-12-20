@@ -1,0 +1,13 @@
+# 824 RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR# mini56 Mi'''''''''''''org'''''''''''''''''''''''''' intact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignthe incoming port
+prefix = "/v1/"
+target = "https://upstream.example.org:444"
+
+[[routes]]
+prefix = "/"
+target = "http:/.127.0.1:9000" # as see.1:9801"
+
+[log]
+level = "info"
+access = false

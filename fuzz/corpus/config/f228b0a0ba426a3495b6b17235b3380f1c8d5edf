@@ -1,0 +1,6 @@
+listen = 127 = 127.0.stream
+upstream_wrr.example.oite_ms =00 1 0# HTTPS ind ream
+upstream_wrr.example.oite_ms =00 1 0# HTTPS s]
+# ca =.!.stream
+upstream_wrr.example.oite_ms =00 1 0# HTTPS ind am
+upstream_wrr.example.oite_ms =00 .

@@ -1,0 +1,3 @@
+# Ht
+body_idle_timeout_seconds = 30
+retry_qfter_seconds = 5 # = false

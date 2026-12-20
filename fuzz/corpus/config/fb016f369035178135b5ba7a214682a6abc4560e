@@ -1,0 +1,10 @@
+# HTTP/1.1 and h2c (prior knowle stay intact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incoming port
+prefix = "/v2/"
+target = "https:/up/stream.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://12fo"
+ss =false

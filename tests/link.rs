@@ -4,6 +4,7 @@ use bytes::Bytes;
 use http::Response;
 use http_body_util::BodyExt;
 use narrows::{relay, serve_inner, serve_outer};
+use support::Within;
 use support::server::{bytes, full, serve, stream};
 use tokio::net::TcpStream;
 
@@ -91,7 +92,7 @@ async fn roundtrip(mtls: bool) {
         let proxy = listener().await;
         let endpoint = proxy.local_addr().unwrap();
         let relay = || async {
-            let (mut front, _) = proxy.accept().await.unwrap();
+            let (mut front, _) = proxy.accept().within("proxy.accept()").await.unwrap();
             let mut back = TcpStream::connect(address).await.unwrap();
             let mut first = [0u8; 1];
             let sender = if mtls { &front } else { &back };
@@ -129,7 +130,7 @@ async fn roundtrip(mtls: bool) {
         let other = relay().await;
         let client =
             relay::Relay::start(addr.to_string(), "localhost".into(), tls(), None, None).unwrap();
-        client.ready().await.unwrap();
+        client.ready().within("client.ready()").await.unwrap();
         let send = |tenant, path: &str, data: Bytes| {
             let mut headers = http::HeaderMap::new();
             headers.insert("x-narrows-tenant", "spoof".parse().unwrap());
@@ -147,26 +148,36 @@ async fn roundtrip(mtls: bool) {
             client.send(attempt, std::sync::Arc::new(()))
         };
         for id in [12, 13] {
-            loop {
-                if let Ok(r) = send(id, "probe", "p".into()).await {
-                    assert_eq!(bytes(r).await, "p");
-                    rx.recv().await.unwrap();
-                    break;
+            async {
+                loop {
+                    if let Ok(r) = send(id, "probe", "p".into()).await {
+                        assert_eq!(bytes(r).await, "p");
+                        rx.recv().await.unwrap();
+                        break;
+                    }
+                    tokio::task::yield_now().await;
                 }
-                tokio::task::yield_now().await;
             }
+            .within("a probe through both lanes")
+            .await;
         }
         let mut data = vec![0; 400_003];
         blake3::Hasher::new().finalize_xof().fill(&mut data);
         let data = Bytes::from(data);
-        let r = send(12, "echo?exact=yes", data.clone()).await.unwrap();
+        let r = send(12, "echo?exact=yes", data.clone())
+            .within("send(12, 'echo?exact=yes', data.clone())")
+            .await
+            .unwrap();
         assert_eq!(r.status(), 200);
         assert_eq!(bytes(r).await, data);
         assert_eq!(
-            rx.recv().await.unwrap(),
+            rx.recv().within("rx.recv()").await.unwrap(),
             ("/echo?exact=yes".into(), data.clone())
         );
-        let r = send(12, "echo", data.clone()).await.unwrap();
+        let r = send(12, "echo", data.clone())
+            .within("send(12, 'echo', data.clone())")
+            .await
+            .unwrap();
         assert_eq!(bytes(r).await, data);
         assert_eq!(
             client
@@ -184,7 +195,9 @@ async fn roundtrip(mtls: bool) {
         );
         // A 1% floor admits the earlier 400 KB but cannot finish 5 MB.
         // This would shrink to a few KB if zstd ran before admission.
-        let refused = send(17, "rejected", vec![b'x'; 5_000_000].into()).await;
+        let refused = send(17, "rejected", vec![b'x'; 5_000_000].into())
+            .within("send(17, 'rejected', vec![b'x'; 5_000_000].into())")
+            .await;
         assert_eq!(refused.unwrap_err(), relay::Error::Full);
         assert!(
             client
@@ -194,12 +207,19 @@ async fn roundtrip(mtls: bool) {
                 > 0
         );
         // Consume the successful hit, then prove no rejected body reached the upstream.
-        assert_eq!(rx.recv().await.unwrap(), ("/echo".into(), data.clone()));
-        assert!(rx.try_recv().is_err());
-        let (stream, error) = tokio::join!(
-            send(12, "stream", "s".into()),
-            send(13, "error", "e".into())
+        assert_eq!(
+            rx.recv().within("rx.recv()").await.unwrap(),
+            ("/echo".into(), data.clone())
         );
+        assert!(rx.try_recv().is_err());
+        let (stream, error) = async {
+            tokio::join!(
+                send(12, "stream", "s".into()),
+                send(13, "error", "e".into())
+            )
+        }
+        .within("concurrent stream and error replies")
+        .await;
         let error = error.unwrap();
         assert_eq!(error.status(), 429);
         assert_eq!(error.headers()["retry-after"], "8");
@@ -210,21 +230,27 @@ async fn roundtrip(mtls: bool) {
         assert_eq!(bytes(stream.unwrap()).await, SSE);
         if !mtls {
             for input in stream_corpus() {
-                let response = send(12, "sse", input.clone()).await.unwrap();
+                let response = send(12, "sse", input.clone())
+                    .within("send(12, 'sse', input.clone())")
+                    .await
+                    .unwrap();
                 assert_eq!(bytes(response).await, input);
-                rx.recv().await.unwrap();
+                rx.recv().within("rx.recv()").await.unwrap();
             }
         }
         // The upstream cannot produce its first byte until the relay
         // has received the status and routing headers.
-        let busy = send(12, "busy", "x".into()).await.unwrap();
+        let busy = send(12, "busy", "x".into())
+            .within("send(12, 'busy', 'x'.into())")
+            .await
+            .unwrap();
         assert_eq!(busy.status(), 503);
         assert_eq!(busy.headers()["retry-after"], "13");
         release.notify_one();
         assert_eq!(bytes(busy).await, r#"{"error":"busy"}"#);
         // Drain the two concurrent responses and the busy response.
         for _ in 0..3 {
-            rx.recv().await.unwrap();
+            rx.recv().within("rx.recv()").await.unwrap();
         }
         let opposite = (14i64..)
             .find(|i| {
@@ -234,23 +260,42 @@ async fn roundtrip(mtls: bool) {
                     != 0
             })
             .unwrap();
-        let mut first = send(12, "hang", "a".into()).await.unwrap();
-        let mut second = send(opposite, "hang", "b".into()).await.unwrap();
+        let mut first = send(12, "hang", "a".into())
+            .within("send(12, 'hang', 'a'.into())")
+            .await
+            .unwrap();
+        let mut second = send(opposite, "hang", "b".into())
+            .within("send(opposite, 'hang', 'b'.into())")
+            .await
+            .unwrap();
         for response in [&mut first, &mut second] {
-            let frame = response.frame().await.unwrap().unwrap();
+            let frame = response
+                .frame()
+                .within("response.frame()")
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(frame.into_data().unwrap(), ": first\n\n");
         }
-        assert_eq!(rx.recv().await.unwrap().1, "a");
-        assert_eq!(rx.recv().await.unwrap().1, "b");
+        assert_eq!(rx.recv().within("rx.recv()").await.unwrap().1, "a");
+        assert_eq!(rx.recv().within("rx.recv()").await.unwrap().1, "b");
         active.abort();
-        tokio::select! {
-            r=first.frame()=>assert!(r.unwrap().is_err()),
-            r=second.frame()=>assert!(r.unwrap().is_err())
+        async {
+            tokio::select! {
+                r=first.frame()=>assert!(r.unwrap().is_err()),
+                r=second.frame()=>assert!(r.unwrap().is_err())
+            }
         }
-        let next = send(12, "echo", "live".into()).await.unwrap();
+        .within("the aborted lane to fail its response")
+        .await;
+
+        let next = send(12, "echo", "live".into())
+            .within("send(12, 'echo', 'live'.into())")
+            .await
+            .unwrap();
         assert_eq!(bytes(next).await, "live");
         // The surviving lane is usable. Neither released request was replayed.
-        assert_eq!(rx.recv().await.unwrap().1, "live");
+        assert_eq!(rx.recv().within("rx.recv()").await.unwrap().1, "live");
         assert!(rx.try_recv().is_err());
         other.abort();
     }

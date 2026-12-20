@@ -1,0 +1,12 @@
+# 824 # minimum 64 Mtyple credentials are hashed together,uding repeated vion or x-aon-id"
+
+[tls]
+ca = "ca.pem"
+cert = "relay.pem"
+key = "relay.key"
+
+# First mattps://upstream.exatp:see1"
+
+[log]
+level = "info"
+access = false

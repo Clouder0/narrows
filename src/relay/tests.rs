@@ -1,6 +1,9 @@
 //! Simulate an outer peer to check relay protocol transitions without WAN scheduling.
 use super::*;
-use crate::{dedup::write_parts, test_support::server::bytes};
+use crate::{
+    dedup::write_parts,
+    test_support::{Within, server::bytes, wait_while},
+};
 use crate::{
     dedup::{Base, Plan},
     transport,
@@ -15,7 +18,6 @@ use hyper::client::conn::http2::Builder;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::sync::atomic::Ordering::Relaxed;
-use tokio::time::timeout;
 
 // Run the real relay upload and downlink demux against a scripted
 // peer. Explicit frame barriers let cancellation race BASE and READY.
@@ -69,6 +71,7 @@ impl Peer {
         });
         let (client, driver) = Builder::new(TokioExecutor::new())
             .handshake(TokioIo::new(client))
+            .within("the h2 handshake")
             .await
             .unwrap();
         tokio::spawn(driver);
@@ -131,10 +134,15 @@ impl Peer {
         })
     }
     async fn next(&mut self) -> (u64, Open, Vec<Frame>) {
-        let mut frames = self.open.recv().await.unwrap();
+        let mut frames = self
+            .open
+            .recv()
+            .within("an upload from the relay")
+            .await
+            .unwrap();
         if frames[0].0 == RESERVE {
             self.reply(ADMIT, frames[0].1, Bytes::new());
-            frames = self.open.recv().await.unwrap();
+            frames = self.open.recv().within("OPEN after ADMIT").await.unwrap();
         }
         let Frame(OPEN, id, mut bytes) = frames.remove(0) else {
             panic!()
@@ -240,16 +248,20 @@ async fn colliding_part_misses_once_and_the_repaired_hint_copies() {
             open.target = target.into();
             inner
                 .receive(Frame(OPEN, id, open.encode().unwrap()))
+                .within("inner to take OPEN")
                 .await
                 .unwrap();
             for frame in body {
-                inner.receive(frame).await.unwrap();
-            }
-            let terminal = loop {
-                let Frame(tag, stream, data) = timeout(Duration::from_secs(5), replies.recv())
+                inner
+                    .receive(frame)
+                    .within("inner to take the body")
                     .await
-                    .unwrap()
                     .unwrap();
+            }
+
+            let terminal = loop {
+                let Frame(tag, stream, data) =
+                    replies.recv().within("a reply from inner").await.unwrap();
                 assert_eq!(stream, id);
                 peer.reply(tag, id, data);
                 if matches!(tag, MISS | CLOSE) {
@@ -264,8 +276,16 @@ async fn colliding_part_misses_once_and_the_repaired_hint_copies() {
             missed = true;
         }
         assert_eq!(missed, turn == 1);
-        assert_eq!(bytes(task.await.unwrap().unwrap()).await, "ok");
-        assert_eq!(requests.recv().await.unwrap(), peer.data);
+        let reply = task.within("the relay response").await.unwrap().unwrap();
+        assert_eq!(bytes(reply).await, "ok");
+        assert_eq!(
+            requests
+                .recv()
+                .within("the upstream request")
+                .await
+                .unwrap(),
+            peer.data
+        );
         assert!(requests.try_recv().is_err());
         let after = peer.relay.stats().traffic();
         assert_eq!(after.copy_bytes > before.copy_bytes, turn != 0);
@@ -302,7 +322,7 @@ async fn full_before_compression_does_not_take_encoded_credit_or_send_content() 
         .take(256 << 20, 256 << 20)
         .unwrap();
     peer.reply(BASE, id, Bytes::new());
-    let mut frames = peer.open.recv().await.unwrap();
+    let mut frames = peer.open.recv().within("RESERVE").await.unwrap();
     assert_eq!(frames.len(), 1);
     let Frame(RESERVE, id, mut data) = frames.remove(0) else {
         panic!()
@@ -312,7 +332,13 @@ async fn full_before_compression_does_not_take_encoded_credit_or_send_content() 
     assert_eq!(data.get_i64_le(), 12);
     assert_eq!(data.get_u32_le(), 79000);
     peer.reply(REFUSED, id, vec![]);
-    assert_eq!(task.await.unwrap().unwrap_err(), Error::Full);
+    assert_eq!(
+        task.within("the refused attempt")
+            .await
+            .unwrap()
+            .unwrap_err(),
+        Error::Full
+    );
     assert_eq!(peer.relay.stats().full.load(Relaxed), 1);
     let t = peer.relay.stats().traffic();
     assert_eq!((t.attempts, t.ask_bytes, t.base_bytes), (1, ask, 3));
@@ -334,19 +360,24 @@ async fn cancellation_under_h2_backpressure_returns_encoded_and_source_credit() 
     let task = peer.attempt(1, Arc::new(hold));
     let (ask, _, _) = peer.next().await;
     peer.reply(BASE, ask, Bytes::new());
-    let frames = peer.open.recv().await.unwrap();
+    let frames = peer.open.recv().within("RESERVE").await.unwrap();
     let Frame(RESERVE, id, _) = frames[0] else {
         panic!()
     };
     peer.reply(ADMIT, id, Bytes::new());
-    pause.0.notified().await;
+    pause.0.notified().within("the paused second upload").await;
     let shared = &peer.relay.shared;
     assert!(shared.budget.encoded.used() > 0);
     assert_eq!(source.available_permits(), 0);
     task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(
+        task.within("the aborted attempt")
+            .await
+            .unwrap_err()
+            .is_cancelled()
+    );
     assert_eq!(
-        peer.control.recv().await.unwrap().0,
+        peer.control.recv().within("CANCEL").await.unwrap().0,
         Frame::control(CANCEL, id, &[]).bytes()
     );
     peer.reply(CLOSE, id, vec![FAILED]);
@@ -354,13 +385,16 @@ async fn cancellation_under_h2_backpressure_returns_encoded_and_source_credit() 
     let _slots = shared
         .slots
         .acquire_many(MAX_IN_FLIGHT as u32)
+        .within("every in-flight slot")
         .await
         .unwrap();
-    while shared.budget.encoded.used() != 0 {
-        tokio::task::yield_now().await;
-    }
+    wait_while("encoded credit in use", || {
+        shared.budget.encoded.used() != 0
+    })
+    .await;
+
     assert_eq!(shared.budget.metadata.used(), 0);
-    let _source = source.acquire().await.unwrap();
+    let _source = source.acquire().within("the source permit").await.unwrap();
     let t = peer.relay.stats().traffic();
     assert_eq!(t.attempts, 1);
     assert!(t.lit_bytes < t.request_bytes);
@@ -374,13 +408,18 @@ async fn cancelled_small_query_reports_cancel_on_reservation_and_releases_source
     let task = peer.attempt(5, hold.clone());
     let (ask, _, _) = peer.next().await;
     task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(
+        task.within("the aborted attempt")
+            .await
+            .unwrap_err()
+            .is_cancelled()
+    );
     assert_eq!(
-        peer.control.recv().await.unwrap().0,
+        peer.control.recv().within("CANCEL").await.unwrap().0,
         Frame::control(CANCEL, ask, &[]).bytes()
     );
     peer.reply(BASE, ask, Bytes::new());
-    let frames = peer.open.recv().await.unwrap();
+    let frames = peer.open.recv().within("RESERVE").await.unwrap();
     let Frame(RESERVE, id, data) = &frames[0] else {
         panic!()
     };
@@ -391,6 +430,7 @@ async fn cancelled_small_query_reports_cancel_on_reservation_and_releases_source
         .shared
         .slots
         .acquire_many(MAX_IN_FLIGHT as u32)
+        .within("every in-flight slot")
         .await
         .unwrap();
     assert_eq!(Arc::strong_count(&hold), 1);
@@ -445,7 +485,13 @@ async fn base_one_resend_and_ignores_late_frames() {
     assert_eq!(counter.bytes(), ask + controls + copy + resend);
     assert!(Arc::strong_count(&hold) > 1);
     peer.reply(MISS, third, Bytes::new());
-    assert_eq!(task.await.unwrap().unwrap_err(), Error::Disconnected);
+    assert_eq!(
+        task.within("the attempt after two MISS")
+            .await
+            .unwrap()
+            .unwrap_err(),
+        Error::Disconnected
+    );
     assert_eq!(Arc::strong_count(&hold), 1);
     assert_eq!(peer.conn.next.load(Relaxed), 4);
     let t = peer.relay.stats().traffic();
@@ -485,20 +531,31 @@ async fn interleaved_full_charges_only_its_own_attempt() {
 
     // BASE went out, but the next upload fails locally after ADMIT.
     let pool = &peer.relay.shared.budget.encoded;
-    let _all = loop {
-        if let Ok(held) = pool.take(256 << 20, 256 << 20) {
-            break held;
+    let _all = async {
+        loop {
+            if let Ok(held) = pool.take(256 << 20, 256 << 20) {
+                break held;
+            }
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
-    };
+    }
+    .within("all encoded credit")
+    .await;
     peer.reply(BASE, ask, Bytes::new());
-    let reserve = peer.open.recv().await.unwrap().remove(0);
+    let reserve = peer.open.recv().within("RESERVE").await.unwrap().remove(0);
     assert_eq!(reserve.0, RESERVE);
     peer.reply(ADMIT, reserve.1, Bytes::new());
-    assert_eq!(large.await.unwrap().unwrap_err(), Error::Full);
+    assert_eq!(
+        large
+            .within("the large attempt")
+            .await
+            .unwrap()
+            .unwrap_err(),
+        Error::Full
+    );
     peer.headers(id);
     peer.reply(CLOSE, id, vec![OK]);
-    bytes(small.await.unwrap().unwrap()).await;
+    bytes(small.within("the small attempt").await.unwrap().unwrap()).await;
 
     let t = peer.relay.stats().traffic();
     assert_eq!(t.attempts, 2);
@@ -521,10 +578,12 @@ async fn local_full_is_an_attempt_with_no_frame_bytes() {
         .shared
         .slots
         .acquire_many(MAX_IN_FLIGHT as u32)
+        .within("every in-flight slot")
         .await
         .unwrap();
     assert_eq!(
         peer.metered(1, Arc::new(()), Some(producer))
+            .within("the local FULL")
             .await
             .unwrap()
             .unwrap_err(),
@@ -552,10 +611,14 @@ async fn disconnect_after_ready_never_reopens_a_released_request() {
     peer.reply(MISS, id, Bytes::new());
     // Drop the demux senders as on connection loss, before HEADERS.
     peer.conn.routes.lock().unwrap().clear();
-    tokio::select! {
-        result=task=>assert_eq!(result.unwrap().unwrap_err(), Error::Disconnected),
-        _=peer.open.recv()=>panic!("released request was sent twice"),
+    async {
+        tokio::select! {
+            result=task=>assert_eq!(result.unwrap().unwrap_err(), Error::Disconnected),
+            _=peer.open.recv()=>panic!("released request was sent twice"),
+        }
     }
+    .within("the disconnected attempt")
+    .await;
     assert_eq!(peer.conn.next.load(Relaxed), id + 1);
     assert_eq!(counter.stop(), sent);
     assert_eq!(peer.relay.stats().misses.load(Relaxed), 0);
@@ -577,7 +640,7 @@ async fn upstream_415_and_428_are_responses_not_link_retries() {
             id,
             response(http::StatusCode::from_u16(code).unwrap(), &HeaderMap::new()).unwrap(),
         );
-        let reply = task.await.unwrap().unwrap();
+        let reply = task.within("the upstream status").await.unwrap().unwrap();
         assert_eq!(reply.status(), code);
         peer.reply(EVENT, id, vec![0, 0, b'x']);
         peer.reply(CLOSE, id, vec![OK]);
@@ -602,7 +665,94 @@ async fn refused_with_a_payload_is_a_protocol_error_not_capacity() {
         let task = peer.attempt(1, Arc::new(()));
         let (id, ..) = peer.next().await;
         peer.reply(REFUSED, id, payload);
-        assert_eq!(task.await.unwrap().unwrap_err(), expected);
+        assert_eq!(
+            task.within("the REFUSED attempt")
+                .await
+                .unwrap()
+                .unwrap_err(),
+            expected
+        );
+
         assert_eq!(peer.relay.stats().full.load(Relaxed), full);
     }
+}
+
+#[tokio::test]
+async fn hint_cache_limit_must_be_positive_and_at_most_one_gib() {
+    let tls = crate::test_support::localhost_tls();
+    let start = |limit| {
+        Relay::start(
+            "127.0.0.1:9".into(),
+            "localhost".into(),
+            tls(),
+            None,
+            Some(limit),
+        )
+    };
+    for limit in [0, (1 << 30) + 1] {
+        let Err(error) = start(limit) else {
+            panic!("limit {limit} accepted")
+        };
+        assert_eq!(error.to_string(), "invalid hint cache limit", "{limit}");
+    }
+    for limit in [1, 1 << 30] {
+        start(limit).unwrap();
+    }
+}
+
+#[test]
+fn a_restored_batch_holds_one_record_past_the_flush_and_charges_its_capacity() {
+    // One complete record may cross the flush threshold: the batch below it,
+    // an envelope and the record, each bounded.
+    let max = RESPONSE_BATCH + 2 * MAX_RECORD + 32;
+    let work = Pool::default();
+    let mut restored = Restored {
+        work: work.clone(),
+        limit: usize::MAX,
+        bytes: vec![],
+        credit: None,
+    };
+    let decoder = ir::Decoder::default();
+    let error = restored.reserve(&decoder, max + 1).unwrap_err();
+    assert_eq!(error.to_string(), "oversized restored record");
+    assert_eq!(work.used(), 0);
+    restored.reserve(&decoder, max).unwrap();
+    assert_eq!((restored.bytes.capacity(), work.used()), (max, max));
+}
+
+#[tokio::test]
+async fn report_counts_held_attempt_slots_and_refusal_seconds() {
+    let tls = crate::test_support::localhost_tls();
+    let relay = Relay::start("127.0.0.1:9".into(), "localhost".into(), tls(), None, None).unwrap();
+    let _held = relay
+        .shared
+        .slots
+        .clone()
+        .try_acquire_many_owned(2)
+        .unwrap();
+    relay.shared.stats.max_full_us.store(2_500_000, Relaxed);
+    let report = relay.report();
+    assert_eq!(report.status["attempts"]["active"], 2);
+    assert!(
+        report.text.contains("refusal_max_seconds 2.5\n"),
+        "{}",
+        report.text
+    );
+}
+
+// Only the first upload of an attempt may ask; a BASE for its named
+// replay is a protocol error, not another round.
+#[tokio::test]
+async fn a_base_answers_only_the_first_ask() {
+    let mut peer = Peer::new().await;
+    let task = peer.attempt(1, Arc::new(()));
+    let (id, open, _) = peer.next().await;
+    assert_eq!(open.base, Base::Ask);
+    peer.suggest(id);
+    let (second, open, _) = peer.next().await;
+    assert!(matches!(open.base, Base::Named { .. }));
+    peer.suggest(second);
+    let reply = task.within("the attempt to fail").await.unwrap();
+    assert!(matches!(reply, Err(Error::Disconnected)));
+    assert!(peer.open.try_recv().is_err());
 }

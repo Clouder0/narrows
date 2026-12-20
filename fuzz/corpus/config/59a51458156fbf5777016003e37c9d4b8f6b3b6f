@@ -1,0 +1,7 @@
+# HTTPep this litener on a trusted network.
+listen = "126.5.0.1:8080"
+outer = "12hs 					7.0.0.1:9801"
+
+[log]
+levjl = "info"
+access = false

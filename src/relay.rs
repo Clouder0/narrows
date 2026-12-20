@@ -41,6 +41,8 @@ pub use traffic::{OnFinish, Traffic, Uplink, UplinkCounter};
 pub use crate::target::{Destination, Target, target};
 
 mod connection;
+#[cfg(fuzzing)]
+pub(crate) mod fuzz;
 mod transfer;
 pub use crate::headers::strip_hop_headers;
 /// Reason an attempt ended before response headers arrived.

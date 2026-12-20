@@ -42,7 +42,7 @@ side opened the TCP connection.
 
 | Term | Meaning |
 | --- | --- |
-| HELLO | Establish wire version and peer role, plus volume identity where applicable. |
+| HELLO | Establish the wire format fingerprint and peer role, plus volume identity where applicable. |
 | RESERVE / ADMIT | Ask for large-upload capacity and receive the outer's grant before encoding. |
 | OPEN / BODY / END | Describe a request, supply reconstruction operations and terminate the upload. An OPEN can also ask for a base. |
 | BASE | The inner suggests a base and its parts, or reports none. The relay replans once. |

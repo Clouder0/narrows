@@ -109,12 +109,16 @@ pub fn sample(local: SocketAddr, peer: SocketAddr) -> io::Result<Sample> {
     )?;
     let mut reply = [0; 4096];
     let (_, n) = recv(&fd, &mut reply[..], RecvFlags::empty())?;
+    parse(&reply[..n])
+}
+
+fn parse(reply: &[u8]) -> io::Result<Sample> {
     // Skip nlmsghdr and inet_diag_msg, then read aligned attributes.
     ensure(
-        n >= 88 && (&reply[4..]).get_u16_ne() == 20,
+        reply.len() >= 88 && (&reply[4..]).get_u16_ne() == 20,
         "invalid INET_DIAG reply",
     )?;
-    let mut attrs = &reply[88..n];
+    let mut attrs = &reply[88..];
     let mut stats = Sample::default();
     let mut bbr = 0;
     while attrs.len() >= 4 {

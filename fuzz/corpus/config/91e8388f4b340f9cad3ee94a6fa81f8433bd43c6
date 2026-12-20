@@ -1,0 +1,8 @@
+listen = "127.0.0.1:7443"
+es = 805306368 # 768 MiB, sha0
+
+[compression]
+levdl = 5
+windowOlog = 20
+
+# For W

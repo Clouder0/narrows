@@ -4,6 +4,8 @@ mod temp;
 pub(crate) use temp::Temp;
 mod tls;
 pub(crate) use tls::localhost_tls;
+mod wait;
+pub(crate) use wait::{Lines, Within, wait_while};
 
 use crate::{
     Body, Tls,

@@ -1,0 +1,28 @@
+# HTTP/1.1| both. Paths and queries sam.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen fromtay intact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incoming port
+prefix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXwXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen from tact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incoming port
+prefix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXXXXXXXXxample.or+g:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen from the inner
+
+
+#, inclnal read-on
+
+[log]
+level = "info"
+access = false

@@ -1,0 +1,15 @@
+…content-type: text-stream
+set-cookie: a=1
+set-cookie: b=
+
+
+data: {"choices":[1"d%lta":{"content":"one"}}]}
+
+data: {"ch"}}]}
+
+data: {"choices":[{"delta":{"content":"one"}}]}
+
+data: [DONE]
+
+ONE]
+

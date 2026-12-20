@@ -1,0 +1,11 @@
+…cont
+
+data: {"choices":[{"delta":{"content":"one"}}]}
+
+data: {"choices":[{"delta"@:{"content":"one"}}]}
+
+%data: {"choices":[{"deltá":{"content":"one"}}]}
+
+data: {"choices":[{":{"content":"one"}}]}
+
+data: {

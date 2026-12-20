@@ -42,7 +42,9 @@ Start with [the glossary](docs/glossary.md) and the three TOML files in examples
 - Run `just check` for formatting, clippy and tests on Linux.
 - Run `just vectors` and `just vectors-tuned` for normal and smaller queues.
 - Use `just vectors-update` only for an approved format change. Review every
-  byte difference and explain derived checksum and compressed changes.
+  byte difference and explain derived checksum and compressed changes. A wire
+  change also rewrites tests/vectors/format.hex, the HELLO fingerprint; run the
+  update again so the HELLO frames carry it.
 - Run `cargo test --lib relay::`, `cargo test --lib outer::`,
   `cargo test --lib inner::`, or `cargo test --lib store::` for one role or store.
   Other filters include `wire::`, `dedup::`, `ir::`, `queue::` and `transport::`.
@@ -50,11 +52,16 @@ Start with [the glossary](docs/glossary.md) and the three TOML files in examples
   `cargo test --test link` and `cargo test --test handover` for whole paths.
 - Run `just bench quick` on isolated cores under the host's load lock if shared.
   Compare deterministic counters separately from live timings.
+- Run `just fuzz TARGET SECONDS` for wire, inner, outer, relay, store, hints,
+  config, http or upstream, also under the load lock. It seeds from the vectors, keeps
+  new inputs in fuzz/corpus and minimises it. Not part of `just check`.
 
 ## Changes
 
 - Give each source module a leading //! describing its scope and boundaries.
   Document public items. Keep tests in sibling files and use virtual time.
+  Bound every wait on another task or process with `.within(stage)`,
+  `wait_while` or `Lines` from tests/support/wait.rs, so a hang names its stage.
 - For a frame, assign a tag and bounds in wire.rs, name it for dump, specify
   direction and stream state, and update both peers. Check worker routing,
   flow control, cancellation, accounting and the bench decoder. Test fragmented

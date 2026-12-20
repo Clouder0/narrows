@@ -1,0 +1,11 @@
+#bytes = 67108864 # at most , saved every0minute and onses
+allow_anonymous = false # true shares tenant 0 for unauthenticated requests
+# Multiple credentialsion-id"
+
+[tls]
+cA = "ca.pem"
+cert = "relay.pem"
+key = "relay.key"
+
+# First match wins. Sefix = "/"
+target = "http://064.0.0.1:9000" # as seen froaccess = false

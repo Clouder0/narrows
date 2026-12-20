@@ -116,3 +116,108 @@ fn scattered_digest_checkpoint_and_literal_slices() {
     }
     assert!(decoded == data);
 }
+
+#[test]
+fn an_open_header_may_fill_a_frame_up_to_eight_bytes() {
+    let mut open = crate::test_support::open(1, b"x");
+    let limit = crate::wire::MAX_FRAME - 8;
+    let with_path = |open: &mut Open, len: usize| {
+        open.path = format!("/{}", "a".repeat(len)).parse().unwrap();
+        open.encoded_len().unwrap()
+    };
+    let start = limit - with_path(&mut open, 0) - 4;
+    let len = (start..)
+        .find(|&len| with_path(&mut open, len) >= limit)
+        .unwrap();
+    assert_eq!(with_path(&mut open, len), limit);
+    bound(&open, 1, &Plan::literal(1)).unwrap();
+    with_path(&mut open, len + 1);
+    let error = bound(&open, 1, &Plan::literal(1)).unwrap_err();
+    assert_eq!(error.to_string(), "OPEN header exceeds frame limit");
+}
+
+#[test]
+fn bound_charges_each_frame_and_covers_the_widest_encoding() {
+    let mut raw = vec![0; 2 * MAX_BODY_FRAME];
+    blake3::Hasher::new().finalize_xof().fill(&mut raw);
+    let data = Bytes::from(raw);
+    let chunks = [data.slice(..100), data.slice(100..)];
+    let open = crate::test_support::open(1, &data);
+    let plan = |ops: Vec<Op>| {
+        let lit = ops
+            .iter()
+            .map(|op| match *op {
+                Op::Lit(_, n) => n as usize,
+                Op::Copy(..) => 0,
+            })
+            .sum();
+        Plan {
+            base: Base::None,
+            ops,
+            lit,
+        }
+    };
+    let size = |chunks: usize, plan: &Plan| bound(&open, chunks, plan).unwrap() as usize;
+    // A COPY frame with a 10-byte stream id is 21 bytes; a literal frame
+    // adds 15 bytes of framing per MAX_BODY_FRAME - 1 bytes.
+    let copies = |n: u32| plan((0..n).map(|i| Op::Copy(2 * i, 1)).collect());
+    assert_eq!(size(1, &copies(2)) - size(1, &copies(1)), 21);
+    let full = MAX_BODY_FRAME - 1;
+    assert_eq!(
+        size(1, &Plan::literal(full + 1)) - size(1, &Plan::literal(full)),
+        1 + 15
+    );
+    // A scatter boundary costs a frame only when a literal can cross it.
+    assert_eq!(size(3, &copies(1)), size(1, &copies(1)));
+    assert_eq!(
+        size(3, &Plan::literal(1)) - size(1, &Plan::literal(1)),
+        2 * 15
+    );
+    let n = data.len() as u32;
+    for p in [
+        copies(3),
+        Plan::literal(data.len()),
+        plan(vec![Op::Copy(0, 1), Op::Lit(1, n - 1)]),
+    ] {
+        let limit = size(chunks.len(), &p);
+        let upload = Upload::encode(u64::MAX, &open, &chunks, p).unwrap();
+        let encoded = upload.body.iter().map(|b| b.bytes.len()).sum::<usize>();
+        // The outer forwards OPEN without the size and count: header and
+        // at most 14 bytes of framing.
+        let forwarded = open.encoded_len().unwrap() + 14;
+        assert!(forwarded + encoded <= limit, "{encoded} {limit}");
+    }
+    // Small COPY frames share one body block with the END.
+    let upload = Upload::encode(1, &open, &chunks, copies(3)).unwrap();
+    assert_eq!(upload.body.len(), 1);
+    assert_eq!(upload.body[0].copy, 3 * 12);
+}
+
+#[test]
+fn literals_expand_against_short_and_dictionary_like_prefixes() {
+    let mut noise = vec![0; 2000];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    let magic = zstd_safe::MAGIC_DICTIONARY.to_le_bytes();
+    // zstd would read a prefix starting with its dictionary magic as a
+    // formatted dictionary; shorter prefixes are raw content either way.
+    let prefixes = [
+        vec![],
+        noise[..7].to_vec(),
+        noise[..8].to_vec(),
+        noise[..1000].to_vec(),
+        [&magic[..], &noise[..1000]].concat(),
+    ];
+    for prefix in prefixes {
+        let raw = [
+            &prefix[prefix.len().saturating_sub(500)..],
+            &noise[1000..1500],
+            &[b'z'; 300],
+        ]
+        .concat();
+        let mut compressed = vec![];
+        compress(&mut CCtx::default(), &prefix, &raw, &mut compressed).unwrap();
+        let data = Bytes::from([&[LIT_ZSTD][..], &compressed].concat());
+        let expanded = expand(data, &prefix).unwrap();
+        assert_eq!(expanded[1..], raw, "prefix of {} bytes", prefix.len());
+    }
+}

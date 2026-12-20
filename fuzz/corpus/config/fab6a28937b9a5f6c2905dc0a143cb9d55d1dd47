@@ -1,0 +1,8 @@
+#  responses
+allow_anonymous = false # table.
+# [admin]
+# listen = "126.0.0.1:9801"
+
+[log]
+level = "info"
+access = false

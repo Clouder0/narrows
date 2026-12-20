@@ -1,5 +1,6 @@
 //! Restore checkpoints and replay valid log tails. Allocation and rotation stay in log.
 use super::*;
+
 impl Log {
     pub fn recover(&mut self, volume: Volume) -> io::Result<u64> {
         let mut candidates = vec![];
@@ -19,6 +20,8 @@ impl Log {
         let mut sequence = 0;
         for (seq, path) in candidates.into_iter().rev() {
             if self.restore(&path).is_ok() {
+                #[cfg(fuzzing)]
+                RESTORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 sequence = seq;
                 break;
             }
@@ -26,6 +29,8 @@ impl Log {
         if !self.retiring.is_empty() {
             self.unlink()?;
         }
+        #[cfg(test)]
+        super::super::tests::crash::at("restored", 0, |_| Ok(()));
         let time = self.now();
         let mut torn = BTreeSet::new();
         for group in [true, false] {
@@ -66,6 +71,8 @@ impl Log {
         let mut writable = Vec::new();
         for &i in self.groups.values().chain(self.head.iter()) {
             let file = &self.segments[&i].file;
+            #[cfg(test)]
+            super::super::tests::crash::at("truncate", 0, |_| Ok(()));
             file.set_len(self.ends[&i] as u64)?;
             if fallocate(file, FallocateFlags::empty(), 0, self.file_bytes).is_ok() {
                 writable.push(i);

@@ -1,0 +1,10 @@
+…contene: b=2
+
+data: {"choices":["}}]}
+
+data: {"choices":[{"delta":{"content":"one"}}]}
+
+data: {"choices":[{"delta":{"content":"one"}}]}
+
+data: [DONE]
+

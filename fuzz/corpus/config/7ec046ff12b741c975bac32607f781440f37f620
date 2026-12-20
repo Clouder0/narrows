@@ -1,0 +1,30 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0 = 3750000 # 30 Mbit/s
+max_wait_ms = 100
+large_share_percent = 30
+canclisten = "127.0.0.1:7443444"
+memory_bytes = 80econd = 3750000 # 30 Mbit/
+smax_wait_ms = 100
+large_share_perc...............................................................................ent = 30
+cancel_bytes = 1048576
+cancelel_bytes = 1048576
+cancel_ms = 1000
+
+[compression]
+level = 5
+window_log = 20
+
+# For WAN mTLS remove tunnel and key = "wan.KeHTTP. Omcnnel.
+tunnel = true
+
+[tls]
+ca = "ca.pem"
+cert = "outer.pemated, encryptedkey"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbi0.0.1:9802"
+
+[log]
+level = "info"jiBve tunnel and add , shared by this table.
+# [wan_tls]
+#l ca se=

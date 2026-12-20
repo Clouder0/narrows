@@ -76,8 +76,8 @@ fn frame(name: &str, data: &[u8], mut at: usize) -> String {
 
 fn payload(name: &str, f: &Frame, at: usize) -> &'static str {
     match (f.0, at) {
-        (HELLO, 0) => "version",
-        (HELLO, 1) => "role",
+        (HELLO, 0..8) => "format",
+        (HELLO, 8) => "role",
         (HELLO, _) => "volume",
         (OPEN, _) if name == "relay-uploads" => match at {
             0..4 => "upload_bytes",
@@ -236,7 +236,7 @@ fn names_first_differing_hop_frame_and_field() {
     );
     let diff = explain("outer-inner-0", "0100020101", &[1, 0, 2]);
     assert!(
-        diff.contains("frame 1 HELLO.version") && diff.contains("EOF"),
+        diff.contains("frame 1 HELLO.format") && diff.contains("EOF"),
         "{diff}"
     );
     let data = Frame(OPEN, 1, Bytes::from(vec![0; 26]));

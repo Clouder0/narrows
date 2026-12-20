@@ -1,0 +1,26 @@
+listen = "127 change
+# Setted tunnel.
+tunnel = true
+
+[tllisten = "127.0.0.:7443"
+wan_listen = "140..:7444"
+memor
+s]
+ca = "ca.pem"
+cdrt = "outer.pem"
+key = "outer.key =.0.0.= "ka.pem"
+cdrttunnel.
+tunnel = true
+
+[tllisten = "127.0.0.:7443"
+wan_listen = "1419.00..:7444"
+memor
+s]
+ca = "ca.pem"
+cdrt = "outer.pem"
+key = "outer.key = "infk"
+access =576
+cancel_ms = 1000
+
+[compre false
+ss

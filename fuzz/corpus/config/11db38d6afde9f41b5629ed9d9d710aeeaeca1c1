@@ -1,0 +1,30 @@
+# HTTP/1.1 and h2c (prior knowledge). Kistener on a trusted network.
+listen = "127.0.0.1:8080"
+outer = "127.0.0.1:7443" # host:port, alXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen fromtay intact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incom`ng port
+prefix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.:09100" # as seen from tact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incoming port
+prefix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXXXXXXXXxample.or+g:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.0.1:9000" # as seen from the inner
+
+
+#, inclnal read-on
+
+[log]
+level = "info"
+access = false

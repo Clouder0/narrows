@@ -1,0 +1,6 @@
+# HTTPnowles listener on a truen = "127.0.0.1:8080"
+outer = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFGFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF46350.0.1:7443" #6 MiB tenant 0 fr, includi801"
+
+[log]
+level = "info"
+access = false

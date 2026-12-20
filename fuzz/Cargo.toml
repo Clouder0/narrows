@@ -1,0 +1,93 @@
+[package]
+name = "narrows-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+narrows = { path = ".." }
+# Paused time keeps protocol deadlines virtual inside each input.
+tokio = { version = "1", features = ["test-util"] }
+# The bin's config modules, compiled into the config and http targets.
+blake3 = "1"
+http = "1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+serde = { version = "1", features = ["derive"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[workspace]
+members = ["."]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inner"
+path = "fuzz_targets/inner.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "outer"
+path = "fuzz_targets/outer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay"
+path = "fuzz_targets/relay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store"
+path = "fuzz_targets/store.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hints"
+path = "fuzz_targets/hints.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upstream"
+path = "fuzz_targets/upstream.rs"
+test = false
+doc = false
+bench = false

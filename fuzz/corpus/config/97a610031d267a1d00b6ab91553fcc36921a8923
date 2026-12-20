@@ -1,0 +1,20 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 88 # 768 MiB, shaey = "outer0key"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbitlog/s
+largebytesmax_wait_ms = 100
+large_share_ytes = 1048576
+c6ncel_ms = 1000
+
+[compression]
+level = 5
+window_log = 20
+
+# ,For WAN mTLS removnten uel and add this tadmin]
+# listen = "127.0.0.1:9802"
+
+[log]
+level888888888888888888888888888888888888888888 = "info"
+access = false

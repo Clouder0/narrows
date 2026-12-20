@@ -2,20 +2,25 @@
 //! The test dial address never appears in OPEN or the HTTP Host field.
 use super::*;
 use crate::store::Store;
+use crate::test_support::Within;
 use std::sync::atomic::Ordering::Release;
 
 async fn upstream(listener: &TcpListener, expected: &[u8]) {
-    let (socket, _) = listener.accept().await.unwrap();
+    let (socket, _) = listener.accept().within("listener.accept()").await.unwrap();
     let mut socket = tokio::io::BufReader::new(socket);
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
-        head.push(socket.read_u8().await.unwrap());
+        head.push(socket.read_u8().within("socket.read_u8()").await.unwrap());
     }
     let head = str::from_utf8(&head).unwrap().to_ascii_lowercase();
     assert!(head.contains("\r\nhost: 127.0.0.1:8123\r\n"));
     assert!(head.contains(&format!("\r\ncontent-length: {}\r\n", expected.len())));
     let mut request = vec![0; expected.len()];
-    socket.read_exact(&mut request).await.unwrap();
+    socket
+        .read_exact(&mut request)
+        .within("socket.read_exact(&mut request)")
+        .await
+        .unwrap();
     assert!(request == expected);
     let reply = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{SSE}",
@@ -32,7 +37,7 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
     let mut frames = Frames::default();
     frames.push(input);
     let hello = frames.next().unwrap().unwrap();
-    assert_eq!(&hello.bytes()[..], [1, 0, 2, 1, 1]);
+    assert_eq!(hello.bytes(), Frame::control(HELLO, 0, OUTER).bytes());
     while let Some(open) = frames.next().unwrap() {
         assert_eq!(open.0, OPEN);
         let id = open.1;
@@ -51,10 +56,15 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
                 .unwrap();
             tokio::time::pause();
             let (report, mut sample) = mpsc::channel(1);
-            let load = tokio::select! {
-                _ = worker.load_reports(report) => unreachable!(),
-                r = sample.recv() => r.unwrap(),
-            };
+            let load = async {
+                tokio::select! {
+                    _ = worker.load_reports(report) => unreachable!(),
+                    r = sample.recv() => r.unwrap(),
+                }
+            }
+            .within("a LOAD sample")
+            .await;
+
             tokio::time::resume();
             assert_eq!(
                 load.bytes().as_ref(),
@@ -65,12 +75,16 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
         } else {
             None
         };
-        worker.receive(open).await.unwrap();
+        worker
+            .receive(open)
+            .within("worker.receive(open)")
+            .await
+            .unwrap();
         if !ask {
             loop {
                 let f = frames.next().unwrap().unwrap();
                 let end = f.0 == END;
-                worker.receive(f).await.unwrap();
+                worker.receive(f).within("worker.receive(f)").await.unwrap();
                 if end {
                     break;
                 }
@@ -79,10 +93,14 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
         if id == 1 {
             let cancel = frames.next().unwrap().unwrap();
             assert_eq!(cancel.0, CANCEL);
-            worker.receive(cancel).await.unwrap();
+            worker
+                .receive(cancel)
+                .within("worker.receive(cancel)")
+                .await
+                .unwrap();
         }
         loop {
-            let frame = replies.recv().await.unwrap();
+            let frame = replies.recv().within("replies.recv()").await.unwrap();
             assert_eq!(frame.1, id);
             let tag = frame.0;
             if tag == CLOSE {

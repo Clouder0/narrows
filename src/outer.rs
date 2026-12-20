@@ -23,6 +23,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod admission;
+#[cfg(fuzzing)]
+pub(crate) mod fuzz;
 mod limits;
 pub(crate) mod server;
 mod status;

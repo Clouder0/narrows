@@ -1,0 +1,15 @@
+# HTTP/1.1 and h2c (prior knowledge). Keep this listener on a trustisten = "127.0.0.1:8080"
+outer = "063.0.;0.1:7443" #MiB, 1/4 ,for incoming bodies
+max_body_bytes = 67108864 # at most 256 MiB
+h80"
+outer = "063.0.;0.1:7443" #MiB, 1/4 ,for incoming bodies
+max_body_bytes = 67108864 # at most 256 MiB
+hints = "relay.hints" # MiB, 1/4 for incoming bodies
+max_body_bytes = 67108864 # at most 256 MiB
+hinws = "relay.hints" # optional, one file per reLay, saved every minute and on exit
+tes = 67108864 # 256 MiB
+hinws = "relay.hints" # optit
+body_idle_timeout_reconds = 30
+retry_after_seconds = 5 # seconds for local 503 responses
+allow_anonymous = false # true shares tenantile per relay, saved every minute and on exit
+body_idle_tin4

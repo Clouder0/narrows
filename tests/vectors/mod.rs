@@ -1,6 +1,7 @@
 //! Golden v1 DATA payloads. Keep transport framing, TLS and socket addresses
 //! outside the capture. Never decode and re-encode a frame before comparing it.
 use crate::outer::Active;
+use crate::test_support::Within;
 use crate::{
     Body, Volume,
     inner::{Inner, Receiver},
@@ -19,7 +20,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::{io, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::{net::TcpListener, sync::mpsc, time::timeout};
+use tokio::{net::TcpListener, sync::mpsc};
 use zstd::stream::raw::{Decoder, Operation};
 
 mod diff;
@@ -82,7 +83,7 @@ impl Lane {
             bytes: vec![],
             frames: Frames::default(),
         };
-        lane.until(HELLO, 0).await;
+        lane.until(HELLO, 0).within("lane.until(HELLO, 0)").await;
         lane
     }
 
@@ -117,7 +118,12 @@ const SSE: &str = concat!(
 // flush. Capture the actual zstd stream and its packed EVENT/DELTAS bytes.
 async fn capture_down(name: &str, body: Body) -> Vec<Frame> {
     tokio::time::pause();
-    let compressed = body.collect().await.unwrap().to_bytes();
+    let compressed = body
+        .collect()
+        .within("body.collect()")
+        .await
+        .unwrap()
+        .to_bytes();
     tokio::time::resume();
     let mut raw = vec![0; 8192];
     let step = Decoder::new()
@@ -133,7 +139,7 @@ async fn capture_down(name: &str, body: Body) -> Vec<Frame> {
         futures_util::stream::iter([Ok(compressed)]).boxed(),
     );
     let mut out = vec![];
-    while let Some(item) = frames.next().await {
+    while let Some(item) = frames.next().within("frames.next()").await {
         out.push(item.unwrap().0);
     }
     out
@@ -186,9 +192,15 @@ async fn route(capture: peer::Capture) {
     outer.report();
     let scheduler = outer.clone();
     let driver = tokio::spawn(async move { scheduler.schedule().await });
-    lanes[1].until(END, 1).await;
+    lanes[1]
+        .until(END, 1)
+        .within("lanes[1].until(END, 1)")
+        .await;
     outer.cancel(&connection, 6);
-    lanes[1].until(CANCEL, 1).await;
+    lanes[1]
+        .until(CANCEL, 1)
+        .within("lanes[1].until(CANCEL, 1)")
+        .await;
     for id in 2..=9 {
         let local = if id <= 6 { id - 1 } else { id };
         outer.upload(&connection, upload(local)).await.unwrap();
@@ -240,16 +252,70 @@ async fn route(capture: peer::Capture) {
 
 #[tokio::test]
 async fn wire_vectors() {
-    let capture = timeout(Duration::from_secs(10), peer::capture())
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(30), route(capture))
-        .await
-        .unwrap();
+    let capture = peer::capture().within("the relay-side capture").await;
+    route(capture)
+        .within_for(Duration::from_secs(30), "the outer and inner routes")
+        .await;
+    format_vector();
+}
+
+// Uncompressed captures of every hop. HELLO carries the fingerprint, so it
+// stays out of the digest; the zstd streams add their frame headers.
+const WIRE: [&str; 7] = [
+    "relay-control",
+    "relay-uploads",
+    "outer-inner-0",
+    "outer-inner-1",
+    "inner-outer-0",
+    "inner-outer-1",
+    "outer-relay",
+];
+const ZSTD_HEADER: usize = 6; // magic, frame header descriptor, window
+
+fn read_vector(name: &str) -> Vec<u8> {
+    let hex = fs::read_to_string(format!("tests/vectors/{name}.hex")).unwrap();
+    let hex: Vec<u8> = hex.bytes().filter(|b| *b != b'\n').collect();
+    hex.chunks(2)
+        .map(|pair| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn format_vector() {
+    let mut digest = blake3::Hasher::new();
+    for name in WIRE {
+        let bytes = read_vector(name);
+        let mut frames = Frames::default();
+        frames.push(&bytes);
+        let mut at = 0;
+        while let Some((frame, size)) = frames.next_sized().unwrap() {
+            if frame.0 != HELLO {
+                digest.update(&bytes[at..at + size]);
+            }
+            at += size;
+        }
+        assert_eq!(at, bytes.len(), "{name}: trailing bytes");
+    }
+    for name in ["inner-outer-0", "inner-outer-1", "outer-relay"] {
+        digest.update(&read_vector(&format!("{name}-zstd"))[..ZSTD_HEADER]);
+    }
+    digest.update(&checkpoint_bytes());
+    let digest = digest.finalize();
+    let fingerprint = &digest.as_bytes()[..8];
+    golden("format", fingerprint);
+
+    assert_eq!(
+        fingerprint, FORMAT,
+        "the wire vectors changed the format fingerprint; run `just vectors-update` \
+         again so HELLO carries the new one"
+    );
 }
 
 #[test]
 fn checkpoint_vectors() {
+    golden("checkpoints", &checkpoint_bytes());
+}
+
+fn checkpoint_bytes() -> Vec<u8> {
     // Pin both sides of each discontinuity, including the repeated stride.
     let mut body = vec![0; 131073];
     blake3::Hasher::new()
@@ -267,5 +333,5 @@ fn checkpoint_vectors() {
             }
         }
     }
-    golden("checkpoints", &out);
+    out
 }

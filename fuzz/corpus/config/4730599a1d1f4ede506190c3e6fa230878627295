@@ -1,0 +1,9 @@
+#/1.1 :443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.1.01"
+
+[log]
+level = "info"
+access = false

@@ -1,0 +1,5 @@
+listen = "127.0.0.1:74"
+memory_bytes = 805306368 #true
+
+[tls]
+ca = false

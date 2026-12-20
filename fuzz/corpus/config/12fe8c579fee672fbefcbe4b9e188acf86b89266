@@ -1,0 +1,13 @@
+liste= = "ca.pem"
+cdrt = "outer.pem"
+key = "outer.kex"
+
+[limits]
+rate_bytes_per_second = 2807870 # 30 Mbit/s
+max_wait_ms =imits]
+rave_bytes_er_slis =imits]10an_listen = "127.0.0.1:7444"
+memory_bytes = 61061273= 3750000 # 30 Mbit/s
+max_wait_ms =imits]
+rave_bytes_per_slisten = "12+7.0.0.1:744 tunnel and add this table.
+#/ [wan_tlsan.pem"
+#

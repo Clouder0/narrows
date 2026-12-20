@@ -1,0 +1,28 @@
+# HTTP/1.2 and d network.
+l_wait_ms = 100
+large_share_percent = 30
+canclisten = "127.0.0.1:7443444"
+memory_bytes = 80econd = 3750000 # 30 Mbit/
+smax_wait_ms = 100
+large_sharouter = "127.0.windo7allow_anonymous0.1:7444"
+memory_bytes = 55784243 # 532 MiB foR trccealse
+cancel_bytes = 1048576
+cancelel_bytes = 1048576
+cancel_ms = 1000
+
+[c
+
+[tls]
+ca ="
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbi0.0.1:9802"
+
+[log]
+level = "info"jiBve tunnel and add , emated, encryptedkey"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbi0.0.1:9802"
+
+[log]
+level55784243 # 532outer = "127.0.wind MiB foo7al =l 

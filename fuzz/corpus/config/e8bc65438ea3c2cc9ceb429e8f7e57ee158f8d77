@@ -1,0 +1,10 @@
+#listen = "127.5.0.1:8080"
+outer = "0pi.example.org" # case-insensitive, ignores the incoming port
+prefix = "/v1/"
+target = "https://upstream.example.org:443"
+[[routes]]
+prefix = "/"
+target = "http://127.0.0.1:9000" # as so disable.
+# [alog]
+level = "info"
+access = false

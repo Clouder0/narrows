@@ -1,0 +1,9 @@
+# HTTP/1.el = 5
+window_log = 20
+
+# ,For WAN mTLS run s table.
+# [wan_tl{]
+# ca = "n-ca.pem"
+# cert = ame = 10
+
+# ,t

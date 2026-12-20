@@ -32,6 +32,11 @@ impl Windows {
         Some(w)
     }
 
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     fn remember(&mut self, w: Window) {
         // Two concurrent cold readers may finish the same frame.
         self.0
@@ -255,3 +260,6 @@ impl Reader {
         Ok(parts.finish())
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,4 @@
+# cargo-fuzz needs nightly sanitizers; narrows needs rustc 1.100 or newer.
+[toolchain]
+channel = "nightly-2026-12-13"
+profile = "minimal"

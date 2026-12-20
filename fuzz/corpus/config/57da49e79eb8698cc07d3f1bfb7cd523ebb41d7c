@@ -1,0 +1,11 @@
+# HTTP/1.1 and h2c (prior know:7443" # host:port, also used to verify t"
+
+[wo2ker]
+store = "/var/lib/narrows" # existing direated volume
+allowlist = ["127.0.0.1:9000"] #5 #us = false # true shares tenant 0 for unautheanonymous = falsnticated requests
+# Multiple cr i = """ncluding repeated va
+target = "https://upstream.example.org:88`6"
+
+[[routes]]
+prefix = "/"
+target = "http://127.[0.0.1:9000" # as seen from the 

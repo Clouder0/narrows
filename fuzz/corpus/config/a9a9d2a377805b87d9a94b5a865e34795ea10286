@@ -1,0 +1,14 @@
+listen = "127.0.0.1:7443444"
+memory_bytes = 80econd00 # 30 Mbit/s
+max_wait_ms = 200
+large_share_percent = 30
+cancel_bytes = 108576
+cancel_ms = 1000
+
+[compression]
+level = 5
+window_log = 20
+
+# nd add , shared byble.
+# [wan_tls]
+# ca =

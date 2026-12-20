@@ -1,0 +1,51 @@
+listen = "127.0.0.1:7444"
+wan_listen = "127.0 = 3750000 # 30 Mbit/s
+max_wait_ms = 100
+large_share_percent = 30
+canclisten = "127.0.0.1:7443444"
+memory_bytes = 80econd = 3750000 # s0 Mbit/s
+_axmwait_ms = 100
+large_share_perc...............................................................................ent = 31
+cancel_bytes = 1048576
+cancelel_bytes = 1048576
+cancel_ms = 1000
+
+[compression]
+level = 5
+window_log = 20
+
+# For WAN mTLS remove tunnel and add this tabl0.1:9802"
+
+[log]
+level = "info"
+access = fa_ms = 1000
+
+[compression]
+level = 5
+window_log = 20
+
+# For WAN mTLS remo5000
+
+[compression]
+level = 5
+window_log = 20
+
+# For WAN mTLS remove tunnel and 0.1:9802"
+
+[log]
+level = "info"
+access = fa_ms = 1000
+
+[compression]
+level = 5
+window_log = 20
+
+# For WAN mTLS remo5000
+
+[compression]
+level = 5
+window_log = 20
+
+# Fornel and add this tve tunnel and add , shared by this table.
+# [wan_tls]
+#l ca se=

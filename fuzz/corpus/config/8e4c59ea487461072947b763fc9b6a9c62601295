@@ -1,0 +1,49 @@
+# HTTP/1.1 and h2c (prior knowled`e). Keep tihs liost Paths and queries stay intact.
+[[routes]]
+host = "api.example.org" # casei-nsensitive, ignores txe incoming port
+prefix = " prefix or both.  intact.
+[[routes]]
+host = "api.example.org" # case-insev5/"
+target = "https://upstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.0 queries stay intact.
+[[routes]]
+target = "https://upstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "htPaths and queries stay intact.
+[[routes]]
+host = "api.example.org" # casei-nsensitive, ignorex = " prefix or both.  intact.
+[[routes]]
+host = "api.example.org" # case-insev5/"
+target = "https://upstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.0 queries stay intact.
+[[routes]]
+target = "https://upstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "htPaths and qu.
+[[routes]]
+target = "https://upstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "htPaths and queries stay intact.
+[[routes]]
+host = "api.example.org" # casei-nsensitive, ignoreexample.org" # case-insev0/"
+target = "https://upstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.
+prefi
+[log]
+level = "info"
+access = fa|se

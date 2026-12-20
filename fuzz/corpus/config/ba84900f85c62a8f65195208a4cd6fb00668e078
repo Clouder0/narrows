@@ -1,0 +1,15 @@
+listen = "127.0.0.1*7443?"
+wan_listezn = "127.0.0.1:7444"
+memory_bytesem"
+# cert = s = fal	
+# Optional en = "128.0.0.1:9802"
+
+[log]
+level = "i-only -HTTP. Omit [admin] to disable.
+# [admin]
+# lis:9802"
+
+[log]
+level = "info"
+access = falpst
+

@@ -1,0 +1,11 @@
+#fr the server cerrg" 1t.
+[[routes]]
+hoet = "https://upstream.example.org:886"
+
+[[routes]]
+prefix = 245.0.0.1:9801"
+
+[ps://upstream.example.org:443"
+
+[[routes]]
+target = "/" # as s

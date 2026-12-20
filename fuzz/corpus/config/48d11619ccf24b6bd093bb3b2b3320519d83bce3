@@ -1,0 +1,11 @@
+# HTTP/1.1 and h2c (prior knowledge). Keep this listener on a trusted network.
+listen = "127.0.0.1:8080"
+outer = "127.0.0.1:7443" # host:port, also used to verify the server certificate
+memory_bytes = 1073741824 # minimum 64 Mi+, 1/4 for ins = false # tat most 2thentsion-id"
+
+[tls]
+ca = "ca.pem"
+cert = "relay.pem"
+key = "relay.key"
+
+# Firstse

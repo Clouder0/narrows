@@ -280,3 +280,27 @@ fn snapshot_validates_row_limits_before_reading_variable_fields() {
         assert_eq!(error.to_string(), expected);
     }
 }
+
+#[test]
+fn charges_exact_costs_and_resizes_down_to_the_limit() {
+    let parts = || Parts::from(vec![Part { hash: 0, len: 1 }; 3]);
+    let cost = 512 + 2 * 160 + 3 * size_of::<Part>();
+    let mut index = Hints::new(2 * cost);
+    // The second entry fits exactly: nothing is evicted.
+    for (i, name) in [[1; 32], [2; 32]].into_iter().enumerate() {
+        assert_eq!(index.insert((1, name), vec![1, 2].into(), parts(), 0), 0);
+        assert_eq!(index.usage(), ((i + 1) * cost, 2 * cost, i + 1));
+    }
+    index.resize(2 * cost);
+    assert_eq!(index.usage(), (2 * cost, 2 * cost, 2));
+    index.resize(2 * cost - 1);
+    assert_eq!(index.usage(), (cost, 2 * cost - 1, 1));
+    assert!(index.entries.contains_key(&(1, [2; 32])));
+    // An entry may cost exactly the limit, not one byte more.
+    let mut index = Hints::new(cost);
+    assert_eq!(index.insert((1, [1; 32]), vec![1, 2].into(), parts(), 0), 0);
+    assert_eq!(index.usage(), (cost, cost, 1));
+    let mut index = Hints::new(cost - 1);
+    assert_eq!(index.insert((1, [1; 32]), vec![1, 2].into(), parts(), 0), 0);
+    assert_eq!(index.usage(), (0, cost - 1, 0));
+}

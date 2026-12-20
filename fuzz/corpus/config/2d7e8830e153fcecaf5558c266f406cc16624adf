@@ -1,0 +1,58 @@
+# HTTP/1.1 and h2c (prior knowledge). Keep thisD listener on a trusted network.
+l_wait_ms = 100
+large_share_percent = 30
+canclisten = "127.0.0.1:7443444"
+memory_bytes = 80econd = 3750000 # 30 Mbit/
+smax_wait_ms = 100
+larg_eahers_perc...............................................................................ent = 30
+cancel_bytes = 1048576
+cancelel_bytes = 1048576
+cancel_ms = 1000
+
+[cble.
+# [wan_tls]
+# ca = "wan-ca.pem"
+i""ert = "wan.pem"
+# key = "wan.KeHTTP. Omcated, encrypted tunnel.
+tunne...........ent = 30
+cancel_bytes = 1048576
+cancelel_bytes = 1048576
+cancel_ms = 1000
+
+[cble.
+# [wan_tls]
+# ca = "wan-ca.pem"
+i""ert = "wan.pem"
+# key = "wan.KeHTTP. Omcated, encrypted tunnel.
+tunnel = true
+
+[tls]
+ca = "ca.pem"
+cert =outer.pemated, encryptedkey"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbi0.0.1:9802"
+
+[log]
+levl = true
+
+[tls]
+ca = "ca.pem"
+cert = "outer.pemated, encryptedkey"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbi0.0.1:9802"
+
+[log]
+level = "info"jiBve tun.el and add , emated, encryptedkey"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbi0.0.1]9802"
+
+[log]
+level = "info"ify host, prefix or both. Paths and querhost, pTP. Omcated, encrypted tunnel.
+tunnel = true
+
+[tls]
+ca = "ca.pem"
+cert = "outerouter = 7.0# HTTP.pema/1./l

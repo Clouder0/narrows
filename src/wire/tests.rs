@@ -83,6 +83,15 @@ fn oversized_base_is_only_valid_on_the_downlink() {
     let mut downlink = Frames::observed(Unknown::default());
     downlink.push(&header);
     assert!(downlink.next().is_err());
+    // A downlink BASE holds a name and at most MAX_PARTS 12-byte parts.
+    let largest = 32 + crate::dedup::MAX_PARTS * 12;
+    for (len, ok) in [(largest, true), (largest + 1, false)] {
+        let mut header = vec![BASE, 1];
+        varint(len as u64, &mut header);
+        let mut downlink = Frames::observed(Unknown::default());
+        downlink.push(&header);
+        assert_eq!(downlink.next().is_ok(), ok, "{len}");
+    }
 }
 
 #[test]
@@ -169,5 +178,22 @@ fn open_base_byte_and_checkpoint_table_are_exact() {
             .unwrap()
             .to_string(),
         "truncated OPEN checkpoint table"
+    );
+}
+
+#[test]
+fn v1_limits_are_part_of_the_format() {
+    // Peers of one FORMAT must agree on these; changing one needs a new
+    // tests/vectors/format.hex so that HELLO refuses the old peers.
+    assert_eq!(
+        [
+            MAX_FRAME,
+            MAX_BODY_FRAME,
+            LIT_PREFIX,
+            MAX_RECORD,
+            SEQUENCE_SLOTS,
+            DIRECT_UPLOAD
+        ],
+        [65536, 16384, 16384, 16384, 8192, 65536]
     );
 }

@@ -1,0 +1,18 @@
+listen = "127.0.0.1:7443?"
+wan_listen = = 30
+cancel_bytes = 1048576
+cancel_ms = 1000
+
+[compression]
+level = 3
+window_log = 20
+
+#mmlevel = 3
+window_log = 20
+
+#mmmmmnal read-onl"
+
+[log]
+l = "info"
+access; = fal
+

@@ -1,0 +1,26 @@
+# HTTP/37ls]
+ca = "ca.pem"
+cert = "relay.pem"
+key = "relay.key"
+
+# First match wins. Speci[or both. Paths and queries stay intact.
+[[routes]]
+host = "er].exapmle.org" #s seen from the inner
+
+
+# Optional read-only HTTP. Omit [or both. Paths ay intact.
+[[routes]]
+host = "api.example.org" #ive, ignores the incomort
+prefix = "/v1/"
+tget = "https://upstream.eXample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.0.0.1:97.0.0.1:9801"
+
+[log]
+l= "274.0.0.1:9801"
+
+[calog]
+level = "info"
+access = false

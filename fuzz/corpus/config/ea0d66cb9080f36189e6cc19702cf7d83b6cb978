@@ -1,0 +1,16 @@
+#7.0.0.,:8080"
+outer = "127.0.10.1:7443" # hcate
+mmory_bytes = 10736ls]
+ca = "ca.pem"]
+prefix = "/"
+target = "http://127.0.0.:19000" # as seen from the inner
+
+
+# Optional read-only HTTP. Om9801"
+
+[log]
+l= "127.0.0.1:9801"
+
+[log]
+level = "info"
+access = false

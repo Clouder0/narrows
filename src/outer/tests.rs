@@ -1,6 +1,7 @@
 //! Drive pacing and stall detection with simulated TCP samples, independent of probing.
 use super::*;
 use crate::RATE;
+use crate::test_support::Within;
 use futures_util::stream;
 use futures_util::{StreamExt, stream::BoxStream};
 
@@ -20,7 +21,10 @@ async fn sender() -> h2::SendStream<Bytes> {
             drop(req);
         }
     });
-    let (mut client, driver) = h2::client::handshake(io).await.unwrap();
+    let (mut client, driver) = h2::client::handshake(io)
+        .within("handshake(io)")
+        .await
+        .unwrap();
     tokio::spawn(driver);
     client
         .send_request(http::Request::post("/narrows/v1").body(()).unwrap(), false)
@@ -74,9 +78,19 @@ async fn sparse_acks_do_not_freeze_admitted_uploads_or_refuse_the_next_open() {
     let outer = Outer::new(OuterLimits::default());
     let active = ready_lane(&outer).await;
     let (relay, _rx, mut control) = connection(&outer);
-    assert_eq!(control.recv().await.unwrap().0, HELLO);
-    outer.upload(&relay, request(1, 1, 200_000)).await.unwrap();
-    assert_eq!(control.recv().await.unwrap().0, ADMIT);
+    assert_eq!(
+        control.recv().within("control.recv()").await.unwrap().0,
+        HELLO
+    );
+    outer
+        .upload(&relay, request(1, 1, 200_000))
+        .within("outer.upload(&relay, request(1, 1, 200_000))")
+        .await
+        .unwrap();
+    assert_eq!(
+        control.recv().within("control.recv()").await.unwrap().0,
+        ADMIT
+    );
     let sample = crate::rate::Sample {
         rate: RATE,
         ..Default::default()
@@ -96,7 +110,11 @@ async fn sparse_acks_do_not_freeze_admitted_uploads_or_refuse_the_next_open() {
     let paced = outer.state.lock().unwrap().paced(RATE);
     let wait = Duration::from_secs_f64(12_336.0 / paced as f64);
     outer.downloaded(1024);
-    outer.upload(&relay, request(2, 2, 100)).await.unwrap();
+    outer
+        .upload(&relay, request(2, 2, 100))
+        .within("outer.upload(&relay, request(2, 2, 100))")
+        .await
+        .unwrap();
     let full = control.try_recv().is_ok_and(|f| f.0 == REFUSED);
     assert!(
         wait < Duration::from_millis(10) && !full,
@@ -195,7 +213,10 @@ async fn receiving_lane(outer: &Outer) -> (Active, mpsc::UnboundedReceiver<Frame
         };
         tokio::select! { _=read=>{}, _=server.accept()=>{} }
     });
-    let (mut client, driver) = h2::client::handshake(io).await.unwrap();
+    let (mut client, driver) = h2::client::handshake(io)
+        .within("handshake(io)")
+        .await
+        .unwrap();
     tokio::spawn(driver);
     let (_response, sender) = client
         .send_request(
@@ -207,7 +228,7 @@ async fn receiving_lane(outer: &Outer) -> (Active, mpsc::UnboundedReceiver<Frame
         .unwrap();
     let active = outer.online(0, sender, [1; 16]).unwrap();
     heartbeat(outer, &active);
-    assert_eq!(rx.recv().await.unwrap().0, HELLO);
+    assert_eq!(rx.recv().within("rx.recv()").await.unwrap().0, HELLO);
     (active, rx)
 }
 
@@ -217,10 +238,18 @@ async fn lone_small_open_reaches_wan_even_when_body_is_pending() {
     let (_lane, mut rx) = receiving_lane(&outer).await;
     let (relay, _data, _ctl) = connection(&outer);
     let start = Instant::now();
-    outer.upload(&relay, request(1, 1, 100)).await.unwrap();
+    outer
+        .upload(&relay, request(1, 1, 100))
+        .within("outer.upload(&relay, request(1, 1, 100))")
+        .await
+        .unwrap();
     tokio::select! {
         _=outer.schedule()=>panic!("scheduler stopped"),
-        frame=rx.recv()=>assert_eq!(frame.unwrap().0, OPEN),
+        frame=rx.recv()=>{
+            let frame = frame.unwrap();
+            assert_eq!(frame.0, OPEN);
+            assert_eq!(outer.state.lock().unwrap().uplink, frame.len() as u64);
+        }
     }
     assert_eq!(start.elapsed(), Duration::ZERO);
 }
@@ -230,7 +259,7 @@ async fn recovery_wakes_pacing_sleep_and_finishes_admitted_body_before_deadline(
     let outer = Outer::new(Default::default());
     let (active, mut rx) = receiving_lane(&outer).await;
     let (relay, _rx, mut ctl) = connection(&outer);
-    assert_eq!(ctl.recv().await.unwrap().0, HELLO);
+    assert_eq!(ctl.recv().within("ctl.recv()").await.unwrap().0, HELLO);
 
     let mut sample = crate::rate::Sample {
         rate: 1000,
@@ -260,25 +289,29 @@ async fn recovery_wakes_pacing_sleep_and_finishes_admitted_body_before_deadline(
         })
         .chain(stream::iter(frames.into_iter().map(Ok)))
         .boxed();
-    outer.upload(&relay, upload).await.unwrap();
-    assert_eq!(ctl.recv().await.unwrap().0, ADMIT);
+    outer
+        .upload(&relay, upload)
+        .within("outer.upload(&relay, upload)")
+        .await
+        .unwrap();
+    assert_eq!(ctl.recv().within("ctl.recv()").await.unwrap().0, ADMIT);
     busy_sample(&outer, &active, &mut sample).await;
     assert_eq!(outer.state.lock().unwrap().rate(RATE), MIN_RATE);
 
     let verify = async {
-        assert_eq!(rx.recv().await.unwrap().0, OPEN);
-        assert_eq!(rx.recv().await.unwrap().0, BODY);
+        assert_eq!(rx.recv().within("rx.recv()").await.unwrap().0, OPEN);
+        assert_eq!(rx.recv().within("rx.recv()").await.unwrap().0, BODY);
         // At the floor the next frame is 145 ms away. A new healthy
         // sample must shorten that wait without gifting a free frame.
         sample.rate = RATE;
         busy_sample(&outer, &active, &mut sample).await;
         let recovered = Instant::now();
-        assert_eq!(rx.recv().await.unwrap().0, BODY);
+        assert_eq!(rx.recv().within("rx.recv()").await.unwrap().0, BODY);
         assert!(Instant::now() > recovered);
         for _ in 0..6 {
-            assert_eq!(rx.recv().await.unwrap().0, BODY);
+            assert_eq!(rx.recv().within("rx.recv()").await.unwrap().0, BODY);
         }
-        assert_eq!(rx.recv().await.unwrap().0, END);
+        assert_eq!(rx.recv().within("rx.recv()").await.unwrap().0, END);
         assert!(Instant::now() < deadline);
     };
     tokio::select! {
@@ -293,18 +326,33 @@ async fn one_stall_notification_per_inactive_period_across_both_lane_ticks() {
     let active = ready_lane(&outer).await;
     let (relay, _rx, mut ctl) = connection(&outer);
     let (other, _data, mut second) = connection(&outer);
-    assert_eq!(ctl.recv().await.unwrap().0, HELLO);
-    assert_eq!(second.recv().await.unwrap().0, HELLO);
+    assert_eq!(ctl.recv().within("ctl.recv()").await.unwrap().0, HELLO);
+    assert_eq!(
+        second.recv().within("second.recv()").await.unwrap().0,
+        HELLO
+    );
     tokio::time::advance(Duration::from_secs(60)).await;
     heartbeat(&outer, &active);
     outer.report();
     assert!(ctl.try_recv().is_err());
-    outer.upload(&relay, request(1, 1, 100)).await.unwrap();
-    outer.upload(&relay, request(2, 2, 200000)).await.unwrap();
-    assert_eq!(ctl.recv().await.unwrap().0, ADMIT);
+    outer
+        .upload(&relay, request(1, 1, 100))
+        .within("outer.upload(&relay, request(1, 1, 100))")
+        .await
+        .unwrap();
+    outer
+        .upload(&relay, request(2, 2, 200000))
+        .within("outer.upload(&relay, request(2, 2, 200000))")
+        .await
+        .unwrap();
+    assert_eq!(ctl.recv().within("ctl.recv()").await.unwrap().0, ADMIT);
     outer.downloaded(RATE);
-    outer.upload(&relay, request(3, 3, 100)).await.unwrap();
-    assert_eq!(ctl.recv().await.unwrap().0, REFUSED);
+    outer
+        .upload(&relay, request(3, 3, 100))
+        .within("outer.upload(&relay, request(3, 3, 100))")
+        .await
+        .unwrap();
+    assert_eq!(ctl.recv().within("ctl.recv()").await.unwrap().0, REFUSED);
     heartbeat(&outer, &active);
     outer.report(); // consume the one-second FULL counters
     tokio::time::advance(Duration::from_secs(10)).await;
@@ -320,6 +368,7 @@ async fn one_stall_notification_per_inactive_period_across_both_lane_ticks() {
             .unwrap();
         let mut state = outer.state.lock().unwrap();
         let stall = state.stall(RATE).unwrap();
+        assert_eq!(state.stalls, 1);
         assert!(!relay.stop.is_cancelled() && !other.stop.is_cancelled());
         assert_eq!(stall.paced, RATE * 9 / 10);
         assert_eq!(stall.pending, [111, 200011]);
@@ -366,12 +415,18 @@ async fn pacing_limited_tcp_cannot_expire_a_busy_link_back_to_the_cap() {
     let outer = Outer::new(OuterLimits::default());
     let active = ready_lane(&outer).await;
     let (relay, _rx, mut control) = connection(&outer);
-    assert_eq!(control.recv().await.unwrap().0, HELLO);
+    assert_eq!(
+        control.recv().within("control.recv()").await.unwrap().0,
+        HELLO
+    );
     outer
         .upload(&relay, request(1, 1, 1_000_000))
         .await
         .unwrap();
-    assert_eq!(control.recv().await.unwrap().0, ADMIT);
+    assert_eq!(
+        control.recv().within("control.recv()").await.unwrap().0,
+        ADMIT
+    );
     let mut sample = crate::rate::Sample {
         rate: 625_000,
         ..Default::default()
@@ -424,7 +479,7 @@ async fn advertise_only_a_live_writer_and_withdraw_the_last_lane() {
     let (relay, _data, mut messages) = connection(&outer);
     let hello = |msg: Frame| {
         assert_eq!(msg.0, HELLO);
-        msg.2[2..] != [0; 16]
+        msg.2[OUTER.len()..] != [0; 16]
     };
     assert!(!hello(messages.try_recv().unwrap()));
     let a = outer.online(0, sender().await, [1; 16]).unwrap();
@@ -468,7 +523,7 @@ async fn registration_between_load_expiry_and_refresh_receives_recovery() {
     let outer = Outer::new(Default::default());
     let lane = ready_lane(&outer).await;
     let (_a, _data, mut first) = connection(&outer);
-    assert_eq!(&first.try_recv().unwrap().2[2..], &[1; 16]);
+    assert_eq!(&first.try_recv().unwrap().2[OUTER.len()..], &[1; 16]);
     tokio::time::advance(crate::transport::DEAD).await;
     let (_b, _more, mut second) = connection(&outer);
     heartbeat(&outer, &lane);
@@ -477,7 +532,7 @@ async fn registration_between_load_expiry_and_refresh_receives_recovery() {
         for volume in [[0; 16], [1; 16]] {
             let frame = rx.try_recv().unwrap();
             assert_eq!(frame.0, HELLO);
-            assert_eq!(frame.2[2..], volume);
+            assert_eq!(frame.2[OUTER.len()..], volume);
         }
         assert!(rx.try_recv().is_err());
     }
@@ -494,19 +549,159 @@ async fn stale_lane_neither_routes_new_uploads_nor_applies_old_pressure() {
     let tenant = (1i64..)
         .find(|n| blake3::hash(&n.to_be_bytes()).as_bytes()[0] & 1 == 0)
         .unwrap();
-    outer.upload(&relay, request(tenant, 1, 100)).await.unwrap();
+    outer
+        .upload(&relay, request(tenant, 1, 100))
+        .within("outer.upload(&relay, request(tenant, 1, 100))")
+        .await
+        .unwrap();
     let pressure = [RATE as u32, 192 << 20, 32].map(u32::to_le_bytes).concat();
     outer.receive(&a, Frame(LOAD, 0, pressure.into())).unwrap();
     tokio::time::advance(crate::transport::DEAD).await;
     heartbeat(&outer, &b);
-    outer.upload(&relay, request(tenant, 2, 100)).await.unwrap();
+    outer
+        .upload(&relay, request(tenant, 2, 100))
+        .within("outer.upload(&relay, request(tenant, 2, 100))")
+        .await
+        .unwrap();
     {
         let state = outer.state.lock().unwrap();
         assert_eq!(state.routes[&1].lane, 0);
         assert_eq!(state.routes[&2].lane, 1);
     }
     tokio::time::advance(crate::transport::DEAD).await;
-    outer.upload(&relay, request(tenant, 3, 100)).await.unwrap();
+    outer
+        .upload(&relay, request(tenant, 3, 100))
+        .within("outer.upload(&relay, request(tenant, 3, 100))")
+        .await
+        .unwrap();
     assert_eq!(data.try_recv().unwrap().1, 3);
     assert!(!outer.report_status().ready);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pacing_recharges_the_unsent_fraction_and_keeps_at_most_flush_credit() {
+    let outer = Outer::new(Default::default());
+    let due = |state: &State| state.pacing.as_ref().unwrap().due;
+    let paced = {
+        let mut state = outer.state.lock().unwrap();
+        let paced = state.paced(RATE);
+        let now = Instant::now();
+        // The first send starts now and takes one second at the paced rate.
+        state.sent(paced, RATE);
+        assert_eq!(due(&state), now + Duration::from_secs(1));
+        // Recovering to twice the rate halves the time left.
+        state.pacing.as_mut().unwrap().rate = paced / 2;
+        assert!(state.accelerate(RATE));
+        assert_eq!(due(&state), now + Duration::from_millis(500));
+        assert!(!state.accelerate(RATE));
+        paced
+    };
+    // Long after `due`, a send may use only FLUSH of idle credit.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let mut state = outer.state.lock().unwrap();
+    state.sent(paced, RATE);
+    let now = Instant::now();
+    assert_eq!(due(&state), now - crate::FLUSH + Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn lane_frames_are_checked_and_only_close_full_refuses() {
+    let outer = Outer::new(Default::default());
+    let active = ready_lane(&outer).await;
+    let (relay, mut data, mut ctl) = connection(&outer);
+    assert_eq!(ctl.recv().within("HELLO").await.unwrap().0, HELLO);
+    for (id, len) in [(1, 12), (0, 11)] {
+        let load = Frame(LOAD, id, vec![0; len].into());
+        assert!(outer.receive(&active, load).is_err(), "{id} {len}");
+    }
+    // A backlog of a tenth of the rate still admits; one byte more is
+    // downlink pressure.
+    let rate = RATE as u32;
+    for (backlog, refusal) in [(rate / 10, None), (rate / 10 + 1, Some(Refusal::Downlink))] {
+        let load = [backlog.to_le_bytes(), [0; 4], [0; 4]].concat();
+        outer.receive(&active, Frame(LOAD, 0, load.into())).unwrap();
+        let mut state = outer.state.lock().unwrap();
+        let (settings, now) = (state.settings, Instant::now());
+        let deadline = now + Duration::from_secs(120);
+        assert_eq!(state.full(1, 100, settings, now, deadline), refusal);
+    }
+    heartbeat(&outer, &active);
+    outer
+        .upload(&relay, request(1, 1, 100))
+        .within("outer.upload(&relay, request(1, 1, 100))")
+        .await
+        .unwrap();
+    // An EVENT whose payload is the FULL code is data, not a refusal.
+    outer
+        .receive(&active, Frame::control(EVENT, 1, &[FULL]))
+        .unwrap();
+    let event = data.recv().within("the EVENT").await.unwrap();
+    assert_eq!((event.0, event.2.as_ref()), (EVENT, &[FULL][..]));
+    assert!(ctl.try_recv().is_err());
+    // An inner never sends OPEN downstream.
+    assert!(
+        outer
+            .receive(&active, Frame::control(OPEN, 1, &[]))
+            .is_err()
+    );
+    outer.downloaded(1000);
+    assert_eq!(outer.state.lock().unwrap().downlink, 1000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_uploads_up_to_the_small_limit_are_timed() {
+    let outer = Outer::new(Default::default());
+    let (_lane, mut rx) = receiving_lane(&outer).await;
+    let (relay, _data, _ctl) = connection(&outer);
+    // Admission size: the relay bytes plus the 11-byte forwarded OPEN. An
+    // upload of exactly SMALL_UPLOAD is timed (anything larger needs RESERVE
+    // while SMALL_UPLOAD equals DIRECT_UPLOAD).
+    let small = crate::queue::SMALL_UPLOAD - 11;
+    for (id, n, timed) in [(1, small, 1)] {
+        // BODY frames of 4 bytes framing each, then a 3-byte END.
+        let mut frames = vec![];
+        let mut left = n - 3;
+        while left > 0 {
+            let len = if left <= 16004 { left - 4 } else { 16000 };
+            frames.push(Frame(BODY, id, vec![0; len].into()));
+            left -= len + 4;
+        }
+        frames.push(Frame::control(END, id, &[]));
+        assert_eq!(frames.iter().map(Frame::len).sum::<usize>(), n);
+        let count = frames.len() as u32;
+        let open = [
+            &(n as u32).to_le_bytes()[..],
+            &count.to_le_bytes(),
+            &1i64.to_le_bytes(),
+        ]
+        .concat();
+        let upload = stream::iter(
+            std::iter::once(Frame(OPEN, id, open.into()))
+                .chain(frames)
+                .map(Ok),
+        )
+        .boxed();
+        outer
+            .upload(&relay, upload)
+            .within("outer.upload(&relay, upload)")
+            .await
+            .unwrap();
+        let ended = async { while rx.recv().await.unwrap().0 != END {} };
+        tokio::select! {
+            _ = outer.schedule() => panic!("scheduler stopped"),
+            _ = ended.within("the upload END on the WAN") => {}
+        }
+        let count = outer
+            .timing
+            .count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(count, timed, "{n}");
+    }
+    // The slowest small upload is reported in seconds.
+    outer
+        .timing
+        .max_us
+        .store(1_500_000, std::sync::atomic::Ordering::Relaxed);
+    let text = outer.report_status().text;
+    assert!(text.contains("small_upload_max_seconds 1.5\n"), "{text}");
 }

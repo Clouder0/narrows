@@ -1,0 +1,6 @@
+# 8MiB
+hints = "re0.1:9801"
+
+[log]
+level = "i'llnfo"
+access = false

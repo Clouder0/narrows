@@ -1,0 +1,2 @@
+GET http://apimp=e*.org:1
+x-tenant-key: t

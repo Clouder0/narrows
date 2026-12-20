@@ -1,5 +1,6 @@
 //! Test final-byte release directly, independent of connection timing.
 use super::*;
+use crate::test_support::Within;
 fn gate() -> Gate {
     Gate {
         expected: *blake3::hash(b"abc").as_bytes(),
@@ -76,7 +77,7 @@ async fn exhausted_workspace_refuses_before_lookup_even_with_free_readers() {
         .receive(Frame(OPEN, 1, open.encode().unwrap()))
         .await
         .unwrap();
-    let Frame(tag, id, code) = replies.recv().await.unwrap();
+    let Frame(tag, id, code) = replies.recv().within("replies.recv()").await.unwrap();
     assert_eq!((tag, id, code.as_ref()), (CLOSE, 1, &[FULL][..]));
     assert_eq!(inner.readers.available_permits(), 32);
     drop(blocker);
@@ -84,7 +85,82 @@ async fn exhausted_workspace_refuses_before_lookup_even_with_free_readers() {
         .receive(Frame(OPEN, 2, open.encode().unwrap()))
         .await
         .unwrap();
-    let Frame(tag, id, bytes) = replies.recv().await.unwrap();
+    let Frame(tag, id, bytes) = replies.recv().within("replies.recv()").await.unwrap();
     assert_eq!((tag, id, bytes.len()), (BASE, 2, 0));
     assert!(inner.store.reserve(inner.store.memory.work).is_some());
+}
+
+#[test]
+fn a_piece_crossing_the_batch_limit_fills_it_and_starts_the_next() {
+    let store = crate::store::Store::default();
+    let mut batch = Batch::default();
+    let mut sent = Vec::new();
+    let data = vec![5; BATCH / 4 * 3];
+    for _ in 0..2 {
+        batch
+            .push(&store, 2 * BATCH, &data, |bytes| {
+                sent.push(bytes.len());
+                Ok(true)
+            })
+            .unwrap();
+    }
+    assert_eq!((sent, batch.bytes.len()), (vec![BATCH], BATCH / 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn small_literal_uploads_reserve_half_a_rebuild_workspace() {
+    let half = REBUILD / 2 + RESPONSE;
+    for (size, available, admitted) in [
+        (1, half, true),
+        (1, half - 1, false),
+        (DIRECT_UPLOAD, half, true),
+        (DIRECT_UPLOAD + 1, half, false),
+    ] {
+        let inner = Arc::new(Inner::new(vec![]));
+        let (mut receiver, _data, mut replies) = crate::test_support::receiver(inner.clone(), 4);
+        let open = crate::test_support::open(1, &vec![b'a'; size]);
+        let blocker = inner
+            .store
+            .reserve(inner.store.memory.work - available)
+            .unwrap();
+        receiver
+            .receive(Frame(OPEN, 1, open.encode().unwrap()))
+            .await
+            .unwrap();
+        if admitted {
+            crate::test_support::wait_while("the rebuild to take the whole workspace", || {
+                inner.store.reserve(1).is_some()
+            })
+            .await;
+            assert!(replies.try_recv().is_err(), "{size}");
+        } else {
+            let Frame(tag, id, code) = replies.recv().within("replies.recv()").await.unwrap();
+            assert_eq!((tag, id, code.as_ref()), (CLOSE, 1, &[FULL][..]), "{size}");
+        }
+        drop(blocker);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_request_needs_a_bare_end_before_any_upstream() {
+    for (tag, data) in [(END, &[1u8][..]), (BODY, &[][..])] {
+        let inner = Arc::new(Inner::new(vec![]));
+        let (mut receiver, _data, mut replies) = crate::test_support::receiver(inner.clone(), 4);
+        let open = Open {
+            size: 0,
+            hash: *blake3::hash(b"").as_bytes(),
+            points: Default::default(),
+            ..crate::test_support::open(1, b"a")
+        };
+        receiver
+            .receive(Frame(OPEN, 1, open.encode().unwrap()))
+            .await
+            .unwrap();
+        receiver
+            .receive(Frame(tag, 1, Bytes::copy_from_slice(data)))
+            .await
+            .unwrap();
+        let Frame(reply, id, _) = replies.recv().within("replies.recv()").await.unwrap();
+        assert_eq!((reply, id), (MISS, 1), "{tag}");
+    }
 }

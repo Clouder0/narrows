@@ -86,7 +86,7 @@ async fn literal_tail(force: bool) {
     let mut frames = Frames::default();
     let mut sent = 0;
     for _ in 0..2 {
-        let chunk = body.next().await.unwrap().unwrap();
+        let chunk = body.next().within("body.next()").await.unwrap().unwrap();
         sent += chunk.len() as u64;
         frames.push(&chunk);
     }
@@ -96,7 +96,7 @@ async fn literal_tail(force: bool) {
     if force {
         // At settlement even the borrowed raw tail must not be yielded.
         assert_eq!(counter.stop(), sent);
-        assert!(body.next().await.is_none());
+        assert!(body.next().within("body.next()").await.is_none());
         drop(body);
         assert_eq!(counter.bytes(), sent);
         assert_eq!(stats.traffic().uplink_bytes(), sent);
@@ -104,7 +104,7 @@ async fn literal_tail(force: bool) {
         return;
     }
     let mut tail = None;
-    while let Some(chunk) = body.next().await {
+    while let Some(chunk) = body.next().within("body.next()").await {
         let bytes = chunk.unwrap();
         frames.push(&bytes);
         tail = Some(bytes.slice(..1));
@@ -130,9 +130,19 @@ async fn cancellation_while_asking_still_sends_the_body_without_retry() {
     let task = peer.attempt(1, Arc::new(()));
     let (id, _, _) = peer.next().await;
     task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(
+        task.within("task to finish")
+            .await
+            .unwrap_err()
+            .is_cancelled()
+    );
     assert_eq!(
-        peer.control.recv().await.unwrap().0,
+        peer.control
+            .recv()
+            .within("peer.control.recv()")
+            .await
+            .unwrap()
+            .0,
         Frame::control(CANCEL, id, &[]).bytes()
     );
     peer.suggest(id);
@@ -163,7 +173,7 @@ async fn ready_releases_source_and_only_stored_adds_a_tenant_scoped_hint() {
     peer.reply(READY, id, Bytes::new());
     peer.reply(MISS, id, Bytes::new());
     peer.headers(id);
-    let response = task.await.unwrap().unwrap();
+    let response = task.within("task to finish").await.unwrap().unwrap();
     assert_eq!(Arc::strong_count(&hold), 1);
     assert!(peer.relay.shared.budget.metadata.used() > 0);
     assert!(peer.relay.shared.hints.lock().unwrap().is_empty());
@@ -176,7 +186,10 @@ async fn ready_releases_source_and_only_stored_adds_a_tenant_scoped_hint() {
         assert_eq!(open.tenant, tenant);
         assert_eq!(open.base == Base::Ask, tenant == 2);
         peer.reply(REFUSED, id, vec![]);
-        assert_eq!(task.await.unwrap().unwrap_err(), Error::Full);
+        assert_eq!(
+            task.within("task to finish").await.unwrap().unwrap_err(),
+            Error::Full
+        );
     }
 }
 
@@ -208,8 +221,13 @@ async fn stored_releases_metadata_before_close() {
             }
             peer.reply(MISS, id, Bytes::new());
             peer.reply(EVENT, id, vec![0, 0, b'x']);
-            let mut response = task.await.unwrap().unwrap();
-            let frame = response.frame().await.unwrap().unwrap();
+            let mut response = task.within("task to finish").await.unwrap().unwrap();
+            let frame = response
+                .frame()
+                .within("response.frame()")
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(frame.into_data().unwrap().as_ref(), b"x");
             assert_eq!((64 << 20) - pool.used(), cost, "{order:?} saved={saved}");
             assert_eq!(peer.relay.stats().misses.load(Relaxed), 0);
@@ -218,7 +236,10 @@ async fn stored_releases_metadata_before_close() {
                 let (second, open, _) = peer.next().await;
                 assert_eq!(open.base == Base::Ask, !saved || tenant == 2);
                 peer.reply(REFUSED, second, vec![]);
-                assert_eq!(next.await.unwrap().unwrap_err(), Error::Full);
+                assert_eq!(
+                    next.within("next to finish").await.unwrap().unwrap_err(),
+                    Error::Full
+                );
             }
             peer.reply(CLOSE, id, vec![OK]);
             bytes(response).await;
@@ -240,7 +261,7 @@ async fn stored_reports_only_hints_displaced_for_space() {
         peer.reply(STORED, id, open.hash.to_vec());
         peer.headers(id);
         peer.reply(CLOSE, id, vec![OK]);
-        bytes(task.await.unwrap().unwrap()).await;
+        bytes(task.within("task to finish").await.unwrap().unwrap()).await;
         assert_eq!(peer.relay.stats().hint_evictions.load(Relaxed), expected);
     }
 }
@@ -253,14 +274,19 @@ async fn stalled_reader_loses_only_its_own_stream_and_sequence_gaps_fail() {
     peer.reply(BASE, id, Bytes::new());
     let (id, _, _) = peer.next().await;
     peer.headers(id);
-    let slow = task.await.unwrap().unwrap();
+    let slow = task.within("task to finish").await.unwrap().unwrap();
     for seq in 0..70 {
         let mut data = vec![seq, 0];
         data.resize(MAX_RECORD, 1);
         peer.reply(EVENT, id, data);
     }
     assert_eq!(
-        peer.control.recv().await.unwrap().0,
+        peer.control
+            .recv()
+            .within("peer.control.recv()")
+            .await
+            .unwrap()
+            .0,
         Frame::control(CANCEL, id, &[]).bytes()
     );
     let task = peer.attempt(2, Arc::new(()));
@@ -268,14 +294,14 @@ async fn stalled_reader_loses_only_its_own_stream_and_sequence_gaps_fail() {
     peer.reply(BASE, second, Bytes::new());
     let (second, _, _) = peer.next().await;
     peer.headers(second);
-    let mut fast = task.await.unwrap().unwrap();
+    let mut fast = task.within("task to finish").await.unwrap().unwrap();
     peer.reply(EVENT, second, vec![0, 0, 1]);
-    let frame = fast.frame().await.unwrap().unwrap();
+    let frame = fast.frame().within("fast.frame()").await.unwrap().unwrap();
     assert_eq!(frame.into_data().unwrap().as_ref(), [1]);
     peer.reply(EVENT, second, vec![2, 0, 3]);
     peer.reply(CLOSE, second, vec![OK]);
-    assert!(fast.frame().await.unwrap().is_err());
-    assert!(slow.collect().await.is_err());
+    assert!(fast.frame().within("fast.frame()").await.unwrap().is_err());
+    assert!(slow.collect().within("slow.collect()").await.is_err());
     assert!(
         peer.relay
             .report()
@@ -294,7 +320,7 @@ async fn dropping_an_unread_response_releases_both_credits() {
     let local = peer.conn.routes.lock().unwrap()[&id].credit.clone();
     let global = peer.relay.shared.budget.responses.clone();
     peer.headers(id);
-    let response = task.await.unwrap().unwrap();
+    let response = task.within("task to finish").await.unwrap().unwrap();
     let mut frames = Frames::default();
     frames.push(&[DELTAS, 2, 7, id as u8, 0, 1, 2, b'x', b'y', b'z']);
     let mut unpack = crate::deltas::Unpack::default();
@@ -305,13 +331,15 @@ async fn dropping_an_unread_response_releases_both_credits() {
         .receive(first, wire, arrival, &peer.relay.shared, tail);
     peer.reply(CLOSE, id, vec![OK]);
     // The attempt returns its slot after forwarding both deliveries.
-    let _slots = timeout(
-        Duration::from_secs(5),
-        peer.relay.shared.slots.acquire_many(MAX_IN_FLIGHT as u32),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let _slots = peer
+        .relay
+        .shared
+        .slots
+        .acquire_many(MAX_IN_FLIGHT as u32)
+        .within("every in-flight slot")
+        .await
+        .unwrap();
+
     let cost = 2 * 192 + 128 + 6 + 7 + 4;
     assert_eq!(local.used(), cost);
     assert_eq!(global.used(), cost);
@@ -358,9 +386,17 @@ async fn no_work_credit_before_scan_or_no_delivery_credit_before_base_is_full() 
         .take(limits.responses, limits.responses)
         .unwrap();
     peer.suggest(id);
-    assert_eq!(task.await.unwrap().unwrap_err(), Error::Full);
     assert_eq!(
-        peer.control.recv().await.unwrap().0,
+        task.within("task to finish").await.unwrap().unwrap_err(),
+        Error::Full
+    );
+    assert_eq!(
+        peer.control
+            .recv()
+            .within("peer.control.recv()")
+            .await
+            .unwrap()
+            .0,
         Frame::control(CANCEL, id, &[]).bytes()
     );
     assert_eq!(shared.budget.work.used(), 0);
@@ -377,7 +413,7 @@ async fn restored_backing_outlives_close_and_both_delivery_queues() {
     peer.headers(id);
     peer.reply(EVENT, id, vec![0, 0, b'x']);
     peer.reply(CLOSE, id, vec![OK]);
-    let mut response = task.await.unwrap().unwrap();
+    let mut response = task.within("task to finish").await.unwrap().unwrap();
     let bytes = response
         .frame()
         .await
@@ -386,7 +422,7 @@ async fn restored_backing_outlives_close_and_both_delivery_queues() {
         .into_data()
         .unwrap();
     assert_eq!(&bytes[..], b"x");
-    assert!(response.frame().await.is_none());
+    assert!(response.frame().within("response.frame()").await.is_none());
     drop(response);
     let budget = &peer.relay.shared.budget;
     assert_eq!(budget.responses.used(), 0);
@@ -430,26 +466,44 @@ async fn reply_pressure_cannot_authorize_a_second_upstream_call() {
                     .take(limits.responses, limits.responses)
                     .unwrap();
                 peer.reply(READY, id, Bytes::new());
-                assert_eq!(task.await.unwrap().unwrap_err(), Error::Disconnected);
+                assert_eq!(
+                    task.within("task to finish").await.unwrap().unwrap_err(),
+                    Error::Disconnected
+                );
             }
             HEADERS => {
                 peer.reply(READY, id, Bytes::new());
                 let _held = budget.work.take(limits.work, limits.work).unwrap();
                 peer.headers(id);
-                assert_eq!(task.await.unwrap().unwrap_err(), Error::Disconnected);
+                assert_eq!(
+                    task.within("task to finish").await.unwrap().unwrap_err(),
+                    Error::Disconnected
+                );
             }
             _ => {
                 peer.headers(id);
-                let reply = task.await.unwrap().unwrap();
+                let reply = task.within("task to finish").await.unwrap().unwrap();
                 let _held = budget
                     .responses
                     .take(limits.responses, limits.responses)
                     .unwrap();
                 peer.reply(EVENT, id, vec![0, 0, b'x']);
-                assert!(reply.into_body().collect().await.is_err());
+                assert!(
+                    reply
+                        .into_body()
+                        .collect()
+                        .within("collect()")
+                        .await
+                        .is_err()
+                );
             }
         }
-        let (cancel, meter) = peer.control.recv().await.unwrap();
+        let (cancel, meter) = peer
+            .control
+            .recv()
+            .within("peer.control.recv()")
+            .await
+            .unwrap();
         assert_eq!(cancel, Frame::control(CANCEL, id, &[]).bytes());
         drop(meter);
         assert_eq!(peer.relay.stats().traffic().before_full_bytes, 0);

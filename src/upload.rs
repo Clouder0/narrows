@@ -300,21 +300,21 @@ impl Expansion {
         };
         self.decoded.resize(MAX_LITERAL + 1, LIT_RAW);
         let dst = &mut self.decoded[1..charge(data).min(MAX_LITERAL + 1)];
-        // usingDict auto-detects a formatted dictionary. Such a magic
-        // number can also be arbitrary body data. Force raw prefix mode
-        // there, with a context scoped to this borrow.
-        let n =
-            if prefix.starts_with(&zstd_safe::MAGIC_DICTIONARY.to_le_bytes()) || prefix.len() < 8 {
-                let mut ctx = DCtx::default();
-                ctx.ref_prefix(prefix)
-                    .map_err(|_| invalid("cannot set LIT decompression prefix"))?;
-                ctx.decompress(dst, frame)
-            } else {
-                self.ctx
-                    .get_or_insert_default()
-                    .decompress_using_dict(dst, frame, prefix)
-            }
-            .map_err(|_| invalid("LIT decompression failed"))?;
+        // usingDict auto-detects a formatted dictionary (8 bytes or more
+        // starting with its magic number; anything shorter is raw content).
+        // Such a magic number can also be arbitrary body data. Force raw
+        // prefix mode there, with a context scoped to this borrow.
+        let n = if prefix.starts_with(&zstd_safe::MAGIC_DICTIONARY.to_le_bytes()) {
+            let mut ctx = DCtx::default();
+            ctx.ref_prefix(prefix)
+                .map_err(|_| invalid("cannot set LIT decompression prefix"))?;
+            ctx.decompress(dst, frame)
+        } else {
+            self.ctx
+                .get_or_insert_default()
+                .decompress_using_dict(dst, frame, prefix)
+        }
+        .map_err(|_| invalid("LIT decompression failed"))?;
         Ok(&self.decoded[..n + 1])
     }
 }

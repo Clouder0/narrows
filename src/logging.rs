@@ -95,3 +95,6 @@ macro_rules! narrows_log {
         }
     }};
 }
+
+#[cfg(test)]
+mod tests;

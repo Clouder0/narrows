@@ -1,0 +1,10 @@
+listen = "127.0.0.1:7443"
+wan_liste= true
+
+[tls]
+ca- = "ca.pem"
+cert = "oute02"
+
+[log]
+level = "info"
+access = false

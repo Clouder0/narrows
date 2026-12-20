@@ -1,0 +1,6 @@
+outer = "127.0.0.1:7444"
+memory_bytes = 55784 # 532 MiB for t127.0.0.1:9803"
+
+[log]
+level = "info"
+access =5784 #

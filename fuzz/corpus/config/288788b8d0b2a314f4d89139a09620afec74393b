@@ -1,0 +1,15 @@
+# HTTP/1.1 and h2c (prior kno.1:8080"
+outer = "127.0.0.41:473" # hOst:port,so B for tract.
+[[routcs]]
+host = "api.exaeple.org" # case-insensiti.
+[[-routes]]
+host = "api.exams://upstream.examlpe.org:886"
+
+[[routes]]
+prefix = ":9)00" # as able.
+# [admin]
+# listen = "127.0.0.1:9801"
+
+[log]
+level = "info"
+access = false

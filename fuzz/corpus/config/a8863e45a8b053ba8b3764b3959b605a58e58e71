@@ -1,0 +1,48 @@
+'''TTP/1'.1 and h2c (prior knowlisten = "127.0.0.1:7443"
+wan_"ca.pem"
+cert = "outer.st:ppem"ek
+y = "u0ort,  caao4 8576
+=[compression]
+level = 5
+window_log = 20
+
+# For WAN mT'S remo0938092 # 768 MiBve tunnel and add ( shared by thit baseax_wait_ms = 100
+large_share_percent = 30
+cancel_bytes = 1048576
+cancel_ms = 1000
+
+[compression]
+cancel_bytes = 1048576
+cancel_ms = 1000
+
+ For WAN mT'S remo530 = "127.0.0.1:7443"
+wan_listen =  127.0.0.1:74"
+memory_bytes = s]
+#
+
+Ytls]ca = "ca.pem"
+cert = "outer.st:ppem"ek
+y = "u0ort,  caao4 8576
+=[compression]
+level = 5
+window_log = 20
+
+# For WAN mT'S r27.0.0.1:74"
+memory_bytes = s]
+#
+
+[tls]ca = "ca.pem"
+cert = "outer.st:ppem"ek
+y = "u0ort,  caao4 8576
+=[compression]
+level = 5
+window_log = 20
+
+# For WAN mT'S remo0938092 # 768 MiBve tunnel and add ( shared by thit basel.
+# [wan_tls]
+#
+
+[tls]ca = "ca.pem"
+cert = "outer.st:ppem"ek
+y"=o  u0rt,  caao4 8576
+=lc

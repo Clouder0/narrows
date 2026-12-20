@@ -1,0 +1,7 @@
+listen = "127.0.0.1:7443" 
+
+[compression]
+level = 6
+wihdow_log = 20
+
+# For WAN mnerca =

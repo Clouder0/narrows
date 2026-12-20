@@ -1,7 +1,11 @@
 //! Exercise the actual proxy policy and timers without waiting on the network.
 use super::*;
+#[path = "../../../../tests/support/wait.rs"]
+#[allow(dead_code)]
+mod wait;
 use http_body_util::StreamBody;
 use hyper::body::Frame;
+use wait::Within;
 
 fn proxy() -> Proxy {
     let mut config = Config::parse(include_str!("../../../../examples/relay.toml")).unwrap();
@@ -31,7 +35,7 @@ async fn idle_between_data_chunks_and_window_credit() {
     assert_eq!(proxy.inbound.windows.used(), 0);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(2);
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|data| (data, rx))
+        rx.recv().within("rx.recv()").await.map(|data| (data, rx))
     });
     let body = StreamBody::new(Box::pin(stream));
     let request = Request::post("/")
@@ -61,4 +65,40 @@ async fn idle_between_data_chunks_and_window_credit() {
         assert_eq!(proxy.inbound.timeouts.load(Relaxed), 1);
     }
     assert_eq!(proxy.inbound.bodies.used(), 0);
+}
+
+#[test]
+fn access_outcome_names_a_failure_else_the_costliest_path() {
+    let mut log = Access::new(&Method::POST, false);
+    // A request that never finished is a cancel.
+    assert_eq!(log.outcome(), "CANCEL");
+    log.outcome = None;
+    assert_eq!(log.outcome(), "LIT");
+    log.traffic.copy_bytes = 1;
+    assert_eq!(log.outcome(), "COPY");
+    log.traffic.base_bytes = 1;
+    assert_eq!(log.outcome(), "BASE");
+    log.traffic.resend_bytes = 1;
+    assert_eq!(log.outcome(), "MISS");
+    log.outcome = Some("DOWN");
+    assert_eq!(log.outcome(), "DOWN");
+}
+
+#[tokio::test]
+async fn body_buffers_charge_exactly_the_declared_length() {
+    let proxy = proxy();
+    let mut log = Access::new(&Method::POST, false);
+    let body = http_body_util::Full::new(Bytes::from(vec![7; 100_000]));
+    let (chunks, charge) = proxy.read(body, &mut log).await.unwrap();
+    let lens: Vec<_> = chunks.iter().map(Bytes::len).collect();
+    assert_eq!(lens, [65_536, 34_464]);
+    assert_eq!(charge.bytes(), 100_000);
+    // A chunk that overflows the buffer fills it and continues in the next.
+    let frames = [40_000, 40_000].map(|n| {
+        Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(Bytes::from(vec![7; n])))
+    });
+    let body = http_body_util::StreamBody::new(futures_util::stream::iter(frames));
+    let (chunks, _) = proxy.read(body, &mut log).await.unwrap();
+    let lens: Vec<_> = chunks.iter().map(Bytes::len).collect();
+    assert_eq!(lens, [65_536, 14_464]);
 }

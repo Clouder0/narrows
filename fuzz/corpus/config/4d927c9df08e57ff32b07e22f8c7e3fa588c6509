@@ -1,0 +1,11 @@
+# HTTsted network.
+listen = "127.0.0.1:8080"
+outer = "127.0.0.1:7443" # port, also used to verify the sees bk.073741824 # minimum 64 MiB, 1/g repeated va
+target = "https://upstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.0lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll:9000" # as seen from the inner
+
+
+# t0.0false

@@ -1,0 +1,16 @@
+# HTTP/1.1 and h2c (prio). Keep this listener oueries stay intact.
+[[routes]]
+host = "api.example.org" # case-insensitive,tesnores the incoming port
+prefix = "/v2/"
+target = "https://upstream.eXXXXXXXXXXXXXXXXXXxample.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.0.0.1:9000" # as seen from the inner
+
+
+#, inclnal read-only HTTP.Omit [admin] to disa"
+
+[log]
+level = "info"
+access = false

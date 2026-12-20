@@ -45,8 +45,35 @@ pub(super) struct Log {
     pub capacity: usize,
     pub file_bytes: u64,
     read_only: bool,
-    #[cfg(test)]
+    // Tests and fuzzing run on a set clock.
+    #[cfg(any(test, fuzzing))]
     pub time: Option<u64>,
+}
+
+// Checkpoints restored so far, for the store fuzz target's report.
+#[cfg(fuzzing)]
+pub(super) static RESTORED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// One process per store: a second open fails at once.
+#[cfg(not(test))]
+fn lock(dir: &File) -> io::Result<()> {
+    Ok(dir.try_lock()?)
+}
+
+// The test process also spawns children (crash and power tests) while other
+// tests reopen their stores. Between fork and exec a child holds a copy of
+// every descriptor, a store's directory lock included: wait that out.
+#[cfg(test)]
+fn lock(dir: &File) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match dir.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1))
+            }
+            result => return Ok(result?),
+        }
+    }
 }
 
 pub(super) fn capacity(bytes: u64, file_bytes: u64) -> usize {
@@ -84,8 +111,27 @@ fn replace_with(
         .write(true)
         .open(&temp)?;
     write(&mut file)?;
+    #[cfg(test)]
+    super::tests::crash::at(
+        if name == "volume" { "volume" } else { "index" },
+        file.metadata()?.len(),
+        |tear| match tear {
+            super::tests::crash::Tear::Prefix(keep) => file.set_len(keep),
+            super::tests::crash::Tear::Hole(_) => unreachable!("files tear as prefixes"),
+        },
+    );
     file.sync_all()?;
     fs::rename(temp, root.join(name))?;
+    #[cfg(test)]
+    super::tests::crash::at(
+        if name == "volume" {
+            "volume-renamed"
+        } else {
+            "index-renamed"
+        },
+        0,
+        |_| Ok(()),
+    );
     dir.sync_all()?;
     #[cfg(test)]
     super::tests::power::durable(&root.join(name));
@@ -144,7 +190,7 @@ impl Log {
 
     pub fn discover_at(root: &Path, time: Option<u64>) -> io::Result<(Volume, Self)> {
         let dir = File::open(root)?;
-        dir.try_lock()?;
+        lock(&dir)?;
         if root.join("invalid").try_exists()? {
             invalidate(root, &dir)?;
         }
@@ -250,7 +296,7 @@ impl Log {
             capacity,
             file_bytes: FILE_BYTES,
             read_only: false,
-            #[cfg(test)]
+            #[cfg(any(test, fuzzing))]
             time,
         };
         log.persist()?;
@@ -269,7 +315,7 @@ impl Log {
 
     pub fn now(&mut self) -> u64 {
         let time = now();
-        #[cfg(test)]
+        #[cfg(any(test, fuzzing))]
         let time = self.time.unwrap_or(time);
         self.backwards |= self.last.saturating_sub(time) > CLOCK_TOLERANCE;
         self.last = self.last.max(time);
@@ -386,6 +432,15 @@ impl Log {
             id
         };
         let offset = self.ends[&file];
+        #[cfg(test)]
+        super::tests::crash::at("append", buf.len() as u64, |tear| {
+            let mut torn = buf.to_vec();
+            match tear {
+                super::tests::crash::Tear::Prefix(keep) => torn.truncate(keep as usize),
+                super::tests::crash::Tear::Hole(hole) => torn[hole].fill(0),
+            }
+            self.segments[&file].file.write_all_at(&torn, offset as u64)
+        });
         if let Err(e) = self.segments[&file].file.write_all_at(buf, offset as u64) {
             if let Some(exp) = group {
                 self.groups.remove(&exp);
@@ -415,6 +470,8 @@ impl Log {
     pub fn unlink(&mut self) -> io::Result<()> {
         self.windows = Default::default();
         while let Some(&id) = self.retiring.first() {
+            #[cfg(test)]
+            super::tests::crash::at("unlink", 0, |_| Ok(()));
             fs::remove_file(&self.segments[&id].path)?;
             self.segments.remove(&id);
             self.ends.remove(&id);
@@ -523,6 +580,15 @@ impl Store {
 }
 #[cfg(test)]
 impl Log {
+    pub(super) fn head_for_test(&self) -> Option<u32> {
+        self.head
+    }
+    pub(super) fn groups_for_test(&self) -> BTreeMap<u64, u32> {
+        self.groups.clone()
+    }
+    pub(super) fn path_for_test(&self, id: u32) -> &Path {
+        &self.segments[&id].path
+    }
     pub(super) fn disable_writes_for_test(&mut self) {
         self.read_only = true;
     }

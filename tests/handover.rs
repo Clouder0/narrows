@@ -11,9 +11,9 @@ use std::{
     collections::HashMap,
     io::{self, BufRead, BufReader},
     net::SocketAddr,
-    time::Duration,
 };
 use support::server::{full, serve, stream};
+use support::{Within, wait_while};
 use tokio::{net::TcpListener, sync::mpsc};
 use zstd::stream::raw::{Decoder, Operation};
 
@@ -97,7 +97,7 @@ fn next(buf: &[u8]) -> Option<(u8, usize, Bytes, usize)> {
 }
 
 async fn link(wan: &TcpListener) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<(u8, usize, Bytes)>) {
-    let (socket, addr) = wan.accept().await.unwrap();
+    let (socket, addr) = wan.accept().within("wan.accept()").await.unwrap();
     let (mut client, connection) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(socket))
             .await
@@ -112,7 +112,12 @@ async fn link(wan: &TcpListener) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<(u8, 
     let request = http::Request::post(format!("http://{addr}/narrows/v1"))
         .body(body)
         .unwrap();
-    tx.send(vec![1, 0, 2, 1, 1]).await.unwrap();
+    let mut hello = vec![1, 0, 9];
+    hello.extend(support::hello(1));
+    tx.send(hello)
+        .within("the WAN request body to take HELLO")
+        .await
+        .unwrap();
     let mut body = client.send_request(request).await.unwrap().into_body();
     let (send, mut replies) = mpsc::channel(512);
     tokio::spawn(async move {
@@ -148,8 +153,8 @@ async fn link(wan: &TcpListener) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<(u8, 
             }
         }
     });
-    let (tag, id, hello) = replies.recv().await.unwrap();
-    assert_eq!((tag, id, &hello[..2]), (1, 0, &[1, 2][..]));
+    let (tag, id, hello) = replies.recv().within("the inner HELLO").await.unwrap();
+    assert_eq!((tag, id, &hello[..9]), (1, 0, &support::hello(2)[..]));
     (tx, replies)
 }
 
@@ -176,12 +181,8 @@ async fn restart_reads_prefix_literals_by_copy() {
         let binary = env!("CARGO_BIN_EXE_narrows");
         let wan = support::listener().await;
         let mut child = support::start_inner(binary, wan.local_addr().unwrap(), root, target);
-        let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
-        assert!(
-            log.by_ref()
-                .map_while(Result::ok)
-                .any(|s| s.contains("ready"))
-        );
+        let log = support::Lines::new(child.stderr.take().unwrap(), |_| {});
+        log.find("ready");
         let uuid = std::fs::read(root.join("volume")).unwrap()[4..20].to_vec();
         assert_eq!(volume.get_or_insert(uuid.clone()), &uuid);
         let (tx, mut rx) = link(&wan).await;
@@ -194,11 +195,14 @@ async fn restart_reads_prefix_literals_by_copy() {
             frame(3, 1, &compressed, &mut bytes);
             frame(4, 1, &[], &mut bytes);
         }
-        tx.send(bytes).await.unwrap();
+        tx.send(bytes)
+            .within("the WAN request body to take an upload")
+            .await
+            .unwrap();
         let mut reply = vec![];
         let mut stored = false;
         loop {
-            let (tag, id, payload) = rx.recv().await.unwrap();
+            let (tag, id, payload) = rx.recv().within("rx.recv()").await.unwrap();
             assert_eq!(id, 1);
             match tag {
                 5 | 13 => {}
@@ -217,22 +221,19 @@ async fn restart_reads_prefix_literals_by_copy() {
         }
         drop(child);
         // Wait for the worker to see socket EOF and release the volume.
-        std::fs::File::open(root).unwrap().lock().unwrap();
+        let volume = std::fs::File::open(root).unwrap();
+        wait_while("the volume lock held", || volume.try_lock().is_err()).await;
     }
 }
 
 #[tokio::test]
 async fn switch_with_inflight_upload_and_unfinished_response() {
-    tokio::time::timeout(Duration::from_secs(20), run(false))
-        .await
-        .unwrap();
+    run(false).await;
 }
 #[tokio::test]
 #[ignore = "manual throughput measurement"]
 async fn steady() {
-    tokio::time::timeout(Duration::from_secs(30), run(true))
-        .await
-        .unwrap();
+    run(true).await;
 }
 
 async fn run(measure: bool) {
@@ -280,16 +281,23 @@ async fn run(measure: bool) {
             }
         }
     });
-    assert!(log.recv().await.unwrap().contains("ready"));
+    assert!(
+        log.recv()
+            .within("a log line")
+            .await
+            .unwrap()
+            .contains("ready")
+    );
     let (tx, mut rx) = link(&wan).await;
     let _other = link(&wan).await;
     tx.send(upload(target, 1, b"old", false, "/hold", true))
+        .within("the WAN request body to take an upload")
         .await
         .unwrap();
     let mut first = false;
     let mut stored = false;
     while !first || !stored {
-        let (tag, id, payload) = rx.recv().await.unwrap();
+        let (tag, id, payload) = rx.recv().within("rx.recv()").await.unwrap();
         assert_eq!(id, 1);
         match tag {
             8 => {
@@ -314,12 +322,13 @@ async fn run(measure: bool) {
                 kill_process(Pid::from_raw(child.id() as i32).unwrap(), Signal::HUP).unwrap();
             }
             tx.send(upload(target, id, b"old", true, "/", true))
+                .within("the WAN request body to take an upload")
                 .await
                 .unwrap();
             let mut reply = vec![];
             let mut stored = false;
             loop {
-                let (tag, i, payload) = rx.recv().await.unwrap();
+                let (tag, i, payload) = rx.recv().within("rx.recv()").await.unwrap();
                 assert_eq!(i, id);
                 match tag {
                     5 | 13 => {}
@@ -345,8 +354,20 @@ async fn run(measure: bool) {
                 }
             }
         }
-        assert!(log.recv().await.unwrap().contains("switching"));
-        assert!(log.recv().await.unwrap().contains("ready"));
+        assert!(
+            log.recv()
+                .within("a log line")
+                .await
+                .unwrap()
+                .contains("switching")
+        );
+        assert!(
+            log.recv()
+                .within("a log line")
+                .await
+                .unwrap()
+                .contains("ready")
+        );
         assert!(successes > 320);
         println!(
             "elapsed_ms={} total={total} hits={successes} full={full} base=0 miss=0",
@@ -364,12 +385,14 @@ async fn run(measure: bool) {
             "/refused",
             true,
         ))
+        .within("the WAN request body to take an upload")
         .await
         .unwrap();
-        let (tag, id, code) = rx.recv().await.unwrap();
+        let (tag, id, code) = rx.recv().within("rx.recv()").await.unwrap();
         assert_eq!((tag, id, &code[..]), (11, 99, &[2][..]));
         assert!(
             log.recv()
+                .within("a log line")
                 .await
                 .unwrap()
                 .contains("refused upstream target")
@@ -383,19 +406,33 @@ async fn run(measure: bool) {
         // response. Then perform the real switch on the same connection.
         std::fs::create_dir(root.join("pending")).unwrap();
         kill_process(Pid::from_raw(child.id() as i32).unwrap(), Signal::HUP).unwrap();
-        assert!(log.recv().await.unwrap().contains("switching"));
-        assert!(log.recv().await.unwrap().contains("handover aborted"));
+        assert!(
+            log.recv()
+                .within("a log line")
+                .await
+                .unwrap()
+                .contains("switching")
+        );
+        assert!(
+            log.recv()
+                .within("a log line")
+                .await
+                .unwrap()
+                .contains("handover aborted")
+        );
         assert!(!root.join("index.1").exists());
         std::fs::remove_dir(root.join("pending")).unwrap();
         tx.send(upload(target, 2, b"new", false, "/", false))
+            .within("the WAN request body to take an upload")
             .await
             .unwrap();
         // A round trip on the same connection proves OPEN 2 preceded SIGHUP.
         tx.send(upload(target, 3, b"old", true, "/", true))
+            .within("the WAN request body to take an upload")
             .await
             .unwrap();
         loop {
-            let (tag, id, payload) = rx.recv().await.unwrap();
+            let (tag, id, payload) = rx.recv().within("rx.recv()").await.unwrap();
             assert_eq!(id, 3);
             assert!(matches!(tag, 5 | 8 | 10 | 11 | 13));
             if tag == 11 {
@@ -404,21 +441,38 @@ async fn run(measure: bool) {
             }
         }
         kill_process(Pid::from_raw(child.id() as i32).unwrap(), Signal::HUP).unwrap();
-        assert!(log.recv().await.unwrap().contains("switching"));
+        assert!(
+            log.recv()
+                .within("a log line")
+                .await
+                .unwrap()
+                .contains("switching")
+        );
         for id in 4..=19 {
             tx.send(upload(target, id, b"new", true, "/", true))
+                .within("the WAN request body to take an upload")
                 .await
                 .unwrap();
         }
         for id in 4..=19 {
-            let (tag, reply, bytes) = rx.recv().await.unwrap();
+            let (tag, reply, bytes) = rx.recv().within("rx.recv()").await.unwrap();
             assert_eq!((tag, reply, &bytes[..]), (11, id, &[3][..]));
         }
-        tx.send(vec![4, 2, 0]).await.unwrap();
-        assert!(log.recv().await.unwrap().contains("ready"));
+        tx.send(vec![4, 2, 0])
+            .within("tx.send(vec![4, 2, 0])")
+            .await
+            .unwrap();
+        assert!(
+            log.recv()
+                .within("a log line")
+                .await
+                .unwrap()
+                .contains("ready")
+        );
         for id in 20..=51 {
             let body = if id < 36 { b"new" } else { b"old" };
             tx.send(upload(target, id, body, true, "/", true))
+                .within("the WAN request body to take an upload")
                 .await
                 .unwrap();
         }
@@ -426,7 +480,7 @@ async fn run(measure: bool) {
         let mut committed = std::collections::HashSet::new();
         let mut closed = std::collections::HashSet::new();
         while closed.len() < 33 {
-            let (tag, id, payload) = rx.recv().await.unwrap();
+            let (tag, id, payload) = rx.recv().within("rx.recv()").await.unwrap();
             assert!(id == 2 || (20..=51).contains(&id));
             let body = if id < 36 { b"new" } else { b"old" };
             match tag {
@@ -451,9 +505,15 @@ async fn run(measure: bool) {
     }
     assert!(root.join("index.1").exists());
     release.cancel();
-    let (tag, id, bytes) = rx.recv().await.unwrap();
+    let (tag, id, bytes) = rx.recv().within("rx.recv()").await.unwrap();
     assert_eq!((tag, id, &bytes[1..]), (10, 1, &b"last"[..]));
-    let (tag, id, bytes) = rx.recv().await.unwrap();
+    let (tag, id, bytes) = rx.recv().within("rx.recv()").await.unwrap();
     assert_eq!((tag, id, &bytes[..]), (11, 1, &[0][..]));
-    assert!(log.recv().await.unwrap().contains("drained"));
+    assert!(
+        log.recv()
+            .within("a log line")
+            .await
+            .unwrap()
+            .contains("drained")
+    );
 }

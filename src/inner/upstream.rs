@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use http::HeaderMap;
 #[derive(Clone)]
 pub(super) struct Upstream {
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub(super) dial: Option<std::net::SocketAddr>,
     pub(super) tls: TlsConnector,
     remote_write: Duration,
@@ -28,7 +28,7 @@ pub(super) struct Upstream {
 impl Upstream {
     pub(super) fn new(write_ms: std::num::NonZeroU32) -> Self {
         Upstream {
-            #[cfg(test)]
+            #[cfg(any(test, fuzzing))]
             dial: None,
             tls: upstream_tls(RootCertStore::from_iter(
                 webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
@@ -118,7 +118,7 @@ pub(super) async fn send_upstream(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let host = open.target.host();
     let socket = tokio::time::timeout_at(deadline, async {
-        #[cfg(test)]
+        #[cfg(any(test, fuzzing))]
         if let Some(addr) = upstream.dial {
             return TcpStream::connect(addr).await;
         }

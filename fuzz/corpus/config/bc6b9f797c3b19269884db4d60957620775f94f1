@@ -1,0 +1,5 @@
+outer = "127.0.0.1:7444"
+memory_bytes = 557842432 # 5N mTLS r[emuter.example.org"
+
+[tunnel]
+stoxe = "/var/lib/narro" # existing directorel af= ssse

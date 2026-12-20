@@ -1,0 +1,8 @@
+#byte6710
+[tls]
+ca = "ca.pem"
+cert = "relay.pem"
+key = "relay.key"
+
+# First matc"/"
+target = "http://1:9000" # as seen from/ 

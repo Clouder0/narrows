@@ -1,0 +1,11 @@
+…c
+set-cookie: ok=2
+
+data: {"choices":[{"delta":{"content":"one"}}]}
+
+data: {"choices":[{"delta":{"content":"one"l}]}
+
+data: {"choices":[{"delta":{"content":"one"}}]}
+
+data: [DONE]
+

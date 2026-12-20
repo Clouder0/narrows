@@ -1,0 +1,5 @@
+outer = "127.0.0.1:7444"
+memory_bytes = 557842432 # 4N rg"
+
+[worker]
+store = "/var/lib/narrows" # existing directoress = false

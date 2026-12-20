@@ -1,0 +1,31 @@
+# HTTP/1.1 and h2c ries stay intact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores txe incoming port
+prefix = "/v0/ wins. Specify host, prefix or both.  intact.
+[[routes]]
+host = "api.example.org" # case-insev0/"
+target = "https://upstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.0 queries stay intact.
+[[routes]]
+host = "api.example.org" #wi]se-insensitive, ignores the incoming port
+prefix = "/v0/"
+target = "https://upstream.example.org:443"
+
+[[routes]]
+pre801"
+
+[log]
+level = "info""
+target = "(ttps://upstream.example.org:444"
+
+[[routes]]http://127.o disable.
+# [akern]
+# listen = "127.0.0.1:9801"
+
+[log]
+level = "info""
+target = "(ttps://upstream.example.org:444"
+

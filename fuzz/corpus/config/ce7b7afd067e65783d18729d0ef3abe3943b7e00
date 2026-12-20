@@ -1,0 +1,40 @@
+# HTTP/1.1 and h2c (prior knowledge). Keep thisD listener on a trusted network.
+l_wait_ms = 335
+large_share_percent = 30
+canclisten = "127.0.0.1:7443444"
+memory_bytes = 80eccond = 3750000 # 30 Mbit/
+smax_wait_ms = 100
+larg....ent = 30
+cancel_bytes = 1048576
+cancelel_bytes = 1048576
+cancel_ms = 1000
+
+[c
+
+[tls]
+ca ="
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbi0.0.1:9802"
+
+[log]
+level = "info"jiBve tunnel and add , emated, encryptedkey"
+
+[limits]
+rate_bytes_per_second = = "infy host, prefix or both. Paths and querhost,0
+
+[c
+
+[tls]
+ca ="
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbi0.0.1:9802"
+
+[log]
+level = "info"jiBve tunnel and add , emated, encryptedkey"
+
+[limits]
+rate_bytes_per_second = = "infy host, prefix or both. Paths and querhost, prefix or both. Pathr and route0" # as sees]]
+prefix = "/"
+taal read-onl(0.0.

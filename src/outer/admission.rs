@@ -18,7 +18,7 @@ pub(super) fn wan_bytes(bytes: usize, frames: usize, local: u64, id: u64) -> io:
     Ok(bytes - frames * width(local) + frames * width(id))
 }
 
-fn checked(
+pub(super) fn checked(
     local: u64,
     stream: BoxStream<'static, io::Result<Frame>>,
 ) -> BoxStream<'static, io::Result<Frame>> {

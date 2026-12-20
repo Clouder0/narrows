@@ -51,7 +51,7 @@ tokio = { version = "1.54.2", features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(fuzzing)'] }
 
 [lints.clippy]
 dbg_macro = "deny"

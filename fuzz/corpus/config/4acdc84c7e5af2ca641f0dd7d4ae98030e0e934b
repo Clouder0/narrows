@@ -1,0 +1,17 @@
+#bytes = 67108864 # at most  503 responses
+allow_anonymous = false # true shares tenant 0 ftialsion-id"
+
+[tls]
+ca = "ca.pem"
+cert = "-elay.pem"
+key = "relay.key"
+
+# Firx =/"
+target = "http://063.0.0.1:9000" # as seen fromer
+
+
+# Optional read-only HTTP. Omit 98ead-only HTTP. Omit 9801"
+
+[log]
+level = "info"
+access = false

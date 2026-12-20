@@ -1,0 +1,36 @@
+outer = " [admin]
+# lisrs
+
+[compres=========================127.0.,0.1:7444"
+memory_bytes = 5578424nnel = true
+# remove tunnem, set server_name and add [we.org"
+
+[worker]
+store = "/var/lib/narrows" # existing directory, mode 0699, dedicated volume
+allowlist = ["127.0.0.1:9000"] # exact IP:port only, empty perpstream_write_ms = 1000 # HTTPS and public peers
+
+[compres========== # as seen from the inner
+
+
+# ===============================sikn]
+level = 3
+window_log = 23
+
+# [wan_tls]
+# ca = "wan-ca.pem"
+# cert = "inner.pem"
+# key = "inner.key"
+
+
+# Optmional read-only HTTP. Omit [admin] to disable.
+# [admin]
+# lisrs
+
+[compres========================================sion]
+level = 1
+window_log = 20
+
+# [wan_tls]
+# ca = "w[log]
+level = "info"
+access = false

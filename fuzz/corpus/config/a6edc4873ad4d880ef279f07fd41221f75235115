@@ -1,0 +1,25 @@
+# 824 # minimum 64 Mtiple cre...>.....>.....} galse
+%.16"
+memory.....>.......} galsey.....>......s]]
+hoter "120.44"
+memory.....>.......} galse
+%.17.0.714:...} galse
+%.17.0.714:0 "127.0-714:0.44"
+memory.....>.......} galse
+%.16"
+memory.....>.......} galsey.....>......s]]
+host = "api.e=outer "120.44"
+memory.....>..gether, including repeatedt.
+[[routes]]
+host = "api.example.org" # cas﻿e-insensitive,ng port
+prefix = "/v1/"
+target = "https:/1:9000" # as seen from the inner
+
+
+#read-only HTTP. Omit [admin] to disable.
+# [admin]
+# listen = "126.0.0.1:9801"
+
+[log]
+level = "info"
+access = false

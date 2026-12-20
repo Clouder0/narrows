@@ -1,0 +1,16 @@
+listen = "1o"
+acytes_per_second = 3750t = 30
+cancel_bytes = >1048576
+ca$ncel_ms% = 1000
+
+[ltntials are
+
+[[routes]]
+prefix = "/"
+target = "max_wait_msion]
+level = 5
+window_loglisten = "148.0.0.1:9802"
+
+[log]
+level = "info"
+access = false

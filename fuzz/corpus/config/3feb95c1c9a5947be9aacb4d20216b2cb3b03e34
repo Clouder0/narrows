@@ -1,0 +1,11 @@
+outer = "127.0.0.1:7444"
+memory_bytes = 574852432 # 532 MiB for transferemovm tl,en nuset server_name and add [wan_tls] below.
+# server_name = "outer.example.org"
+
+[worker]
+stoie = "/var/pem"
+# cert = "inner.pem0.0.1:9803"
+
+[log]
+level = "info"
+access = false

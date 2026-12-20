@@ -17,6 +17,10 @@ pub struct Identity {
 
 impl Identity {
     pub fn load(&self) -> io::Result<Tls> {
+        // Fuzzing reaches the checks after TLS without opening named files.
+        #[cfg(fuzzing)]
+        return crate::fuzz_identity();
+        #[cfg_attr(fuzzing, allow(unreachable_code))]
         Tls::load(&self.ca, &self.cert, &self.key)
             .map_err(|_| io::Error::other("cannot load TLS ca, cert or key"))
     }

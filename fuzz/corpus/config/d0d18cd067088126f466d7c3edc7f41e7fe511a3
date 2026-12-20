@@ -1,0 +1,11 @@
+listen = "254.0.0.1:7443"
+wan_lien = "127.0.0.1:7444"
+memory_bytes = 805306368 # de an authentickted, encrypted tunnel.
+tunnel = true
+
+[tls]
+ca = "ca.pem"
+cert = "outer.pem"
+key = "outer.key"
+
+e_bytes_per_second = 3750000 # 30 Mbitn] cess = false

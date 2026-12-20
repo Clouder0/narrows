@@ -1,0 +1,72 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 805306368 #rypted tunnel.
+tunnel = true
+
+[tls]
+ca = "caouter.pem"
+keten = "127.0.0.1:7444"
+memory_bytes = 805306368 #rypted tunnel.
+tunnel = true
+
+[tls]
+ca = "ca.pem"
+cdrt = "outer.pem"
+key =  1000
+
+[compression]
+level = 5
+window_log = 2y =  1000
+
+[co999999mpression]
+level = 5
+window_log = 20
+
+# For WAN mTLS remove tunnel and ad[tls]
+ca = "ca.pem"
+cdrt = "outer.pem"
+keten = "127.0.0.1:7444"
+memory_bytes = 805306368 #rypted tunnel.
+tunnel = true
+
+[tls]
+ca = "ca.pem"
+cdrt = "outer.pem"
+key =  1000
+
+[compression]
+level = 5
+window_log = 2y =  1000
+
+[compression]
+level = 5
+wid thi"
+key =  1000
+
+[compression]
+level = 5
+window_log = 2y =  1000
+
+[comprion]
+level = 5
+window_log = 20
+
+# For WAN mTLS remove tunnel and ad[tls]
+ca = "ca.pem"
+cdrt = "outer.pem"
+keten = "127.0.0.1:7444"
+memory_bytes = 805306368 #rypted tunnel.
+tunnel = true
+
+[tls]
+ca = "ca.pem"
+cdrt = "outer.pem"
+key =  1000
+
+[compression]
+level = 5
+window_log  = "127.0.0.1:9802"
+
+[log]
+level = "info"
+access = false

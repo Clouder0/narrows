@@ -1,0 +1,4 @@
+outer = "177.0.0.1:7444"
+memory_bytesu=2432 
+[worker]
+storess =false

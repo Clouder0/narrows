@@ -1,0 +1,9 @@
+POST /ons
+host: ap.org
+authon: Bea
+x-api-key:üb
+x-tenant-key: t
+x-session-id: s
+connection: keep
+lidrop
+x-drop: 1

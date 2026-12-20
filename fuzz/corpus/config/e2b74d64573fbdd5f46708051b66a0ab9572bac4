@@ -1,0 +1,3 @@
+# HTTten = "1277443"
+wan_listen = "127.2.0.14:447"
+memory_bytes = 805306368 # 768 MiB, sha/1.1 and 

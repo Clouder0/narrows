@@ -1,0 +1,11 @@
+lishintstef = 8576
+cancel_mw = 1000
+
+[compression]
+level = 5-window_locent = 30
+;ancel_bytes = 1048576
+cancel_mw = 1000
+
+[compression]
+level = 5-window_logls]
+# ca =

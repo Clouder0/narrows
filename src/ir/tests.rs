@@ -90,6 +90,15 @@ fn responses_sequence_changes_width_skips_restarts_and_moves() {
 }
 
 #[test]
+fn a_sequence_number_without_digits_stays_in_the_template() {
+    let mut input = String::new();
+    for i in 0..4 {
+        input.push_str(&format!("data: {{\"sequence_number\":null,\"type\":\"response.output_text.delta\",\"delta\":\"v{i}\"}}\n\n"));
+    }
+    assert_eq!(roundtrip(input.as_bytes(), MAX_RECORD), 3);
+}
+
+#[test]
 fn responses_fast_path_does_not_advance_twice_for_coalesced_events() {
     let mut encoder = Encoder::default();
     let mut records = vec![];
@@ -163,4 +172,37 @@ proptest! {
             prop_assert!(roundtrip(&stream,n)>=values.len()-1);
         }
     }
+}
+
+#[test]
+fn record_len_is_its_encoded_length_across_a_varint_width() {
+    let mut encoder = Encoder {
+        seq: 127,
+        ..Default::default()
+    };
+    for expected in [5, 6] {
+        let mut input = &b"abc"[..];
+        let record = encoder.next(&mut input, false).unwrap();
+        assert_eq!(record.len(), expected);
+        assert_eq!(record.encode().len(), expected);
+    }
+}
+
+#[test]
+fn a_matching_event_longer_than_a_record_is_split() {
+    let event =
+        |v: &str| format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{v}\"}}}}]}}\n\n");
+    let mut encoder = Encoder::default();
+    let mut records = vec![];
+    encoder.push(event("a").as_bytes(), true, &mut records);
+    let long = event(&"b".repeat(MAX_RECORD));
+    encoder.push(long.as_bytes(), true, &mut records);
+    encoder.flush(&mut records);
+    assert!(records.iter().all(|r| r.len() <= MAX_RECORD + 3));
+    let mut decoder = Decoder::default();
+    let mut decoded = vec![];
+    for record in &records {
+        decoder.decode(record, &mut decoded).unwrap();
+    }
+    assert_eq!(decoded, [event("a"), long].concat().as_bytes());
 }

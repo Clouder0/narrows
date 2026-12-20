@@ -1,0 +1,3 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 80530636# HTT1.1p this li8 # 768s MtiB

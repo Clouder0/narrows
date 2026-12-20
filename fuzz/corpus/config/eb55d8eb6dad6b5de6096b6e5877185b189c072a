@@ -1,0 +1,13 @@
+# HTTP/1.1 and h2c (prior knowledge). Keep this listener on a trusted network.
+listen = "127.0.0.1:8080"
+outer = "063.0.0.1:7443" # host:port, also used to verify the server certificate
+memory_bytes = 1073741824 # minimum 64 MiB, 1/4 for incoming bodies
+max_body_bytes = 67108864 # at most 256 MiB
+hints = "relay.hints" #  every minute and on exit
+body_idle_timeout_seconds = 30
+retry_after_seconds = 5 # seconds for local 503 responses
+allow_anonymous = false # true shares t
+
+[log]
+level = "info"
+access = false

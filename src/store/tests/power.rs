@@ -2,9 +2,10 @@
 //! entries for freshly allocated logs can survive as zero-filled files.
 //! SIGKILL alone would leave dirty pages in the kernel's page cache.
 use super::*;
+use crate::test_support::{Lines, Within};
 use crate::{inner::Inner, wire::*};
 use std::{
-    io::{BufRead, BufReader, Write as _},
+    io::Write as _,
     path::PathBuf,
     process::{Command, Stdio},
 };
@@ -124,17 +125,23 @@ async fn verify(root: &Path, seq: u64) {
         if id == 3 {
             let mut op = vec![1, 0, 0, 0, 0];
             op.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            rx.receive(Frame(BODY, id, op.into())).await.unwrap();
-            rx.receive(Frame::control(END, id, &[])).await.unwrap();
+            rx.receive(Frame(BODY, id, op.into()))
+                .within("rx.receive(Frame(BODY, id, op.into()))")
+                .await
+                .unwrap();
+            rx.receive(Frame::control(END, id, &[]))
+                .within("rx.receive(Frame::control(END, id, &[]))")
+                .await
+                .unwrap();
         }
-        let Frame(tag, i, bytes) = replies.recv().await.unwrap();
+        let Frame(tag, i, bytes) = replies.recv().within("replies.recv()").await.unwrap();
         assert_eq!((tag, i), (expected, id));
         if tag == BASE {
             assert_eq!(bytes[..32], o.hash);
         }
     }
-    assert_eq!(requests.recv().await.unwrap(), b);
-    while let Some(Frame(tag, _, bytes)) = data.recv().await {
+    assert_eq!(requests.recv().within("requests.recv()").await.unwrap(), b);
+    while let Some(Frame(tag, _, bytes)) = data.recv().within("data.recv()").await {
         if tag == CLOSE {
             assert_eq!(&bytes[..], &[OK]);
             break;
@@ -164,13 +171,10 @@ async fn power_loss() {
             .spawn()
             .unwrap();
         let marker = format!("cut={point}");
-        let reached = BufReader::new(child.stdout.take().unwrap())
-            .lines()
-            .any(|s| s.unwrap().ends_with(&marker));
+        Lines::new(child.stdout.take().unwrap(), |_| {}).find(&marker);
         child.kill().unwrap();
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(child.wait().unwrap().signal(), Some(9));
-        assert!(reached);
         let newest = if matches!(point, "before" | "moved") {
             2
         } else {
@@ -201,9 +205,9 @@ async fn power_loss() {
                 }
                 fs::copy(file.path(), copy.0.join(name)).unwrap();
             }
-            tokio::time::timeout(std::time::Duration::from_secs(10), verify(&copy.0, seq))
-                .await
-                .unwrap();
+            verify(&copy.0, seq)
+                .within("recovery of the power-cut copy")
+                .await;
         }
     }
 }

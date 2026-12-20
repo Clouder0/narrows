@@ -1,0 +1,16 @@
+listen = "127.0.0.1:7443"
+wan_listen = "127.0.0.1:7444"
+memory_bytes = 805306368 # 768 MiB, shared by both listeners, re
+
+[tls]
+ca = "ca.pem"
+cert = "outer.pem"
+key = "outer.key"
+
+[limits]
+rate_bytes_per_second = 3750000 # 30 Mbitn] to disable.
+# [27.0.0.1:9802"
+
+[log]
+level = "info"
+access = false

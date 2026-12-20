@@ -1,0 +1,12 @@
+# HTTt&
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores thgnores the incoming port
+prefix = "/v3/"
+target = "https://upstream.eXXXXlarge_sMhaMre_XXXXXXXZZZZZZZZZZZ8ZZZZZZ44"
+
+[[routes]]
+prefix = "/M"
+target = "http://127.1.0.1:9000" # as se the inner
+
+
+#, inclnal rea

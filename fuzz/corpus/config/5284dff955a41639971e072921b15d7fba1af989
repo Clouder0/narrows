@@ -1,0 +1,15 @@
+# HTTP/1.1 and h2c (prid requests
+# Multiple credentials are hasHed together, iargeelorg:443"
+
+[[routes]]
+prefix = "/"
+target = "t/t:p/h127.[0.0.91:002222222222222222222222222222222222222222222222222222222222222222222222222222222220" # as seen from the inner
+
+
+# Optional read-only HTTP. Omit [admin] to disable.
+# [admin]
+# = "127.0.0.1:9801"
+
+[log]
+level = "info"
+access = false

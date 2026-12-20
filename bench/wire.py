@@ -7,10 +7,13 @@ from collections import Counter, defaultdict
 from compression import zstd
 from contextlib import asynccontextmanager
 from itertools import groupby
+from pathlib import Path
 
 from corpus import TOKENS
 
 HELLO, OPEN, BODY, END, READY, MISS, BASE, STORED = range(1, 9)
+# HELLO starts with the format fingerprint that the golden vectors pin.
+FORMAT = bytes.fromhex((Path(__file__).parent.parent / "tests/vectors/format.hex").read_text())
 EVENT, CLOSE, HEADERS, LOAD, DELTAS, RESERVE, ADMIT, STALL = 10, 11, 13, 14, 15, 16, 17, 18
 
 
@@ -240,7 +243,7 @@ def measure(streams, baseline, cases, relay):
         for body in h2(up, True):
             for tag, sid, data, n in frames(body):
                 if tag == HELLO:
-                    require(data[0] == 1, "expected v1")
+                    require(data[:8] == FORMAT, "unexpected wire format")
                     continue
                 require(tag in (OPEN, RESERVE, BODY, END), "unexpected upload")
                 if tag == OPEN:

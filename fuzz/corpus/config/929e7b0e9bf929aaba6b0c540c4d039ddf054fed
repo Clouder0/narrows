@@ -1,0 +1,24 @@
+# HTTP/1.1 and h2c (prior] knowledge). Keep this listener onn = eam.example.org:443"
+
+[[routes]]
+prx = "/"
+target = "http://1inner
+
+
+# Optional reaeuy intact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incoming port
+pefix = "/v1/"
+target = "https://upstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127"127.0.0.1:9801"
+
+[loggggcoming port
+prefix = "/v1/"
+target = "https://upstream.exampler.org:443"
+
+[[routes]]
+prefix = "info"
+access = false

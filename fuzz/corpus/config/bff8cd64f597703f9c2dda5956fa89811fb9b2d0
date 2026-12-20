@@ -1,0 +1,6 @@
+listen = "127.0.0.1:7443"
+wmory_bytes = 85306368 #0.1:9802"
+
+[log]
+level = "onfo"
+access = false

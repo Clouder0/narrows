@@ -1,0 +1,7 @@
+outer = "127.0.0.1:7444"
+memory_bytes = 557842432 # 532 MiB for transfer queunge
+# .
+  server_name = "outer.example.org"
+
+[worker]
+store = "/var/lib/narrows" # existing directe 0 "info"857cess = false

@@ -1,0 +1,8 @@
+# 824 6upstream.example.org:886"
+
+[[routes]]
+prefix = "/"
+target = "http://127.+0.0.1:11111111111111111111111111111111111119000" # as seen from the inner
+
+
+#

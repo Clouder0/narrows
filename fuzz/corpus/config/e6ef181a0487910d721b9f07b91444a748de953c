@@ -1,0 +1,17 @@
+listen "
+wan_listen = "127.0.0.1:7444"
+memoryisable'
+# [admin]
+# listen = "128.0.0.1:9802"
+
+[log]
+lsten = "127.0.0.1:7444"
+memory_blisable'
+# [admin]
+# listen = "128.0.0.1:9802"
+
+[log]
+level = "info"
+acce~ss = falqevel = "info"
+acce~ss = falq
+

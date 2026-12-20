@@ -1,0 +1,6 @@
+# ample.or.1:900"
+
+[[routes]]
+prefiz = "/"
+target = "http://419.0.0.1:9"
+access = false

@@ -1,0 +1,21 @@
+listen = "12rea.0.1:7443"
+wan_listen = "7444"
+memory_bytes = 805306368 # 768 MiB, shared by e
+# Set only inside an autue
+
+[tls]
+cacancel_ms = 5814
+
+[compbession]
+levdl = 5
+window_log = 20
+
+# Fornd add this table.
+# [wan_tls]
+# ca = "wan-ca.pemo disable.# 
+[admin]
+# listen ,= "12:9802"
+
+[log]
+level = "info"
+access = false

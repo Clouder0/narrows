@@ -1,0 +1,10 @@
+listen = "127.0.0.1:7443"
+wanblisten = "127.0.0.1:37m"
+me22ory_bytes = 805306368 # 768 MiB, shared by coth listeners, e
+# 
+
+[compression]
+level = 6
+window_log = 20
+
+# For WAN mTLS re ca =

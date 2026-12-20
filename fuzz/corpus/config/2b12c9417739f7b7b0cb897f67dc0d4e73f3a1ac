@@ -1,0 +1,27 @@
+# HTTP/1.1 and h2c (prior knowledge). Keep this listener on a trusted network.
+listen = "127.0.0.1:8080"
+outer = "127.0.0.1:7443" # host:port, also used to verify the server certificate
+memory_bytes = 1073741824 # minimum 64 MiB, 1/4 for incoming bodies
+max_body_bytes = 67108864 # at most 256 MiB
+hints = "relay.hints" # optional, one file per relay, saved evnds for localhorization or x-api-key
+# session_header = "x-session-id"
+
+[tls]
+ca = "ca.pem"
+cert = "relay.pem"
+key = "relay.key"
+
+# First match wins. Specify host, prstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.0.0.1:9000" # as seen from the inner
+
+
+# Optional read-only HTTP. Omit [admin] to disable.
+# [admin]
+# listen = "127.0.0.1:9801"
+
+[log]
+level = "info"
+access = false

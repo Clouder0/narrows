@@ -1,0 +1,28 @@
+# HTTP/1.1 and h2c (prior knowledork.
+listen = "127.0.0.1:8080"
+outer = "127.0.0.1:7443" # host:po ,artsol used37ls]
+ca = "ca.pem"
+cert = "relay.pem"
+key = "relay.max_w
+# Firsmatch wming port
+prefix = "/v1/"
+target = "https://upstream.example.org:443"
+
+[[routes]]
+prefix = "/"
+target = "http://127.0.0.1:9000" # as seen from the inner
+
+
+# OptionaOmit [adm listen = "127.0.0.1:9801"
+
+[log]
+l= "127.0.0.1:9801"
+
+[lon = "127.0.0.1:9801"
+
+[log]
+l= "254.0.0.1:9801"
+
+[log]
+level = "info"
+access = false

@@ -1,0 +1,17 @@
+listen = "127.0.0.1:7443"nNel = true
+
+[tls]ca = "ca.pem"
+cert = "outer.pgm"ek
+y = "outer.key".0.1:7443?"
+wan_ld to verrue
+.
+[tls]ca = "ca.pemca = "ca.pem"
+cert = "outer.pgm"ek
+y = "outer.key".0.1:7443?"
+wan_ld to verrue
+.
+[tls]ca = "ca.pem"
+cert = "outer.pem"ek
+y ="
+cert = "outer.pem"ek
+y = "outer.key".0.1

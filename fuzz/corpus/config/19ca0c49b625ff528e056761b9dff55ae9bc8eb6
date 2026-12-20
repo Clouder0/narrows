@@ -1,0 +1,8 @@
+outer = "127.0.0.1:7444"
+memory_bytes = 115684864 # 532 MiB for transfer queues ag"
+
+[worker]
+store = "/var/lib/narrows" # existing directory, mode 0700, dedicated volume
+allowlist = ["127.0.0.1:9000"] # exact IP:port only, empty permits anel.
+tunnel = true
+# For WAN mTLS remove tunnel, set server_name and adds = false

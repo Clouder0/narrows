@@ -363,13 +363,11 @@ impl Access {
     }
 }
 
-impl Drop for Access {
-    fn drop(&mut self) {
-        if !self.enabled {
-            return;
-        }
+impl Access {
+    /// A local failure, else the costliest path the body took.
+    fn outcome(&self) -> &'static str {
         let t = self.traffic;
-        let outcome = self.outcome.unwrap_or(if t.resend_bytes > 0 {
+        self.outcome.unwrap_or(if t.resend_bytes > 0 {
             "MISS"
         } else if t.base_bytes > 0 {
             "BASE"
@@ -377,7 +375,17 @@ impl Drop for Access {
             "COPY"
         } else {
             "LIT"
-        });
+        })
+    }
+}
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let t = self.traffic;
+        let outcome = self.outcome();
         eprintln!(
             "narrows: method={} route={} status={} request_bytes={} http_response_bytes={} uplink_bytes={} copy_bytes={} lit_bytes={} head_us={} total_us={} outcome={}",
             self.method,

@@ -4,6 +4,7 @@
 use super::upstream::{WriteBudget, http1, reserve_upstream, send_upstream, upstream_tls};
 use super::*;
 use crate::dedup::MAX_LITERAL;
+use crate::test_support::{Within, wait_while};
 use rustls::RootCertStore;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -66,10 +67,14 @@ async fn relay(
     prefix: oneshot::Sender<()>,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> (usize, bool) {
-    let (client, _) = listener.accept().await.unwrap();
+    let (client, _) = listener.accept().within("listener.accept()").await.unwrap();
     if let Some(tls) = tls {
         let port = client.local_addr().unwrap().port();
-        let stream = tls.accept(client).await.unwrap();
+        let stream = tls
+            .accept(client)
+            .within("tls.accept(client)")
+            .await
+            .unwrap();
         assert_eq!(stream.get_ref().1.server_name(), Some("localhost"));
         assert_eq!(
             stream.get_ref().1.alpn_protocol(),
@@ -91,7 +96,7 @@ async fn count(
     let mut server = TcpStream::connect(target).await.unwrap();
     let mut head = vec![];
     while !head.ends_with(b"\r\n\r\n") {
-        head.push(client.read_u8().await.unwrap());
+        head.push(client.read_u8().within("client.read_u8()").await.unwrap());
     }
     assert!(
         str::from_utf8(&head)
@@ -108,11 +113,15 @@ async fn count(
     }
     server.write_all(&head).await.unwrap();
     let mut buf = vec![0; n - 2];
-    client.read_exact(&mut buf).await.unwrap();
+    client
+        .read_exact(&mut buf)
+        .within("client.read_exact(&mut buf)")
+        .await
+        .unwrap();
     server.write_all(&buf).await.unwrap();
     prefix.send(()).unwrap();
     let mut bytes = buf.len();
-    while let Ok(k) = client.read(&mut buf).await {
+    while let Ok(k) = client.read(&mut buf).within("client.read(&mut buf)").await {
         if k == 0 {
             break;
         }
@@ -126,7 +135,7 @@ async fn count(
         server.shutdown().await.unwrap();
     }
     let mut response = vec![];
-    while let Ok(k) = server.read(&mut buf).await {
+    while let Ok(k) = server.read(&mut buf).within("server.read(&mut buf)").await {
         if k == 0 {
             break;
         }
@@ -209,14 +218,24 @@ async fn wrong_name_or_untrusted_ca_fails_before_http() {
             Frame::control(BODY, 1, b"\0a"),
             Frame::control(END, 1, b""),
         ] {
-            receiver.receive(f).await.unwrap();
+            receiver
+                .receive(f)
+                .within("receiver.receive(f)")
+                .await
+                .unwrap();
         }
-        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, _) = listener.accept().within("listener.accept()").await.unwrap();
         let mut first = [0];
         assert_eq!(stream.peek(&mut first).await.unwrap(), 1);
         assert_eq!(first, [0x16]);
-        assert!(server.accept(stream).await.is_err());
-        let Frame(tag, id, code) = data.recv().await.unwrap();
+        assert!(
+            server
+                .accept(stream)
+                .within("server.accept(stream)")
+                .await
+                .is_err()
+        );
+        let Frame(tag, id, code) = data.recv().within("data.recv()").await.unwrap();
         assert_eq!((tag, id, code.as_ref()), (CLOSE, 1, &[FAILED][..]));
     }
 }
@@ -274,17 +293,25 @@ async fn exercise(case: Case, https: bool) {
         .unwrap();
     let end = || Frame::control(END, id, b"");
     if case == Case::EarlyMiss {
-        assert_eq!(replies.recv().await.unwrap().0, MISS);
+        assert_eq!(
+            replies.recv().within("replies.recv()").await.unwrap().0,
+            MISS
+        );
         for b in body.chunks(MAX_LITERAL) {
             receiver
                 .receive(Frame(BODY, id, [&[0], b].concat().into()))
                 .await
                 .unwrap();
         }
-        receiver.receive(end()).await.unwrap();
-        while !receiver.active.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
+        receiver
+            .receive(end())
+            .within("receiver.receive(end())")
+            .await
+            .unwrap();
+        wait_while("!receiver.active.lock().unwrap().is_empty()", || {
+            !receiver.active.lock().unwrap().is_empty()
+        })
+        .await;
         assert_eq!(
             listener.into_std().unwrap().accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -303,7 +330,11 @@ async fn exercise(case: Case, https: bool) {
                 .unwrap();
         }
     } else {
-        receiver.receive(copy(id, 0, n - 2)).await.unwrap();
+        receiver
+            .receive(copy(id, 0, n - 2))
+            .within("receiver.receive(copy(id, 0, n - 2))")
+            .await
+            .unwrap();
     }
     rx.await.unwrap();
     if case == Case::Cancel {
@@ -318,7 +349,11 @@ async fn exercise(case: Case, https: bool) {
         Case::OutOfBounds => copy(id, n - 1, 2),
         _ => copy(id, n - 2, 2),
     };
-    receiver.receive(frame).await.unwrap();
+    receiver
+        .receive(frame)
+        .within("receiver.receive(frame)")
+        .await
+        .unwrap();
     if case == Case::Long {
         receiver
             .receive(Frame::control(BODY, id, b"\0 "))
@@ -335,9 +370,15 @@ async fn exercise(case: Case, https: bool) {
         .unwrap();
     match case {
         Case::Good => {
-            assert_eq!(replies.recv().await.unwrap().0, READY);
-            assert_eq!(replies.recv().await.unwrap().0, STORED);
-            while let Some(Frame(tag, _, payload)) = data.recv().await {
+            assert_eq!(
+                replies.recv().within("replies.recv()").await.unwrap().0,
+                READY
+            );
+            assert_eq!(
+                replies.recv().within("replies.recv()").await.unwrap().0,
+                STORED
+            );
+            while let Some(Frame(tag, _, payload)) = data.recv().within("data.recv()").await {
                 if tag == CLOSE {
                     assert_eq!(payload.as_ref(), [OK]);
                     break;
@@ -345,12 +386,16 @@ async fn exercise(case: Case, https: bool) {
             }
         }
         Case::Cancel => {
-            let Frame(tag, _, name) = replies.recv().await.unwrap();
+            let Frame(tag, _, name) = replies.recv().within("replies.recv()").await.unwrap();
             assert_eq!(tag, STORED);
             assert_eq!(name.as_ref(), open.hash);
-            assert_eq!(data.recv().await.unwrap().0, CLOSE);
+            assert_eq!(data.recv().within("data.recv()").await.unwrap().0, CLOSE);
         }
-        _ => assert_eq!(replies.recv().await.unwrap().0, MISS, "{case:?}"),
+        _ => assert_eq!(
+            replies.recv().within("replies.recv()").await.unwrap().0,
+            MISS,
+            "{case:?}"
+        ),
     }
     assert_eq!(
         receiver
@@ -362,8 +407,16 @@ async fn exercise(case: Case, https: bool) {
         "{case:?}"
     );
     if case == Case::Late {
-        receiver.receive(copy(id, n - 1, 1)).await.unwrap();
-        receiver.receive(end()).await.unwrap();
+        receiver
+            .receive(copy(id, n - 1, 1))
+            .within("receiver.receive(copy(id, n - 1, 1))")
+            .await
+            .unwrap();
+        receiver
+            .receive(end())
+            .within("receiver.receive(end())")
+            .await
+            .unwrap();
     }
     let (sent, completed) = relay.await.unwrap();
     if case == Case::Good {
@@ -396,7 +449,7 @@ async fn recovering_and_busy_readers_refuse_immediately() {
             .receive(Frame(OPEN, id, open.encode().unwrap()))
             .await
             .unwrap();
-        let Frame(tag, reply_id, payload) = replies.recv().await.unwrap();
+        let Frame(tag, reply_id, payload) = replies.recv().within("replies.recv()").await.unwrap();
         let code = if id == 1 { RECOVERING } else { FULL };
         assert_eq!((tag, reply_id, payload.as_ref()), (CLOSE, id, &[code][..]));
         assert_eq!(start.elapsed(), Duration::ZERO);
@@ -409,14 +462,17 @@ async fn recovering_and_busy_readers_refuse_immediately() {
 async fn cancelled_while_waiting_for_the_last_byte_never_reserves_a_slot() {
     let (tx, mut rx) = mpsc::channel(1);
     let cancel = CancellationToken::new();
-    tx.send(Bytes::from_static(b"ab")).await.unwrap();
+    tx.send(Bytes::from_static(b"ab"))
+        .within("tx.send(Bytes::from_static(b'ab'))")
+        .await
+        .unwrap();
     let mut budget = WriteBudget::Ready(Duration::from_millis(10));
     let pending = reserve_upstream(&tx, &cancel, &mut budget);
     tokio::pin!(pending);
     assert!(futures_util::poll!(&mut pending).is_pending());
     cancel.cancel();
-    assert_eq!(rx.recv().await.unwrap(), "ab");
-    assert!(pending.await.unwrap().is_none());
+    assert_eq!(rx.recv().within("rx.recv()").await.unwrap(), "ab");
+    assert!(pending.within("pending to finish").await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -449,13 +505,20 @@ async fn failed_append_still_delivers_and_does_not_retire_the_base() {
         Frame::control(BODY, 1, b"\0 "),
         Frame::control(END, 1, b""),
     ] {
-        receiver.receive(f).await.unwrap();
+        receiver
+            .receive(f)
+            .within("receiver.receive(f)")
+            .await
+            .unwrap();
     }
-    assert_eq!(replies.recv().await.unwrap().0, READY);
-    let Frame(tag, _, name) = replies.recv().await.unwrap();
+    assert_eq!(
+        replies.recv().within("replies.recv()").await.unwrap().0,
+        READY
+    );
+    let Frame(tag, _, name) = replies.recv().within("replies.recv()").await.unwrap();
     assert_eq!(tag, STORED);
     assert!(name.is_empty());
-    while let Some(Frame(tag, _, payload)) = data.recv().await {
+    while let Some(Frame(tag, _, payload)) = data.recv().within("data.recv()").await {
         if tag == CLOSE {
             assert_eq!(payload.as_ref(), [OK]);
             break;
@@ -470,7 +533,10 @@ async fn failed_append_still_delivers_and_does_not_retire_the_base() {
 async fn full_copy_queue_waits_for_connect_then_bounds_writer_stalls() {
     let (tx, _rx) = mpsc::channel(1);
     let cancel = CancellationToken::new();
-    tx.send(Bytes::from_static(b"ab")).await.unwrap();
+    tx.send(Bytes::from_static(b"ab"))
+        .within("tx.send(Bytes::from_static(b'ab'))")
+        .await
+        .unwrap();
     let (connected, handshake) = oneshot::channel();
     let mut budget = WriteBudget::Connecting(handshake);
     let pending = reserve_upstream(&tx, &cancel, &mut budget);
@@ -480,7 +546,10 @@ async fn full_copy_queue_waits_for_connect_then_bounds_writer_stalls() {
     assert!(futures_util::poll!(&mut pending).is_pending());
     connected.send(Duration::from_millis(10)).unwrap();
     let start = tokio::time::Instant::now();
-    assert!(matches!(pending.await, Err(FULL)));
+    assert!(matches!(
+        pending.within("pending to finish").await,
+        Err(FULL)
+    ));
     assert_eq!(start.elapsed(), Duration::from_millis(10));
 }
 
@@ -488,7 +557,10 @@ async fn full_copy_queue_waits_for_connect_then_bounds_writer_stalls() {
 async fn writer_stalls_use_the_connected_address_or_tls_and_the_configured_limit() {
     let mut inner = Inner::new(vec![]);
     let (tx, _rx) = mpsc::channel(1);
-    tx.send(Bytes::from_static(b"ab")).await.unwrap();
+    tx.send(Bytes::from_static(b"ab"))
+        .within("tx.send(Bytes::from_static(b'ab'))")
+        .await
+        .unwrap();
     let cancel = CancellationToken::new();
     for (https, ip, ms) in [
         (false, "10.0.0.1", 10),
@@ -539,7 +611,10 @@ async fn plain_http_reports_connection_and_local_budget() {
     let upload = async move {
         // No body can be consumed before HTTP setup signals the writer.
         assert_eq!(ready.await.unwrap(), Duration::from_millis(10));
-        tx.send(Bytes::from_static(b"{}")).await.unwrap();
+        tx.send(Bytes::from_static(b"{}"))
+            .within("tx.send(Bytes::from_static(b'{}'))")
+            .await
+            .unwrap();
     };
     let (sent, ()) = tokio::join!(upstream, upload);
     sent.unwrap();
@@ -575,7 +650,7 @@ async fn json_and_http_errors_are_literal_even_with_template_fields() {
         let respond = async {
             let mut head = vec![];
             while !head.ends_with(b"\r\n\r\n") {
-                head.push(server.read_u8().await.unwrap());
+                head.push(server.read_u8().within("server.read_u8()").await.unwrap());
             }
             server.write_all(reply.as_bytes()).await.unwrap();
         };
@@ -601,5 +676,50 @@ async fn json_and_http_errors_are_literal_even_with_template_fields() {
         assert_eq!(kind, EVENT);
         assert_eq!(&record[..2], &[0, 0]); // sequence 0, RAW
         assert_eq!(&record[2..], body.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn an_empty_post_says_content_length_zero_and_an_empty_get_says_nothing() {
+    for (method, expected) in [(http::Method::POST, true), (http::Method::GET, false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = Open {
+            method: method.clone(),
+            target: format!("http://localhost:{}", listener.local_addr().unwrap().port())
+                .parse()
+                .unwrap(),
+            size: 0,
+            hash: *blake3::hash(b"").as_bytes(),
+            points: Default::default(),
+            ..crate::test_support::open(1, b"a")
+        };
+        let (_tx, rx) = mpsc::channel(1);
+        let (out, _data) = mpsc::channel(8);
+        let (connected, _ready) = oneshot::channel();
+        let budget = WaitingPool::new(crate::budget::InnerMemory::default().down);
+        let inner = Inner::new(vec![]);
+        let peer = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = vec![];
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8(head).unwrap()
+        };
+        let (sent, head) = async {
+            tokio::join!(
+                send_upstream(open, 1, rx, &out, &budget, inner.upstream, connected),
+                peer
+            )
+        }
+        .within("the upstream exchange")
+        .await;
+        sent.unwrap();
+        assert_eq!(head.contains("content-length: 0\r\n"), expected, "{head}");
+        assert!(!head.contains("transfer-encoding"), "{head}");
     }
 }

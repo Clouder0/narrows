@@ -121,3 +121,147 @@ fn snapshot_keeps_cut_across_touch_retirement_replacement_and_new_names() {
     assert_eq!(index.lookup(1, &[3], 10), None);
     assert_eq!(index.lookup(1, &[6], 10), Some((1, [2; 32])));
 }
+
+#[test]
+fn room_credits_a_replaced_base_older_than_the_move_and_the_key_itself() {
+    let n = point_count(MAX_BODY);
+    let version = |tenant: i64, name: u8, base: Base, moved| Version {
+        moved,
+        key: (tenant, [name; 32]),
+        size: MAX_BODY,
+        base,
+        points: vec![0; n].into(),
+        time: 1,
+        spans: vec![],
+    };
+    let mut index = Catalog::default();
+    let mut offset = 0;
+    let mut publish = |index: &mut Catalog, v| {
+        offset += 1;
+        let addr = Address {
+            file: 0,
+            offset,
+            bytes: 64,
+        };
+        index.publish(addr, v);
+    };
+    // The base of tenant 1 has order 1; then fill every prefix slot.
+    publish(&mut index, version(1, 0, Base::None, None));
+    let mut tenant = 2;
+    while index.room(&version(tenant, 0, Base::None, None)) {
+        publish(&mut index, version(tenant, 0, Base::None, None));
+        tenant += 1;
+    }
+    // Republishing a present key reuses its own slots.
+    assert!(index.room(&version(2, 0, Base::None, None)));
+    // A relocated replacement may count the base's slots only if the base
+    // is older than the version it moves.
+    let replace = Base::Named {
+        name: [0; 32],
+        replace: true,
+        selected: false,
+    };
+    for (order, fits) in [(2, true), (1, false), (0, false)] {
+        let moved = Some(Relocation {
+            order,
+            retired: false,
+        });
+        assert_eq!(index.room(&version(1, 9, replace, moved)), fits, "{order}");
+    }
+    // Removing a key releases its entry, slots and prefixes.
+    let (entries, slots) = (index.entries.len(), index.slots);
+    index.remove((2, [0; 32]));
+    assert_eq!((index.entries.len(), index.slots), (entries - 1, slots - n));
+    assert!(!index.points.contains_key(&(2, [0; 32])));
+    assert!(index.prefixes.keys().all(|k| k.0 != 2));
+}
+
+#[test]
+fn load_refuses_rows_past_the_checkpoint_limits_or_their_file() {
+    let max = point_count(MAX_BODY);
+    let addr = Address {
+        file: 0,
+        offset: 1,
+        bytes: 64,
+    };
+    let ends: log::Ends = [(0, 1 << 20)].into();
+    let row = |name: u8, files: u64, count: usize| {
+        let mut out = vec![];
+        out.extend(1i64.to_le_bytes());
+        out.extend([name; 32]);
+        out.extend(5u64.to_le_bytes());
+        addr.put(&mut out);
+        out.extend(files.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        out.extend((count as u32).to_le_bytes());
+        for hash in 0..count as u64 {
+            out.extend(hash.to_le_bytes());
+        }
+        out
+    };
+    let load = |rows: &[Vec<u8>]| {
+        let mut bytes = (rows.len() as u32).to_le_bytes().to_vec();
+        rows.iter().for_each(|r| bytes.extend(r));
+        let mut input = &bytes[..];
+        Catalog::load(
+            |buf| {
+                let (head, rest) = input.split_at(buf.len());
+                buf.copy_from_slice(head);
+                input = rest;
+                Ok(())
+            },
+            &ends,
+        )
+    };
+    let bit = addr.bit();
+    let loaded = load(&[row(1, bit, max), row(2, bit, max)]).unwrap();
+    assert_eq!((loaded.entries.len(), loaded.slots), (2, 2 * max));
+    for rows in [
+        vec![row(1, bit, max + 1)],
+        vec![row(1, 0, 1)],
+        vec![row(1, bit, 1), row(1, bit, 1)],
+    ] {
+        let Err(error) = load(&rows) else {
+            panic!("{} rows loaded", rows.len())
+        };
+        assert_eq!(
+            error.to_string(),
+            "invalid catalog key, file mask or checkpoints"
+        );
+    }
+}
+
+#[test]
+fn a_snapshot_chunk_stops_before_a_row_would_grow_the_buffer() {
+    let mut index = Catalog::default();
+    let points = point_count(MAX_BODY);
+    index.publish(
+        Address {
+            file: 0,
+            offset: 1,
+            bytes: 64,
+        },
+        Version {
+            moved: None,
+            key: (1, [0; 32]),
+            size: MAX_BODY,
+            base: Base::None,
+            points: vec![7; points].into(),
+            time: 1,
+            spans: vec![],
+        },
+    );
+    let row = 80 + 8 * points;
+    for (capacity, done) in [(row - 1, false), (row, true)] {
+        index.freeze();
+        let mut out = Vec::with_capacity(capacity);
+        let capacity = out.capacity();
+        assert_eq!(index.save_chunk(&mut out).unwrap(), done, "{capacity}");
+        assert_eq!(out.len(), if done { row } else { 0 });
+        assert_eq!(out.capacity(), capacity);
+    }
+    // Thawing ends the snapshot; a late chunk is refused.
+    index.thaw();
+    let error = index.save_chunk(&mut Vec::with_capacity(row)).unwrap_err();
+    assert_eq!(error.to_string(), "snapshot invalidated");
+}

@@ -1,0 +1,10 @@
+outer = "127.0.0.1:7444"
+memory_bytes = 557824234 # 532 MiB for tran.nnr queuert to change
+# Set only inside an authenticated, encrypted tunnel.
+tunnel = true
+# For WAN mTLS remove tunnel, set servenerver_name = "ols]
+# ca =.1.1:9803"
+
+[log]
+level = "info"
+access = false

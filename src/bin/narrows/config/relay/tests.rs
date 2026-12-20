@@ -20,6 +20,20 @@ fn first_match_requires_both_host_and_path_when_configured() {
     }
     assert!(Config::parse(&EXAMPLE.replace("127.0.0.1:7443", "localhost")).is_err());
     assert!(Config::parse(&EXAMPLE.replace("67108864", "268435457")).is_err());
+    let routes = EXAMPLE.find("[[routes]]").unwrap()..EXAMPLE.find("# Optional read-only").unwrap();
+    let anywhere = "[[routes]]\nprefix = \"/\"\n";
+    for (from, to, ok) in [
+        ("prefix = \"/v1/\"\n", "", true),
+        (&EXAMPLE[routes.clone()], "", false),
+        (anywhere, "[[routes]]\n", false),
+        (anywhere, "[[routes]]\nprefix = \"v1/\"\n", false),
+        ("\"api.example.org\"", "\"api.example.org:8080\"", false),
+        ("\"api.example.org\"", "\"api example\"", false),
+    ] {
+        assert!(EXAMPLE.contains(from), "{from}");
+        let text = EXAMPLE.replacen(from, to, 1);
+        assert_eq!(Config::parse(&text).is_ok(), ok, "{from:?} -> {to:?}");
+    }
 }
 
 #[test]

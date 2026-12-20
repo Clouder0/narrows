@@ -7,12 +7,11 @@ use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fs,
-    io::{BufRead, BufReader},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
 };
+use support::Within;
 use support::server::{bytes, full, serve};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -42,9 +41,9 @@ impl Node {
                 .stdout(Stdio::piped()),
         );
         let mut ports = vec![];
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let lines = support::Lines::new(child.stdout.take().unwrap(), |_| {});
         let admin = loop {
-            let line = lines.next().expect("service did not start").unwrap();
+            let line = lines.next(&format!("{role} to print its addresses"));
             if let Some(s) = line.strip_prefix("admin ") {
                 break s.parse().unwrap();
             }
@@ -65,17 +64,22 @@ impl Node {
         assert_eq!(code, 200);
         serde_json::from_str(&data).unwrap()
     }
-    async fn wait(&self, predicate: impl Fn(&Value) -> bool) -> Value {
-        loop {
-            let snapshot = self.status().await;
-            if predicate(&snapshot) {
-                return snapshot;
+    async fn wait(&self, state: &str, predicate: impl Fn(&Value) -> bool) -> Value {
+        async {
+            loop {
+                let snapshot = self.status().await;
+                if predicate(&snapshot) {
+                    return snapshot;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
         }
+        .within(state)
+        .await
     }
     async fn ready(&self, expected: bool) {
-        self.wait(|s| s["ready"] == expected).await;
+        self.wait(&format!("ready={expected}"), |s| s["ready"] == expected)
+            .await;
         assert_eq!(
             self.get("/readyz").await.0,
             if expected { 200 } else { 503 }
@@ -96,14 +100,18 @@ impl Node {
         let before = count(&self.get("/metrics").await.1);
         fs::write(&self.path, text).unwrap();
         kill_process(Pid::from_raw(self.child.id() as i32).unwrap(), Signal::HUP).unwrap();
-        loop {
-            let n = count(&self.get("/metrics").await.1);
-            if n != before {
-                assert_eq!(n, before + 1);
-                break;
+        async {
+            loop {
+                let n = count(&self.get("/metrics").await.1);
+                if n != before {
+                    assert_eq!(n, before + 1);
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
         }
+        .within("the reload to be counted")
+        .await;
         let state = self.status().await;
         assert_eq!(state["last_reload"]["result"], result, "{state}");
         state
@@ -111,6 +119,11 @@ impl Node {
 }
 
 async fn http(addr: SocketAddr, path: &str, data: Option<&'static str>) -> (u16, String) {
+    request(addr, path, data)
+        .within(&format!("HTTP {path} on {addr}"))
+        .await
+}
+async fn request(addr: SocketAddr, path: &str, data: Option<&'static str>) -> (u16, String) {
     let io = TokioIo::new(TcpStream::connect(addr).await.unwrap());
     let (mut tx, driver) = hyper::client::conn::http1::handshake(io).await.unwrap();
     tokio::spawn(driver);
@@ -143,11 +156,6 @@ async fn upstream(answer: &'static str) -> SocketAddr {
 
 #[tokio::test]
 async fn live_configuration_and_metrics() {
-    tokio::time::timeout(Duration::from_secs(15), exercise())
-        .await
-        .unwrap();
-}
-async fn exercise() {
     let dir = support::Temp::create();
     let root = &dir.0;
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
@@ -165,9 +173,11 @@ async fn exercise() {
     );
     let mut relay = Node::start(root, "relay", &relay_file);
     let addr = relay.ports[0];
-    relay.wait(|s| s["peers"]["outer"] == true).await;
-    relay.ready(false).await;
-    outer.ready(false).await;
+    relay
+        .wait("the relay to see outer", |s| s["peers"]["outer"] == true)
+        .await;
+    relay.ready(false).within("relay.ready(false)").await;
+    outer.ready(false).within("outer.ready(false)").await;
     let inner_file = format!(
         "outer='{}'\ntunnel=true\nmemory_bytes=281018368\n{ADMIN}[worker]\nstore='store'\nallowlist=['{a}','{b}']\n",
         outer.ports[1]
@@ -175,7 +185,7 @@ async fn exercise() {
     let inner = Node::start(root, "inner", &inner_file);
     let mut metrics = String::new();
     for node in [&relay, &outer, &inner] {
-        node.ready(true).await;
+        node.ready(true).within("node.ready(true)").await;
         assert_eq!(http(node.admin, "/status", Some("")).await.0, 405);
         assert_eq!(node.get("/missing").await.0, 404);
         metrics.push_str(&node.get("/metrics").await.1);
@@ -188,7 +198,9 @@ async fn exercise() {
     .await
     .unwrap();
     relay
-        .wait(|s| s["budgets"]["bodies"]["used_bytes"] == 6)
+        .wait("6 held body bytes", |s| {
+            s["budgets"]["bodies"]["used_bytes"] == 6
+        })
         .await;
     let updated = relay_file
         .replace(&a.to_string(), &b.to_string())
@@ -202,7 +214,10 @@ async fn exercise() {
     assert_eq!(http(addr, "/", Some("12345")).await.0, 413);
     held.write_all(b"bcdef").await.unwrap();
     let mut response = String::new();
-    held.read_to_string(&mut response).await.unwrap();
+    held.read_to_string(&mut response)
+        .within("the held upload's response")
+        .await
+        .unwrap();
     assert!(
         response.starts_with("HTTP/1.1 200") && response.contains("old"),
         "{response}"
@@ -283,15 +298,17 @@ async fn exercise() {
     );
     // The final stats message precedes release. No timer wait for a worker sample.
     inner.reload(&inner_file, "success").await;
-    inner.wait(|s| s["generations"]["current"] == 2).await;
+    inner
+        .wait("generation 2", |s| s["generations"]["current"] == 2)
+        .await;
     let metrics = inner.get("/metrics").await.1;
     assert!(
         metrics.contains("narrows_inner_stored_total 6\n"),
         "{metrics}"
     );
     drop(outer);
-    inner.ready(false).await;
-    relay.ready(false).await;
+    inner.ready(false).within("inner.ready(false)").await;
+    relay.ready(false).within("relay.ready(false)").await;
     let stderr = relay.child.stderr.take().unwrap();
     drop(relay);
     let log = std::io::read_to_string(stderr).unwrap();

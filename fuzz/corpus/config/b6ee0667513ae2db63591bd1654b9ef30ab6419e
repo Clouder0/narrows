@@ -1,0 +1,6 @@
+listen = "127.0."
+wan_listen = "127.0.0.1:7444"
+camemory_bytes = 805306368 #= 5
+window_log = 20
+
+# Fornn-ca..ke

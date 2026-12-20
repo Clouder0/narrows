@@ -1,0 +1,7 @@
+listen27.0.0.1:7443"
+wan_listen = "127.0.0.1:7444"
+memcoth listeners, restart to change
+# Set only inside an aut session_header = "x-se																																										ls 																												ssion-id"
+
+[tls]
+carg" # case-insensit																wan_tlstifticated,20 

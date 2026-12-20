@@ -1,0 +1,8 @@
+# HTTPyeries stay intact.
+[[routes]]
+host = "api.example.org" # case-insensitive, ignores the incoming port
+prefix = "/v0/ist"
+target = "https://upstream.eX000" # as seen from the inner
+
+
+#, inclna#l read-only H 

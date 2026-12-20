@@ -38,6 +38,11 @@ impl Histogram {
         self.bins[self.bounds.partition_point(|&v| v < value)].fetch_add(1, Relaxed);
         self.sum.fetch_add(value, Relaxed);
     }
+    /// Samples so far.
+    #[cfg(test)]
+    pub fn count(&self) -> u64 {
+        self.bins.iter().map(|b| b.load(Relaxed)).sum()
+    }
 }
 
 /// Snapshot of one role, containing only aggregate and fixed-category data.

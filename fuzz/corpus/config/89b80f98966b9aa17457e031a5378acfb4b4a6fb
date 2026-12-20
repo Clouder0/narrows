@@ -1,0 +1,5 @@
+#
+
+[[routes]]
+prefix = "/"
+target = "http:tp://969000" # as om e

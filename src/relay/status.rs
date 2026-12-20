@@ -224,3 +224,6 @@ impl Relay {
         r
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,6 @@
+#TTP/27.0.0.1:7h wins. Speoth. Paths and queries stay intact.
+[[routes]]
+host = "api.exae.org" # aase-1/"
+target = "https://upstream.example.o.0.043"
+
+

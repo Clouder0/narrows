@@ -289,9 +289,43 @@ fn more_than_a_fragment_table_of_small_copies_stays_storable() {
         })
         .unwrap();
     }
-    assert!(w.v.spans.len() <= MAX_SPANS);
+    // The tiny ranges past the reserve became one literal span; what is
+    // left holds a maximum body in WINDOW frames, and no more.
+    assert_eq!(MAX_SPANS - w.v.spans.len(), MAX_BODY / WINDOW);
     assert_eq!(w.commit().as_ref(), o.hash);
     expect(&store, &o, &bytes);
+}
+
+#[test]
+fn usage_counts_whole_preallocated_segments() {
+    let store = Store::default();
+    let before = store.usage().unwrap();
+    save(&store, 1, b"ab");
+    let usage = store.usage().unwrap();
+    let file = store.log.lock().unwrap().file_bytes as usize;
+    assert_eq!(usage.entries, before.entries + 1);
+    assert!(usage.segments >= 1 && usage.capacity >= 2 * file);
+    assert_eq!(usage.allocated, usage.segments * file);
+    assert_eq!(usage.capacity % file, 0);
+}
+
+#[test]
+fn a_failed_flush_stops_the_append_and_the_publication() {
+    let store = Arc::new(Store::default());
+    fail_writes(&store);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = store.clone();
+    std::thread::spawn(move || {
+        let bytes = vec![b'a'; 3 * WINDOW];
+        let mut w = writer.begin(&open(1, &bytes)).unwrap().unwrap();
+        w.append(&bytes);
+        tx.send((w.failed, w.commit())).unwrap();
+    });
+    let (failed, name) = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("append to stop after a failed flush");
+    assert!(failed && name.is_empty());
+    assert_eq!(store.publish_errors.load(Relaxed), 1);
 }
 
 #[test]
@@ -501,6 +535,7 @@ fn contains_x(root: &Path, x: &[u8]) -> bool {
     found
 }
 
+pub(super) mod crash;
 pub(super) mod power;
 mod retention;
 mod snapshot;
@@ -670,4 +705,278 @@ fn version_base_byte_drops_selection_and_rejects_relay_only_values() {
     }
     version.base = Base::Ask;
     assert!(version.encode().is_err());
+}
+
+fn based(parent: &Open, bytes: &[u8]) -> Open {
+    let mut o = open(parent.tenant, bytes);
+    o.base = Base::Named {
+        name: parent.hash,
+        replace: false,
+        selected: true,
+    };
+    o
+}
+
+#[test]
+fn a_copy_rereading_more_than_twice_its_size_is_rewritten() {
+    // The base reader reads the whole 2001-byte frame: at twice the new
+    // size the ranges stay where they are, one byte more rewrites them.
+    for (base, rewritten) in [(2000, false), (2001, true)] {
+        let store = Store::default();
+        let source = save(&store, 1, &vec![b'r'; base]);
+        let o = based(&source, &[b'r'; 1000]);
+        let mut w = store.begin(&o).unwrap().unwrap();
+        w.copy(0, 1000, |_| Ok(())).unwrap();
+        assert_eq!(w.commit().as_ref(), o.hash);
+        let raw = store.access((1, o.hash)).unwrap().unwrap().spans[0].raw;
+        assert_eq!(raw as usize, if rewritten { 1000 } else { base }, "{base}");
+    }
+}
+
+#[test]
+fn more_than_32_seeks_rewrite_at_publication() {
+    let store = Store::default();
+    let mut o = save(&store, 1, &[b'Y'; 90_000]);
+    let mut bytes = vec![b'Y'; 90_000];
+    // Each child adds one literal frame between version records: 32
+    // frames take 32 seeks and are kept as they are.
+    for i in 0..31 {
+        let extra = [i; 128];
+        o = child(&store, &o, &extra, false);
+        bytes.extend_from_slice(&extra);
+    }
+    assert_eq!(store.access((1, o.hash)).unwrap().unwrap().spans.len(), 32);
+    // The same frames backwards between two literal bytes take 34 seeks.
+    let mut reversed = b"<".to_vec();
+    for i in (0..31).rev() {
+        reversed.extend_from_slice(&[i; 128]);
+    }
+    reversed.extend_from_slice(&bytes[..90_000]);
+    reversed.push(b'>');
+    let next = based(&o, &reversed);
+    let mut w = store.begin(&next).unwrap().unwrap();
+    w.append(b"<");
+    for i in (0..31u32).rev() {
+        w.copy(90_000 + i * 128, 128, |_| Ok(())).unwrap();
+    }
+    w.copy(0, 90_000, |_| Ok(())).unwrap();
+    w.append(b">");
+    assert_eq!(w.commit().as_ref(), next.hash);
+    assert_eq!(
+        store.access((1, next.hash)).unwrap().unwrap().spans.len(),
+        1
+    );
+    expect(&store, &next, &reversed);
+}
+
+#[test]
+fn log_frames_hold_one_to_window_bytes() {
+    assert!(frame(TOUCH, &[1]).is_ok());
+    assert!(frame(TOUCH, &vec![1; WINDOW]).is_ok());
+    for raw in [vec![], vec![1; WINDOW + 1]] {
+        let error = frame(TOUCH, &raw).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid log payload size",
+            "{}",
+            raw.len()
+        );
+    }
+}
+
+#[test]
+fn log_headers_need_a_known_tag_and_consistent_lengths() {
+    let w = WINDOW as u32;
+    for (tag, len, raw, ok) in [
+        (TOUCH, 10, 10, true),
+        (VERSION, 10, 10, true),
+        (DATA, 5, 10, true),
+        (DATA, w, w, true),
+        (0x1234_5678, 10, 10, false),
+        (TOUCH, 0, 0, false),
+        (DATA, 11, 10, false),
+        (DATA, 1, w + 1, false),
+        (TOUCH, 5, 10, false),
+    ] {
+        let mut bytes = vec![0; 4];
+        for field in [tag, len, raw] {
+            bytes.extend(field.to_le_bytes());
+        }
+        assert_eq!(header(&bytes).is_ok(), ok, "{tag:x} {len} {raw}");
+    }
+}
+
+#[test]
+fn addresses_are_valid_only_inside_a_written_file() {
+    let ends: log::Ends = [(3, 1 << 21)].into();
+    let at = |file, offset, bytes| Address {
+        file,
+        offset,
+        bytes,
+    };
+    let full = (HEADER + WINDOW) as u32;
+    for (addr, ok) in [
+        (at(3, 0, HEADER as u32 + 1), true),
+        (at(3, 0, full), true),
+        (at(3, (1 << 21) - full, full), true),
+        (at(3, 0, HEADER as u32), false),
+        (at(3, 0, full + 1), false),
+        (at(3, (1 << 21) - full + 1, full), false),
+        (at(4, 0, HEADER as u32 + 1), false),
+    ] {
+        assert_eq!(addr.valid(&ends), ok, "{addr:?}");
+    }
+}
+
+#[test]
+fn version_records_refuse_truncated_or_inconsistent_tables() {
+    let span = |raw, start, len| Span {
+        addr: Address {
+            file: 0,
+            offset: 0,
+            bytes: 64,
+        },
+        raw,
+        start,
+        len,
+    };
+    let version = |size: usize, moved, spans: Vec<Span>| Version {
+        moved,
+        key: (1, [2; 32]),
+        size,
+        base: Base::None,
+        points: vec![9; point_count(size)].into(),
+        time: 1,
+        spans,
+    };
+    let payload = |v: &Version| v.encode().unwrap()[HEADER..].to_vec();
+    let decode = |bytes: &[u8]| {
+        Version::decode(bytes)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let moved = Some(Relocation {
+        order: 5,
+        retired: true,
+    });
+    let good = version(10, moved, vec![span(20, 0, 4), span(20, 14, 6)]);
+    let decoded = Version::decode(&payload(&good)).unwrap();
+    assert_eq!(decoded.spans.len(), 2);
+    assert!(decoded.moved.is_some_and(|m| m.order == 5 && m.retired));
+    // A full span table of one-byte spans is accepted, one more is not.
+    let ones = |n| version(n, None, vec![span(1, 0, 1); n]);
+    assert_eq!(decode(&payload(&ones(MAX_SPANS))), Ok(()));
+    let error = |text: &str| Err(text.to_owned());
+    assert_eq!(
+        decode(&payload(&ones(MAX_SPANS + 1))),
+        error("invalid VERSION span table length")
+    );
+    let mut cases = vec![];
+    // Relocation flag without its order.
+    let mut bytes = payload(&version(4, None, vec![]))[..53].to_vec();
+    bytes[52] |= 0x80;
+    bytes.extend([0; 7]);
+    cases.push((bytes, "invalid VERSION relocation"));
+    // Checkpoints cut short: a two-checkpoint body with 12 bytes after the flags.
+    let size = crate::dedup::SECOND_POINT;
+    let mut bytes = payload(&version(size, None, vec![]))[..53].to_vec();
+    bytes.extend([0; 12]);
+    cases.push((bytes, "truncated VERSION checkpoints"));
+    // A span table that is not whole 24-byte rows.
+    let mut bytes = payload(&good);
+    bytes.pop();
+    cases.push((bytes, "invalid VERSION span table length"));
+    for bad in [
+        span(WINDOW as u32 + 1, 0, 10),
+        span(20, 0, 0),
+        span(20, 11, 10),
+    ] {
+        let size = bad.len.max(1) as usize;
+        cases.push((
+            payload(&version(size, None, vec![bad])),
+            "invalid VERSION span range",
+        ));
+    }
+    for (bytes, expected) in cases {
+        assert_eq!(decode(&bytes), error(expected), "{expected}");
+    }
+}
+
+#[test]
+fn log_capacity_is_whole_files_in_seventy_percent_less_the_checkpoint_reserve() {
+    // Three 104 MiB checkpoints and 1 MiB stay free.
+    let reserve: u64 = 3 * (104 << 20) + (1 << 20);
+    let file = 256 << 20;
+    let need = 2 * file + reserve;
+    let bytes = need.div_ceil(7) * 10;
+    assert_eq!(log::capacity(bytes, file), 2);
+    assert_eq!(log::capacity(bytes - 10, file), 1);
+    assert_eq!(log::capacity(reserve * 10 / 7, file), 0);
+}
+
+#[test]
+fn a_journal_without_its_volume_record_is_not_given_a_new_identity() {
+    let dir = crate::test_support::Temp::create();
+    let store = Store::open(&dir.0).unwrap();
+    save(&store, 1, b"journal");
+    drop(store);
+    fs::remove_file(dir.0.join("volume")).unwrap();
+    let Err(error) = Store::open(&dir.0) else {
+        panic!("opened a journal without its volume")
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+fn file_masks_wrap_at_64_without_clearing_bits() {
+    let ids: std::collections::BTreeSet<u32> = [1, 65, 3].into();
+    assert_eq!(log::mask(&ids), 0b1010);
+}
+
+#[test]
+fn copies_need_a_range_inside_the_base_and_only_large_packed_windows_are_kept() {
+    let store = Store::default();
+    let large = vec![b'w'; WINDOW / 8];
+    let source = save(&store, 1, &large);
+    let small = save(&store, 2, &large[..1000]);
+    for (base, len, windows) in [(&small, 1000, 0), (&source, WINDOW / 8, 1)] {
+        let mut o = open(base.tenant, &large[..len]);
+        o.base = Base::Named {
+            name: base.hash,
+            replace: false,
+            selected: true,
+        };
+        let mut w = store.begin(&o).unwrap().unwrap();
+        for (at, n) in [(0, 0), (1, len as u32)] {
+            let error = w.copy(at, n, |_| Ok(())).unwrap_err();
+            assert_eq!(error.to_string(), "COPY outside base");
+            w = store.begin(&o).unwrap().unwrap();
+        }
+        w.copy(0, len as u32, |_| Ok(())).unwrap();
+        // Compressed frames of at least WINDOW / 8 raw bytes are kept.
+        assert_eq!(store.log.lock().unwrap().windows.len(), windows, "{len}");
+    }
+}
+
+#[test]
+fn literal_appends_fill_each_window_exactly() {
+    let store = Store::default();
+    let mut bytes = vec![0; WINDOW / 4 * 6];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    let o = open(1, &bytes);
+    let mut w = store.begin(&o).unwrap().unwrap();
+    let (first, second) = bytes.split_at(WINDOW / 4 * 3);
+    w.append(first);
+    w.append(second);
+    assert_eq!(w.commit().as_ref(), o.hash);
+    assert_eq!(store.read(1, o.hash).unwrap(), bytes);
+    let raws: Vec<_> = store
+        .access((1, o.hash))
+        .unwrap()
+        .unwrap()
+        .spans
+        .iter()
+        .map(|s| s.raw as usize)
+        .collect();
+    assert_eq!(raws, [WINDOW, WINDOW / 2]);
 }
