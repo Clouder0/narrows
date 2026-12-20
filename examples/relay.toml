@@ -1,3 +1,4 @@
+# narrows relay. Every key is described in docs/configuration.md.
 # HTTP/1.1 and h2c (prior knowledge). Keep this listener on a trusted network.
 listen = "127.0.0.1:8080"
 outer = "127.0.0.1:7443" # host:port, also used to verify the server certificate

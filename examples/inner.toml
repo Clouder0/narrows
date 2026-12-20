@@ -1,3 +1,4 @@
+# narrows inner. Every key is described in docs/configuration.md.
 outer = "127.0.0.1:7444"
 memory_bytes = 557842432 # 532 MiB for transfer queues and worker scratch, restart to change
 # Set only inside an authenticated, encrypted tunnel.

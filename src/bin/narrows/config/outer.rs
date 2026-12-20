@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct File {
+pub(super) struct File {
     pub admin: Option<super::Admin>,
     #[serde(default)]
     pub log: super::Log,

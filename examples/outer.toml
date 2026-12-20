@@ -1,3 +1,4 @@
+# narrows outer. Every key is described in docs/configuration.md.
 listen = "127.0.0.1:7443"
 wan_listen = "127.0.0.1:7444"
 memory_bytes = 805306368 # 768 MiB, shared by both listeners, restart to change

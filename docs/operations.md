@@ -1,95 +1,489 @@
-# Operations reference
+# Operations
 
-Use one TOML file per role. See [relay](../examples/relay.toml),
-[outer](../examples/outer.toml) and [inner](../examples/inner.toml).
+How to deploy, change, upgrade, watch and fix a narrows deployment. Every
+configuration key is in the [configuration reference](configuration.md);
+every metric is in the [metrics reference](metrics.md).
 
-```toml
-[admin]
-listen = "127.0.0.1:9801"
+## Deploy
 
-[log]
-level = "info"
-access = false
+### Where each role runs
+
+```text
+clients → relay ── mTLS ── outer ══ WAN ══ inner → upstream
+         └──── client side ────┘          └─ upstream side ─┘
 ```
 
-Omit `[admin]` to disable HTTP. Use a different port per process. Bind to
-loopback or a protected management network. There is no authentication or
-write API. Use `narrows status 127.0.0.1:9801` for formatted JSON.
+- **Relay**: close to the clients, on a network you trust, because its HTTP
+  listener has no TLS and no authentication. You can run one relay per
+  client host or one shared relay.
+- **Outer**: on the client side of the WAN, reachable by the relays and by
+  the inner. It keeps nothing on disk. Several relays can use one outer, up
+  to 64 relay connections (see
+  [Memory budgets](configuration.md#memory-budgets)).
+- **Inner**: close to the upstream. It opens both WAN connections to the
+  outer, so it needs no inbound port. It needs a dedicated filesystem for
+  its store. Run exactly one inner per outer: while one inner is
+  connected, the outer refuses any other.
 
-| GET | Result |
-| --- | --- |
-| `/healthz` | 200 while the process can answer. |
-| `/readyz` | 200 when ready, otherwise 503. |
-| `/status` | Version, role, uptime, BLAKE3 of the active TOML bytes, last reload, readiness, credits and role-specific peer, lane and generation state. |
-| `/metrics` | [Prometheus text](metrics.md). Import [the dashboard](../examples/grafana.json) and choose a Prometheus source. |
+There is no failover in 0.1.0. If the inner's host fails, start an inner on
+another host with an empty store and the same outer address; the outer
+accepts it once the old inner's connections are gone. Reuse restarts from
+an empty store.
 
-The inner needs a recovered writer accepting OPEN and at least one live WAN lane.
-The outer needs a lane reporting worker LOAD. The relay needs a live outer
-connection advertising a usable volume. LOAD runs even on idle links. Three
-seconds without worker reports withdraws readiness. Recovery withdraws LOAD
-with a reserved reader count (all ones). The outer sends a zero-volume HELLO
-to withdraw its route. Readiness does not probe upstream targets or guarantee
-capacity for an individual request.
+### Network
+
+| From | To | Port (key) | Protocol |
+| --- | --- | --- | --- |
+| clients | relay | relay `listen` | HTTP/1.1 or h2c |
+| relay | outer | outer `listen` | h2 over mTLS |
+| inner | outer | outer `wan_listen` | two h2 connections ("lanes"), mTLS or inside your tunnel |
+| inner | upstream | each route's `target` | HTTP/1.1, or HTTPS |
+| monitoring | any role | `[admin] listen` | HTTP, read-only |
+
+Use `tunnel = true` only when the outer and inner already talk through an
+authenticated, encrypted tunnel such as WireGuard. narrows then refuses to
+use a public address for the WAN hop.
+
+### Connect clients
+
+Point each client's API base URL at the relay, for example
+`ANTHROPIC_BASE_URL=http://relay.internal:8080` or an OpenAI client's
+`base_url`. Do not configure the relay as an HTTP proxy (`HTTP_PROXY`):
+clients then send CONNECT for HTTPS, and the relay answers 405. The relay
+picks a route by path (and host, if the route sets one); the inner sends the
+request to the route's `target` with the `Host` header set to the target.
+Credentials pass through unchanged.
+
+### Certificates
+
+The relay hop always uses mutual TLS. The WAN hop uses mutual TLS unless
+`tunnel = true`. Use a separate CA for each hop, so that a relay certificate
+cannot be used on the WAN hop. Which file goes where is described in
+[`[tls]` and `[wan_tls]`](configuration.md#tls-and-wan_tls). The
+[quick start](../README.md#quick-start-three-roles-on-one-machine) shows
+how to make test certificates with OpenSSL.
+
+narrows does not warn before a certificate expires; monitor expiry
+yourself. To renew, replace the files and send SIGHUP: they are read again
+on every reload, and new connections use them. Established connections
+keep their old certificates until they reconnect; restart the role to make
+every connection use the new ones.
+
+### Store volume
+
+Give the inner its own filesystem, at least 1.2 GiB, mounted only for the
+store. The store sizes itself from the filesystem's total size and does not
+check free space, so other data on the same filesystem can make writes
+fail. The store holds request bodies for about an hour: make the directory
+mode 0700 and owned by the user that runs the inner. See
+[Disk](configuration.md#disk).
+
+Keep the inner's clock synchronized, and never step it backwards by more
+than 5 seconds. If the inner sees its clock go back, it discards the
+whole store, because it cannot trust the store's expiry times any more.
+
+### Run under systemd
+
+Create a system user (here `narrows`) that can read the TOML and key
+files, write the store directory (inner) and the hints file's directory
+(relay). Use one unit per role. The inner runs a parent and a worker
+process; both are in the unit's control group and stop together.
+
+```ini
+# /etc/systemd/system/narrows-inner.service
+[Unit]
+Description=narrows inner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=narrows
+WorkingDirectory=/etc/narrows
+ExecStart=/usr/local/bin/narrows inner /etc/narrows/inner.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Use the same unit for the relay and outer with `relay` or `outer` in
+`ExecStart`. Relative paths in the TOML resolve against
+`WorkingDirectory`; give the relay's `hints` an absolute path in a
+directory the `narrows` user can write, such as `/var/lib/narrows-relay/`.
+Each process logs to stderr, which journald collects.
+`Restart=on-failure` matters for the inner: if its worker dies, the parent
+exits with an error and systemd starts it again.
+
+The roles can start in any order. The relay and inner keep redialing the
+outer (every 100 ms, backing off to 2 s) until it is up.
+
+### First checks
+
+After starting all three:
+
+1. The outer and inner each log `WAN lane=0 online` and `WAN lane=1 online`.
+   The inner logs `ready in ... generation=1`. The relay logs
+   `outer connected`.
+2. If the relay has an `[admin]` table, `curl http://<relay admin
+   address>/readyz` returns `ready`.
+3. Optionally, test the whole path with synthetic data. On the inner's
+   side, run `narrows check upstream IP:PORT`. If the inner's `allowlist`
+   is not empty, add that `IP:PORT` to it and reload (an empty list already
+   allows it; adding an entry would block every other target). On a relay
+   host, run
+   `narrows check relay OUTER:PORT CA.pem CLIENT.pem CLIENT.key IP:PORT`
+   with the relay's certificate files. It connects to the outer as a relay
+   of its own (the relay process is not involved) and sends 20 turns of a
+   synthetic conversation. Exit code 0 means every answer matched and
+   later turns reused earlier ones. `narrows check --help` explains the
+   arguments and exit codes. If you added a test entry, remove it and
+   reload again.
 
 ## Reload
 
-Replace the TOML atomically and send SIGHUP to the role PID (the inner parent).
-A failed validation keeps the old configuration. Check `last_reload` for the
-result and safe diagnostic. The relay takes one snapshot per HTTP request,
-including on existing keep-alive connections. Body, metadata, encoded and
-response credit already in use still counts against a smaller budget.
-`body_idle_timeout_seconds` defaults to 30. Each nonempty chunk resets it.
-Expiry returns 408. A quarter of `memory_bytes` covers incoming bodies and
-another quarter reserves 256 KiB per accepted socket including its 128 KiB
-receive window. Upload metadata, encoded blocks, deliveries and hints share
-another eighth. Up to one eighth (capped at 128 MiB) funds scans, diffs,
-encoding scratch, hint snapshots and response restoration. A snapshot
-that cannot reserve space is skipped. The last quarter allows 16 MiB
-per relay hop for h2 and the decoder, including fragmented BASE input.
-The relay needs at least 64 MiB per configured outer. Embedded callers
-handle a budget error from `Budget::for_node` or `Relay::reconfigure`.
+To change the configuration, replace the TOML file (write a new file and
+rename it over the old one) and send SIGHUP to the process: `systemctl
+reload narrows-<role>`. For the inner, signal the parent, which is the
+unit's main process.
 
-The outer sets one transfer budget with `memory_bytes`. It defaults
-to 768 MiB and requires at least 256 MiB. Restart to resize it. The
-following amounts scale in proportion to the budget, except that the WAN
-pool always holds two to four 16 MiB decoder slots. At the default the
-outer reserves up to 448 MiB for relay connections. Default compression
-reserves 7 MiB per socket, including a 1 MiB h2 receive window. Larger
-compression windows reduce the number of connections that fit. Four WAN
-decoder slots including replacements reserve up to 64 MiB. Upload parsers
-share 64 MiB and wait for space before reading. OPEN and RESERVE share
-32 MiB and return FULL on exhaustion. Replies share 64 MiB including
-4 MiB reserved for controls. Packing and compressed output through the
-last h2 slice share another 64 MiB. These are allocation reservations.
-RSS also includes allocator retention, task stacks and other process state.
+- If the new file is valid, it applies to new requests and new connections.
+  Requests in progress finish with the old settings.
+- If it is invalid, or changes a key that needs a restart, the process keeps
+  the old configuration and logs `config reload error reason=...`.
+  `restart required: <key>` names the key. The configuration reference
+  marks each key *live* or *restart*.
+- Check the result in `/status` (`last_reload`, `config_digest`) or the
+  `config_reloads_total` metric.
 
-The inner sets one budget with `memory_bytes` (532 MiB by default,
-minimum 37 MiB). Restart to resize it. A fixed 4 MiB is reserved for store
-maintenance. The rest scales proportionally. At the default, the worker
-reserves 320 MiB for reconstruction, response scratch and retained windows,
-16 MiB for BASE replies, 32 MiB for uploads and 64 MiB for downlink frames.
-The parent has 32 MiB for IPC and 32 MiB for each WAN lane, including
-1 MiB per lane for controls. During handover the draining worker retains
-its own outstanding credits. Allow extra memory for this overlap, the
-store index, codecs and runtime overhead.
+There is no command that only validates a file. The process checks the
+file when it starts and on every reload, and a rejected reload changes
+nothing.
 
-Routes, retry delay, limits, header selection, anonymous access and logging
-can change live. The outer retains per-upload cancellation policy and adjusts
-shared pacing. TLS files are read again. New handshakes and new compression
-streams use the updated settings. Existing connections drain naturally.
-Restart to change listeners (including admin), peer addresses, tunnel mode,
-server name, hint path or store directory.
+Lowering a memory budget on the relay does not cut memory already in use:
+it applies as requests finish.
 
-Worker policy changes precede the next OPEN on the same IPC queue.
-An unchanged inner TOML also requests executable handover. A failed
-checkpoint keeps the old writer. The reload result describes file application.
-Check the generation and handover log separately for executable replacement.
+Changes to the outer's `[limits]` apply at once, also to uploads already
+queued.
 
-## Logs
+A SIGHUP to the inner with an **unchanged** file (same bytes) starts a
+**handover** instead: the parent starts a new worker process from the
+`narrows` binary at the same path; the old worker saves the store's state,
+stops taking new requests and finishes the responses it is sending; and the
+new worker takes over the store. This is how you load a rebuilt binary of
+the same version on the inner. A changed file only applies the new
+settings; send a second SIGHUP without changing the file if you also want a
+handover.
 
-Diagnostics go to stderr. Configure rotation and space limits in journald
-or the container runtime. Levels are `error`, `warn`, `info` (default) and
-`debug`. Lifecycle, peer, reload and store events bypass the threshold.
-Repeated warnings are limited to one line per kind per ten seconds. The next
-line reports the suppressed count. Enable `access` on the relay only when
-one metadata line per HTTP request is needed.
+- During the switch, new requests can be refused for a moment (503,
+  reason `inner_recovering`), and uploads still arriving at the old worker
+  after 5 seconds are cut off. Responses in progress continue.
+- The inner logs `switching`, `drained` and `ready in ... generation=N`.
+  `last_reload` says only that the file was accepted; check the generation
+  in `/status` or `narrows_inner_worker_generation` to confirm the
+  handover.
+- If the new worker fails to start, or the old one cannot save the store's
+  state (`handover aborted, checkpoint failed`), the old worker continues.
+  If the new worker fails after the old one has released the store, the
+  inner exits and systemd restarts it.
+
+Stopping a process (SIGTERM or SIGINT) is not graceful: requests in progress
+fail, and clients see a 503, a reset or a response that ends early. There
+is no drain. Restart the relay or outer when traffic is low. The relay
+saves its hints file before it exits.
+
+## Upgrade
+
+narrows has no compatibility between versions: run the same version on
+every relay, the outer and the inner. When the roles connect, the outer
+compares wire formats; on a mismatch it logs `connect failed peer=...
+step=version ... peer speaks a different narrows wire format` and refuses
+the peer, which then logs only that its connection failed
+(`step=protocol`). Versions with the same wire format are not
+refused, but that is no promise that they work together. The inner's store
+and the relay's hints file may also change format between versions.
+Upgrade all roles at once:
+
+1. Stop every relay, the outer and the inner. Clients get 503 or connection
+   errors until step 4.
+2. Install the new binary on every host. Replace the file with `install` or
+   `mv`, which give it a new inode; copying over a running binary fails.
+3. Empty the inner's store directory and delete each relay's hints file.
+   Skip this only if the release notes say the store and hint formats did
+   not change. Starting empty is always safe: for the next hour, more bytes
+   cross the WAN while the store refills.
+4. Start the outer, the inner and the relays.
+5. Do the [first checks](#first-checks).
+
+To roll back, do the same with the old binary.
+
+A rebuilt binary of the same version (for example with another allocator)
+does not need this: replace the file, send the inner a SIGHUP for a
+handover, and restart the relay and outer.
+
+## Monitor
+
+### Admin endpoints
+
+Add an `[admin]` table to each role to serve read-only HTTP on a separate
+port. The example files have one, commented out, on ports 9801 (relay),
+9802 (outer) and 9803 (inner). Keep it on loopback or a management
+network; it has no authentication.
+
+| GET | Returns |
+| --- | --- |
+| `/healthz` | 200 while the process can answer. |
+| `/readyz` | 200 `ready` when the role can forward requests, otherwise 503. |
+| `/status` | JSON: role, version, uptime, `config_digest` (BLAKE3 of the TOML file), `last_reload`, readiness, memory pools, and the role's connections and worker state. |
+| `/metrics` | Prometheus text, see the [metrics reference](metrics.md). [examples/grafana.json](../examples/grafana.json) is a Grafana dashboard for it. |
+
+`narrows status 127.0.0.1:9801` prints `/status` as formatted JSON.
+
+When each role is ready:
+
+- **Relay**: it has a live connection to the outer, and the outer reports a
+  usable inner.
+- **Outer**: at least one WAN connection reports a working inner worker.
+- **Inner**: its worker has opened the store and accepts requests, and at
+  least one WAN connection is up.
+
+The inner reports its state every second, even when idle. After three
+seconds without a report the outer stops being ready, and so do its
+relays. Readiness does not test the upstream, and it does not promise room
+for any particular request.
+
+### Alerts
+
+<!-- PLACEHOLDER: example Prometheus alert rules for 0.1.0 go in examples/
+and are linked here, with one line per rule on what to check. They replace
+the interim list below. -->
+
+Example alert rules are not part of this release yet. Useful signals in the
+meantime:
+
+- `narrows_<role>_ready` is 0 for more than a minute.
+- `narrows_outer_lane_online` is 0 for either lane.
+- `narrows_relay_attempts_total{outcome="full"}` grows steadily: the
+  deployment is at capacity.
+- `narrows_relay_attempts_total{reason="relay_verify"}` grows: after a
+  failed rebuild, the relay resent the whole body and the inner's check
+  failed again. This should never happen; report it.
+- `narrows_inner_store_errors_total` grows: the store cannot write, read or
+  checkpoint.
+
+### Logs
+
+Each process logs to stderr, one line per event, prefixed `narrows:`.
+Rotation and retention are up to journald or your container runtime.
+
+- `[log] level` filters lines: `error`, `warn`, `info` (default),
+  `debug`. Errors, start, stop and reload events are logged at every level;
+  warnings only at `warn` and above.
+- A line of one kind that repeats is logged at most once per ten seconds;
+  the next line of that kind says how many were suppressed
+  (`suppressed=N`). Count events with metrics, not log lines.
+- Each role logs a failed request as one line, also rate-limited:
+
+  ```text
+  narrows: failed attempt=6b925b5700000001 stream=2 lane=0 tenant=6682410349815445784 outcome=error reason=inner_upstream_connect detail="inner_upstream_connect"
+  ```
+
+  The relay gives every request an `attempt` id, and the outer and inner
+  log the same id, so you can follow one request across the three roles.
+  `reason` names the place that decided the failure; the same names label
+  the `narrows_<role>_attempts_total` and `_failures_total` metrics.
+  `outcome` is `full` (no capacity, try later), `refused` (this request
+  will not succeed as it is), `disconnect`, `error` or `cancelled`. The
+  [reason registry](design/observability.md#11-registry) in the design
+  notes lists every reason with what to check.
+- `[log] access = true` on the relay adds one line per HTTP request:
+
+  ```text
+  narrows: method=POST route=2 status=200 request_bytes=20000000 http_response_bytes=73 uplink_bytes=2693 copy_bytes=12 lit_bytes=0 head_us=37416 total_us=37425 outcome=COPY
+  ```
+
+  | Field | Meaning |
+  | --- | --- |
+  | `route` | 1-based index in `[[routes]]`; 0 when none matched. |
+  | `status` | HTTP status sent to the client; 499 if the client left first. |
+  | `request_bytes` | Body size received from the client. |
+  | `http_response_bytes` | Response body bytes sent to the client. |
+  | `uplink_bytes` | Bytes the request sent towards the inner: the request head, the parts of the body that had to be sent, and control frames. |
+  | `copy_bytes` | The share of `uplink_bytes` that told the inner which stored bytes to reuse. A few bytes can stand for megabytes. |
+  | `lit_bytes` | The share of `uplink_bytes` that carried body bytes, compressed where that helps. |
+  | `head_us` | Microseconds until response headers (or the relay's own error). |
+  | `total_us` | Microseconds until the line was written. |
+  | `outcome` | See below. |
+
+  | Outcome | Meaning |
+  | --- | --- |
+  | `COPY` | Part or all of the body was rebuilt from the inner's store. |
+  | `LIT` | The whole body was sent. |
+  | `BASE` | The relay first asked the inner which earlier body to reuse, then sent the request: with reuse if `copy_bytes` is above zero, in full otherwise. The first request of a conversation usually looks like this. |
+  | `MISS` | Rebuilding failed and the relay resent the whole body. |
+  | `REJECT` | The relay refused the request itself (4xx). |
+  | `FULL` | 503: no capacity somewhere on the path (`outcome=full`). |
+  | `DOWN` | 503 for any other failure before response headers (refused, disconnected, error), or a response that ended early. The `failed` line has the reason. |
+  | `CANCEL` | The client went away first. |
+
+Logs never contain request or response content, headers or credentials.
+
+## Troubleshoot by symptom
+
+Start with the relay's `failed attempt=... reason=...` lines and access log
+(`[log] access = true`), and each role's `/status`. The `reason` is the
+quickest way in; the sections below cover the common ones.
+
+### Clients get 503 with `Retry-After`
+
+Before retrying in a client, note that a 503 can come after the upstream
+received the whole request (it then failed before answering), so a retry
+may run the request twice. Failures with `outcome=full` happen before the
+request reaches the upstream.
+
+**Capacity (`outcome=full`, access log `FULL`).**
+
+- `relay_*` reasons (`relay_work`, `relay_encoded`, ...): a relay pool is
+  full. Compare each `narrows_relay_<pool>_used_bytes` with its
+  `_limit_bytes` (pool names are in
+  [Memory budgets](configuration.md#memory-budgets)). A full `bodies` or
+  `h2_windows` pool has no reason line; it shows as
+  `narrows_relay_body_refusals_total`. Raise `memory_bytes` or spread
+  clients over more relays.
+- `outer_small_backlog`, `outer_large_backlog`: the WAN uplink is full.
+  Check that `rate_bytes_per_second` matches the link
+  (`narrows_outer_rate_estimate_bytes_per_second` shows what the outer
+  measures). If it does, the link is too small for the load; raising
+  `max_wait_ms` only trades refusals for queueing delay.
+- `outer_deadline_admit`: a large upload could not cross the WAN within
+  the request's deadline at the large-upload share of the rate. It happens
+  even on an idle link if the body is big for the link; see the time limit
+  in the [README](../README.md#guarantees-and-limits). Retrying will not
+  help.
+- `outer_downlink`: responses fill the WAN in the other direction. Only
+  more bandwidth or less load helps.
+- `inner_recovering`: the inner's worker is starting or handing over.
+- `inner_upstream_stall`: the upstream stopped reading the request body
+  for longer than `upstream_write_ms`.
+- Other `inner_*` reasons: a pool or slot on the inner is full; compare the
+  inner's `_used_bytes` gauges with their limits and consider raising its
+  `memory_bytes`.
+
+**Will not succeed as sent (`outcome=refused`, access log `DOWN`).**
+
+- `relay_oversize` with `detail="relay_encoded"`: the body is too big for
+  the relay's `encoded` pool, and every retry fails the same way. Raise
+  the relay's `memory_bytes`, or lower `max_body_bytes` so that such bodies
+  get 413 instead.
+- `inner_target`: the route's `target` is not in the inner's
+  `[worker] allowlist`. Add it as `IP:port`. A target with a host name is
+  refused whenever the allowlist is not empty.
+
+**Lost link or upstream failure (`outcome=disconnect` or `error`, access
+log `DOWN`).**
+
+- `relay_no_outer`, `relay_unbound`, `relay_link_lost`: the relay has no
+  working path to an inner; see [The relay is not ready](#the-relay-is-not-ready).
+- `inner_upstream_connect`, `inner_upstream_write`, `inner_upstream_read`:
+  the upstream refused the connection, closed it during the body, or failed
+  during the response. Test the upstream from the inner's host.
+- `head_us` is about 120000000: the request did not reach the upstream and
+  get response headers within 120 s.
+
+### The relay is not ready
+
+Check `narrows_relay_outer_connected`, the relay's
+`connect failed peer=outer step=...` lines and
+`narrows_relay_connect_errors_total{step=...}`.
+
+| Sign | Cause |
+| --- | --- |
+| `step="tcp"` | The outer is down, or a firewall blocks the relay's `outer` address. |
+| `step="tls"` | The outer's certificate does not match the host in the relay's `outer` key, or is not signed by the relay's `[tls] ca`. |
+| `step="protocol"`, and the outer logs `relay handshake failed` | The relay's client certificate is not signed by the outer's `[tls] ca`, or has expired. |
+| `step="protocol"`, and the outer logs `connect failed peer=relay step=version ... peer speaks a different narrows wire format` | The relay runs a version with another wire format. See [Upgrade](#upgrade). |
+| `outer_connected` is 1 but not ready | The outer has no working inner: see the next section. |
+
+### The WAN connections do not come up
+
+The outer's `narrows_outer_lane_online` is 0, and the inner logs
+`connect failed peer=outer lane=N step=...`
+(`narrows_inner_connect_errors_total{step=...}`).
+
+- `step="tcp"`: the inner cannot reach the outer's `wan_listen`. Check
+  routing and firewalls from the inner's host.
+- `step="tls"` or `"protocol"` with `[wan_tls]`: the outer's WAN
+  certificate must be valid for the inner's `server_name`, and each side's
+  `ca` must have signed the other side's certificate.
+- The outer logs `... step=version ... peer speaks a different narrows wire
+  format`: the inner runs a version with another wire format. See
+  [Upgrade](#upgrade).
+- `step="protocol"` while the outer's lanes stay online and it logs
+  `WAN connection failed or closed`: another inner is already connected to
+  this outer, and the outer refuses the new one for as long as the first
+  stays connected.
+- The inner or outer exits at start with the message `expected a specific
+  WAN IP:port, private tunnel address required for tunnel mode`. Either
+  `wan_listen` is `0.0.0.0`, `::` or port 0 (never allowed), or
+  `tunnel = true` is set and an address is not private.
+
+### The inner does not become ready or exits
+
+- `store open failed` followed by `No such file or directory`: create the
+  `[worker] store` directory.
+- `store open failed` followed by `WouldBlock`: another inner process
+  already uses this store. Only one may.
+- `insufficient log capacity` (the store's journal, not the process log):
+  the store's filesystem is smaller than about 1.2 GiB.
+- `worker lost code=signal signal=9`, then the inner exits with
+  `worker socket closed`: its worker process died, for example killed by
+  the kernel for lack of memory. Check the kernel log. systemd restarts it
+  with `Restart=on-failure`.
+- After a restart, the worker reads the store before it is ready. The
+  `ready in ... us` line says how long that took.
+
+### Requests pass but nothing is reused
+
+The access log shows `LIT`, or `BASE` with `copy_bytes=0`, where you
+expect reuse, and `narrows_relay_hits_total` stays flat.
+
+- The requests carry different credentials, so they are different tenants.
+  Check that the client sends the same API key every time.
+- More than an hour passed since the earlier request; its body expired.
+- The store cannot write: the inner logs `store publication failed kind=...`
+  and `narrows_inner_store_errors_total{op="publish"}` grows. `kind=limit`
+  is the store at its cap, `disk_full` a full filesystem, `io` a disk
+  error.
+- The store was emptied or replaced, or the inner's clock went backwards
+  (the inner logs `volume invalidated`). The store starts again empty, and
+  reuse comes back as clients send new requests.
+- The relay restarted without a `hints` file. Only the first request of
+  each conversation is affected.
+
+### Other client errors
+
+| Status | Cause |
+| --- | --- |
+| 400 | The request path is not a normal absolute path. |
+| 401 | `allow_anonymous` is false, and the request lacks `tenant_header` (when configured) or has neither `Authorization` nor `x-api-key` (when not). |
+| 404 | No route matches the host and path. |
+| 405 | CONNECT: the client uses the relay as an HTTP proxy instead of a base URL. |
+| 408 | The client sent no body data for `body_idle_timeout_seconds`. |
+| 413 | The body is larger than `max_body_bytes`. |
+| 426 | WebSocket upgrades are not supported. |
+
+### A reload did nothing
+
+Look at `last_reload` in `/status` or the `config reload error` log line.
+`restart required: <key>` means the key needs a restart. `invalid <role>
+TOML` does not say which line is wrong: look for an unknown key, a missing
+required key, a wrong type, or a value out of range, using the
+[configuration reference](configuration.md).
+
+### Memory use is higher than `memory_bytes`
+
+Expected: `memory_bytes` counts request data only. Add the allocator's
+retained memory, thread stacks, TLS state and, for the inner, the store
+index and a second worker during a handover. Use the `_used_bytes` gauges
+to see which pool is busy.

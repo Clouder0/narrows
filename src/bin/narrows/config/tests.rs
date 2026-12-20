@@ -72,3 +72,75 @@ fn examples_and_limits() {
             .contains("choose")
     );
 }
+
+/// Keys a schema accepts, read from serde's unknown-field error, so the
+/// list cannot drift from the parser.
+fn accepted<T: serde::de::DeserializeOwned>(input: &str) -> std::collections::BTreeSet<String> {
+    let error = toml::from_str::<T>(input).err().unwrap().to_string();
+    let (_, expected) = error.split_once("expected").unwrap();
+    let names = expected.split('`').skip(1).step_by(2);
+    names.map(String::from).collect()
+}
+
+/// docs/configuration.md documents every key of every role and nothing else.
+/// A key is a table row whose first cell is a code span, under a `###` heading.
+#[test]
+fn configuration_reference_matches_the_parser() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let doc = include_str!("../../../../docs/configuration.md");
+    let mut sections: BTreeMap<&str, (BTreeSet<String>, String)> = BTreeMap::new();
+    let (mut current, mut fence) = (None, false);
+    for line in doc.lines() {
+        if line.starts_with("```") {
+            fence = !fence;
+        } else if !fence && line.starts_with('#') {
+            current = line.strip_prefix("### ");
+            if let Some(heading) = current {
+                let fresh = sections.insert(heading, Default::default()).is_none();
+                assert!(fresh, "duplicate heading {heading}");
+            }
+            continue;
+        }
+        let Some(section) = current.and_then(|h| sections.get_mut(h)) else {
+            continue;
+        };
+        if let Some(cell) = line.strip_prefix("| `").filter(|_| !fence) {
+            let key = cell.split('`').next().unwrap();
+            section.0.insert(key.trim_matches(['[', ']']).into());
+        }
+        section.1 += line;
+    }
+    let key = "zz_undocumented = 0";
+    let compression = accepted::<narrows::Compression>(key);
+    let schemas = [
+        ("Relay top level", accepted::<relay::Config>(key)),
+        ("Relay `[[routes]]`", accepted::<relay::Route>(key)),
+        ("Outer top level", accepted::<outer::File>(key)),
+        ("Outer `[limits]`", accepted::<narrows::OuterLimits>(key)),
+        ("Outer `[compression]`", compression.clone()),
+        ("Inner top level", accepted::<inner::File>(key)),
+        ("Inner `[worker]`", accepted::<narrows::WorkerConfig>(key)),
+        ("Inner `[compression]`", compression),
+        ("`[tls]` and `[wan_tls]`", accepted::<Identity>(key)),
+        ("`[admin]`", accepted::<Admin>(key)),
+        ("`[log]`", accepted::<Log>(key)),
+    ];
+    for (heading, keys) in &schemas {
+        assert!(!keys.is_empty(), "{heading}");
+        assert_eq!(
+            sections.get(heading).map(|s| &s.0),
+            Some(keys),
+            "docs/configuration.md `### {heading}` must list exactly these keys"
+        );
+    }
+    for (heading, (keys, _)) in &sections {
+        assert!(
+            keys.is_empty() || schemas.iter().any(|(h, _)| h == heading),
+            "docs/configuration.md `### {heading}` lists keys that no schema checks"
+        );
+    }
+    let log = &sections["`[log]`"].1;
+    for level in accepted::<Log>("level = 'zz'") {
+        assert!(log.contains(&format!("`{level}`")), "[log] level {level}");
+    }
+}
