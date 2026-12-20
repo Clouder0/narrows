@@ -571,3 +571,42 @@ fn packed_delta_reserves_its_restored_envelope_before_growth() {
     assert_eq!(batch.take(), input.repeat(2));
     assert_eq!(batch.work.used(), 0);
 }
+
+#[tokio::test]
+async fn restored_events_reach_the_caller_before_a_cooperative_yield() {
+    let mut peer = Peer::new().await;
+    let task = peer.attempt(1, Arc::new(()));
+    let (id, _, _) = peer.next().await;
+    peer.reply(BASE, id, Bytes::new());
+    let (id, _, _) = peer.next().await;
+    peer.headers(id);
+    let mut response = task.within("response head").await.unwrap().unwrap();
+    assert!(futures_util::poll!(response.frame()).is_pending());
+    // Enough separate deliveries to exhaust Tokio's receive budget,
+    // but not enough bytes to reach the restoration batch limit.
+    let expected: Vec<u8> = (0..=255).collect();
+    let mut seq = 0;
+    for &value in &expected {
+        peer.reply(EVENT, id, ir::record(&mut seq, 0, &[value]));
+    }
+    peer.reply(CLOSE, id, vec![OK]);
+    let _all = peer
+        .relay
+        .shared
+        .slots
+        .acquire_many(MAX_IN_FLIGHT as u32)
+        .within("all deliveries queued")
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    let std::task::Poll::Ready(first) = futures_util::poll!(response.frame()) else {
+        panic!("already restored events held across Pending")
+    };
+    let first = first.unwrap().unwrap().into_data().unwrap();
+    assert!((2..expected.len()).contains(&first.len()));
+    let mut received = first.to_vec();
+    while let Some(frame) = response.frame().within("remaining events").await {
+        received.extend_from_slice(&frame.unwrap().into_data().unwrap());
+    }
+    assert_eq!(received, expected);
+}

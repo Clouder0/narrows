@@ -594,8 +594,13 @@ fn restore(
         let _template=template;
         let mut decoder=ir::Decoder::default();
         let mut buf=Restored{work,limit,bytes:vec![],credit:None};
+        let mut ready = None;
         loop {
-            let delivery = match rx.recv().await {
+            let item = match ready.take() {
+                Some(item) => Some(item),
+                None => rx.recv().await,
+            };
+            let delivery = match item {
                 Some(Ok(delivery)) => delivery,
                 end => {
                     let cause = end.and_then(Result::err).unwrap_or(Cause {
@@ -628,10 +633,16 @@ fn restore(
                 buf.reserve(&decoder,value.len()).map_err(|c| outcome.error(c, stream).into_io())?;
                 decoder.delta(value,&mut buf.bytes).because(Reason::RelayDecode).map_err(|c| outcome.error(c, stream).into_io())?;
             }
-            if buf.bytes.len()>=RESPONSE_BATCH || rx.is_empty(){
-                outcome.data(arrival,buf.bytes.len());
-                yield buf.take();
+            // A nonempty inbox can still return Pending (Tokio's cooperative
+            // budget or a concurrent sender). Never hold restored bytes across it.
+            if buf.bytes.len() < RESPONSE_BATCH && !rx.is_empty()
+                && let Some(Some(item)) = futures_util::FutureExt::now_or_never(rx.recv())
+            {
+                ready = Some(item);
+                continue;
             }
+            outcome.data(arrival,buf.bytes.len());
+            yield buf.take();
         }
     })
 }

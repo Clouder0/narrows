@@ -870,3 +870,73 @@ async fn stages_follow_the_assigned_class_and_successful_h2_handoffs() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn shared_lane_keeps_relay_streams_separate_across_a_join() {
+    use crate::transport::{Compression, Downstream, decode, downstream};
+    use http_body_util::BodyExt;
+
+    let outer = Outer::new(Default::default());
+    let lane = ready_lane(&outer).await;
+    let mut peers = Vec::new();
+    // Both relays use local stream 7. Only the first one exists when
+    // the first EVENT arrives. Keep its zstd history across the join.
+    for (wan, first) in [(1, b'a'), (2, b'b')] {
+        let (relay, data, mut control) = connection(&outer);
+        assert_eq!(control.try_recv().unwrap().0, HELLO);
+        outer
+            .upload(&relay, request(1, 7, 100))
+            .within("shared lane admission")
+            .await
+            .unwrap();
+        let body = downstream(Downstream { control, data }, Compression::for_relay(), None);
+        let mut output = decode(
+            Instant::now,
+            Default::default(),
+            body.into_data_stream().boxed(),
+        );
+        let now = Instant::now();
+        let event = Frame(EVENT, wan, vec![0, 0, first].into());
+        outer.receive(&lane, event).unwrap();
+        let (frame, _, at) = output
+            .next()
+            .within("first isolated EVENT")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (frame.0, frame.1, frame.2.as_ref(), at),
+            (EVENT, 7, &[0, 0, first][..], now)
+        );
+        peers.push((relay, output));
+    }
+    // Interleave the replies and drain them in reverse relay order.
+    for (wan, value) in [(2, b'B'), (1, b'A')] {
+        outer
+            .receive(&lane, Frame(EVENT, wan, vec![1, 0, value].into()))
+            .unwrap();
+    }
+    for wan in [1, 2] {
+        outer
+            .receive(&lane, Frame::control(CLOSE, wan, &[OK]))
+            .unwrap();
+    }
+    let now = Instant::now();
+    for ((_, mut output), value) in peers.into_iter().rev().zip(b"BA") {
+        let (frame, _, at) = output.next().within("second EVENT").await.unwrap().unwrap();
+        assert_eq!(
+            (frame.0, frame.1, frame.2.as_ref(), at),
+            (EVENT, 7, &[1, 0, *value][..], now)
+        );
+        let (end, _, at) = output
+            .next()
+            .within("ordered CLOSE")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (end.0, end.1, end.2.as_ref(), at),
+            (CLOSE, 7, &[OK][..], now)
+        );
+    }
+}
