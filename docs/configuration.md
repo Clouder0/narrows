@@ -32,7 +32,7 @@ outer and sends all requests over it.
 | `listen` | IP:port | required | restart | HTTP listener for clients. It has no TLS and no client authentication: keep it on a trusted network. |
 | `outer` | host:port | required | restart | Address of the outer's `listen`. The host is also the name checked against the outer's certificate. |
 | `memory_bytes` | integer | required | live | Memory budget for the whole relay; at least 64 MiB (67108864). See [Memory budgets](#memory-budgets). |
-| `max_body_bytes` | integer | required | live | Largest request body, from 1 to 268435456 (256 MiB). A larger body gets HTTP 413. Keep it clearly below the relay's `encoded` pool (see [Memory budgets](#memory-budgets)): a body too big for that pool also gets 413, although it is within this limit. |
+| `max_body_bytes` | integer | required | live | Largest request body, from 1 to 268435456 (256 MiB). A larger body gets HTTP 413. |
 | `hints` | path | none | restart | File where the relay saves its hints (what it knows about the inner's store) every minute and on exit. Use an absolute path in a directory the relay can write, and one file per relay process. Without it, hints are lost on restart and the first request of each conversation after a restart sends more bytes. |
 | `retry_after_seconds` | integer | 5 | live | Value of the `Retry-After` header on the relay's own 503 responses. |
 | `body_idle_timeout_seconds` | integer ≥ 1 | 30 | live | If the client sends no body data for this long, the relay answers 408. (Separately, a connection that sends no complete request head for 30 s, including between keep-alive requests, is closed.) |
@@ -65,7 +65,7 @@ headers, including credentials, pass unchanged. For `https` it verifies the
 upstream's certificate against the built-in Mozilla root store.
 
 A target with a host name, such as `https://api.anthropic.com`, works only
-when the inner's `allowlist` is empty, because the allowlist holds IP
+when the inner's `allowlist` is `["*"]`, because the allowlist holds IP
 addresses. The inner then connects to whatever the routes name, so control
 who can reach the outer (the relay certificates) and who can edit relay
 configuration.
@@ -165,7 +165,7 @@ and one worker process; the worker owns the store.
 | Key | Type | Default | Reload | Meaning |
 | --- | --- | --- | --- | --- |
 | `store` | path | required | restart | Existing directory for the store. Use a dedicated filesystem; see [Disk](#disk). The store holds request bodies, so make the directory private (mode 0700). |
-| `allowlist` | list of IP:port | `[]` | live | Upstreams the inner may connect to. A target must match an entry exactly, so a target with a host name is refused when the list is not empty. An empty list allows any target, including host names; the inner logs a warning at start. |
+| `allowlist` | list of IP:port, or `["*"]` | required | live | Upstreams the inner may connect to. A target must match an entry exactly, so a target with a host name is refused. `["*"]` alone allows any target, including host names and cloud metadata addresses; the inner logs a warning at start. An empty list does not start. |
 | `upstream_write_ms` | integer ≥ 1 | 1000 | live | How long the upstream may stop reading the request body (TCP backpressure) before the inner fails the request. Applies to HTTPS targets and to plain HTTP at public addresses. Plain HTTP to a private address always gets 10 ms. |
 
 ### Inner `[compression]`
@@ -249,17 +249,10 @@ The pools add up to less than `memory_bytes`, because the connection to the
 outer uses only 16 MiB of its quarter. A client socket beyond the
 `h2_windows` pool is closed as soon as it is accepted.
 
-Before it sends a body, the relay reserves room in `encoded` for every byte
-the inner has not stored yet. So this pool also limits the size of a body
-of new bytes: one that does not fit even when the pool is empty gets 503,
-and gets it again on every retry. At 1 GiB the limit is about 108 MB of new
-bytes; a body that mostly repeats an earlier one can be larger. The pool
-stops growing at 256 MiB (at `memory_bytes` of 2.5 GiB), so a body of
-entirely new bytes close to the 256 MiB maximum never fits. The reservation
-is slightly larger than the body (framing and the request head), so a body
-exactly the size of the pool does not fit either. Set `max_body_bytes` a
-few percent below the pool, for example 100000000 at 1 GiB, so that such
-bodies get 413. Large uploads are also limited by WAN time, see
+The relay encodes a large body block by block as it sends it, and each
+block holds room in `encoded` only until it is written, so the pool does
+not limit the size of a body. When several uploads wait for room, each
+tenant gets an equal share ([uplink.md §8](design/uplink.md)). Large uploads are also limited by WAN time, see
 [Outer `[limits]`](#outer-limits).
 
 **Outer** (default 768 MiB)

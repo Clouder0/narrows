@@ -8,7 +8,7 @@ tunnel = true
 
 [worker]
 store = "/var/lib/narrows" # existing directory, mode 0700, dedicated volume
-allowlist = ["127.0.0.1:9000"] # exact IP:port only, empty permits any upstream
+allowlist = ["127.0.0.1:9000"] # exact IP:port only, or ["*"] for any upstream
 upstream_write_ms = 1000 # HTTPS and public peers
 
 [compression]

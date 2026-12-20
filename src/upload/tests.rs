@@ -217,7 +217,7 @@ fn literals_expand_against_short_and_dictionary_like_prefixes() {
         ]
         .concat();
         let mut compressed = vec![];
-        compress(&mut CCtx::default(), &prefix, &raw, &mut compressed).unwrap();
+        compress(&prefix, &raw, &mut compressed).unwrap();
         let data = Bytes::from([&[LIT_ZSTD][..], &compressed].concat());
         let expanded = expand(data, &prefix).unwrap();
         assert_eq!(expanded[1..], raw, "prefix of {} bytes", prefix.len());

@@ -395,13 +395,12 @@ request reaches the upstream.
 
 **Will not succeed as sent (`outcome=refused`, access log `DOWN`).**
 
-- `relay_oversize` with `detail="relay_encoded"`: the body is too big for
-  the relay's `encoded` pool, and every retry fails the same way, so the
-  client gets 413 (access log `REJECT`). Raise the relay's `memory_bytes`,
-  or lower `max_body_bytes` below the pool.
+- `relay_oversize`: one request needs more of a relay pool than the whole
+  pool (`detail` names it), and every retry fails the same way, so the
+  client gets 413 (access log `REJECT`). Raise the relay's `memory_bytes`.
 - `inner_target`: the route's `target` is not in the inner's
   `[worker] allowlist`. Add it as `IP:port`. A target with a host name is
-  refused whenever the allowlist is not empty.
+  refused unless the allowlist is `["*"]`.
 
 **Lost link or upstream failure (`outcome=disconnect` or `error`, access
 log `DOWN`).**
@@ -493,7 +492,7 @@ expect reuse, and `narrows_relay_hits_total` stays flat.
 | 404 | No route matches the host and path. |
 | 405 | CONNECT: the client uses the relay as an HTTP proxy instead of a base URL. |
 | 408 | The client sent no body data for `body_idle_timeout_seconds`. |
-| 413 | The body is larger than `max_body_bytes`, or too big for the relay's `encoded` pool (`relay_oversize`). |
+| 413 | The body is larger than `max_body_bytes`, or one request needs more than a whole relay pool (`relay_oversize`). |
 | 426 | WebSocket upgrades are not supported. |
 
 ### A reload did nothing

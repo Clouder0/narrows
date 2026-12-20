@@ -216,3 +216,49 @@ tenants arrive faster than earlier ones' uploads end, those holdings exceed
 the new shares until they end; meanwhile a newcomer's large upload can find
 the 28 readers busy (14 + 9 + 5 for three tenants arriving in turn), while
 small requests keep the other four (T-434 review n2).
+
+## 8 · Streamed upload encoding
+
+**What.** The relay encodes a large upload's body one block at a time
+while h2 sends it, instead of the whole body before the first byte. Each
+block takes its own credit from the relay's `encoded` pool and returns it
+once h2 has written it, so an upload holds only the blocks in flight: about
+the outer's 256 KiB stream window plus h2's 32 KiB send buffer and one
+block. Holdings in the pool follow the share rule of §3, counting tenants
+that hold credit or wait for it; a block that finds no credit waits, which
+is safe because holders release credit as h2 writes, whatever the waiter
+does. A tenant that holds nothing takes a block whenever the pool has room,
+so with more tenants than blocks fit in the pool, where a share is smaller
+than a block, uploads still move; a waiter that leaves wakes the others
+(T-434 review S2-B1). A small upload (at most 64 KiB encoded) still encodes at once and
+takes its whole bound up front, refused with `relay_encoded` beyond its
+share. Literal compression uses one zstd context per thread, reused across
+literals and requests (`compress_using_dict` with the preceding output as
+raw-content dictionary; a prefix that starts with the dictionary magic
+number still takes a scoped context in raw prefix mode, as the inner's
+decoder does). The output bytes are unchanged.
+
+The relay-hop OPEN's two prefix fields become upper bounds: the encoded
+bytes after OPEN and the frames whose stream id may widen when the outer
+remaps it. After RESERVE the relay sends the RESERVE bound less the OPEN
+frame, computed for the widest id, and zero frames. The outer never
+credits a narrower id, accepts END before the bound is used up and
+releases the rest with the job.
+
+**Why.** Encoded credit used to be taken for the whole body at ADMIT and
+held until the last block was written. On a slow link one 100 MB upload
+held the pool (13/128 of the relay's memory, about 104 MiB at 1 GiB) for
+the whole transfer, so other tenants' large uploads got `relay_encoded`
+for about 30 s at 30 Mbit/s (T-432). A body larger than the pool could
+never be sent at all. `relay::largest_body(memory_bytes)` now answers how
+large a body a relay always takes, whatever its content: its metadata at
+worst (a 64 KiB head, 128 header fields, one entry per 16 KiB slice,
+checkpoints, 65536 parts) and the scan's work fit their pools. That is
+about 21 MB at 160 MiB of relay memory and the whole 256 MiB from about
+420 MiB. An embedding application caps its own limit with it (T-429).
+
+**Cost.** The outer accounts a large upload by its bound until END, so
+`pending_bytes` and the deadline rule (§2) count a few percent more than
+the bytes sent. A block waiting for credit delays only its own upload. The
+relay encodes on the h2 writer's task, one block (at most 64 KiB of output)
+per poll, instead of on a blocking thread.

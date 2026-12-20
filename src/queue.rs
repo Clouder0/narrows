@@ -120,7 +120,9 @@ impl Job {
             let end = frame.0 == END;
             frame.1 = self.id;
             let n = frame.len();
-            if n <= self.remaining && end == (n == self.remaining) {
+            // `remaining` is an upper bound: END may leave some unused
+            // (uplink.md §8), and the scheduler releases it with the job.
+            if n <= self.remaining && (end || n < self.remaining) {
                 self.remaining -= n;
                 frame.write(out);
                 return Poll::Ready(end);

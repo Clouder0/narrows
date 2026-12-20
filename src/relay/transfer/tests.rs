@@ -2,6 +2,8 @@
 use super::*;
 use crate::relay::{Pool, Reporting, Stats, Uplink};
 use crate::test_support::Within;
+use futures_util::StreamExt;
+use http_body_util::BodyExt;
 
 #[tokio::test]
 async fn frozen_queued_yields_are_suppressed() {
@@ -34,7 +36,7 @@ async fn frozen_queued_yields_are_suppressed() {
             let upload = Upload::encode(1, &open, &[data], Plan::literal(3)).unwrap();
             assert_eq!(upload.body.len(), 1);
             let credit = Encoding {
-                wire: pool.take(1 << 20, 1 << 16).unwrap(),
+                _wire: None,
                 work: pool.take(1 << 20, 1 << 16).unwrap(),
             };
             // Ordinary cancellation separates OPEN from the inline CANCEL.
@@ -102,5 +104,59 @@ async fn an_upload_bounded_at_the_direct_limit_is_sent_without_reserve() {
     for (n, large) in [(n, false), (n + 1, true)] {
         let (_, prepared) = prepare_upload(pending(n), Choice::Whole, 1, shared, limits).unwrap();
         assert_eq!(matches!(prepared, Prepared::Large(..)), large, "{n}");
+    }
+}
+
+// One function answers how large a body the relay always takes (T-429).
+// The real charge of a body that size in 16 KiB slices fits, and stays
+// within the worst case the function assumed (review S2-B2: slices and the
+// fixed terms count too).
+#[test]
+fn a_body_of_the_largest_size_in_16_kib_slices_is_taken() {
+    assert_eq!(
+        crate::relay::largest_body(1 << 30).unwrap(),
+        crate::dedup::MAX_BODY
+    );
+    for memory in [96usize << 20, 160 << 20, 256 << 20] {
+        let limits = Memory::new(memory, 1).unwrap();
+        let size = largest_body(limits);
+        assert!(size >= 1 << 20, "{memory}: {size}");
+        let shared = Shared::new(
+            None,
+            crate::hints::LIMIT,
+            &crate::relay::Budget::for_node(memory, 1).unwrap(),
+        );
+        let body = Bytes::from(vec![0u8; size]);
+        let attempt = Attempt {
+            target: "127.0.0.1:1".parse().unwrap(),
+            path: "/v1/messages".parse().unwrap(),
+            headers: Default::default(),
+            tenant: 1,
+            session: None,
+            chunks: (0..size)
+                .step_by(SLICE)
+                .map(|at| body.slice(at..(at + SLICE).min(size)))
+                .collect(),
+        };
+        let pending = prepare(
+            http::Method::POST,
+            attempt,
+            1,
+            size,
+            std::sync::Arc::new(()),
+            &shared,
+            limits,
+        );
+        assert!(pending.is_ok(), "{memory}: a {size}-byte body refused");
+        let worst = metadata_bytes(HEAD, FIELDS, size, size.div_ceil(SLICE), max_parts(size));
+        assert!(shared.budget.metadata.used() <= worst && worst <= limits.metadata);
+        drop(pending);
+        // One more slice of body no longer fits the worst case.
+        let more = size + SLICE;
+        assert!(
+            metadata_bytes(HEAD, FIELDS, more, more.div_ceil(SLICE), max_parts(more))
+                > limits.metadata
+                || scan_bytes(more) > limits.work
+        );
     }
 }

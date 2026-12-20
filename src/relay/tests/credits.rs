@@ -69,7 +69,7 @@ async fn literal_tail(force: bool) {
     let token = CancellationToken::new();
     let pool = Pool::default();
     let permit = transfer::Encoding {
-        wire: pool.take(1 << 20, 1 << 16).unwrap(),
+        _wire: None,
         work: pool.take(1 << 20, 1 << 16).unwrap(),
     };
     let stats = Stats::default();
@@ -111,7 +111,7 @@ async fn literal_tail(force: bool) {
         frames.push(&bytes);
         tail = Some(bytes.slice(..1));
     }
-    assert!((data.len()..(1 << 16)).contains(&pool.used()));
+    assert!(pool.used() > 0, "the tail still holds the upload's credit");
     drop(tail);
     assert_eq!(pool.used(), 0);
     let Frame(BODY, 1, payload) = frames.next().unwrap().unwrap() else {

@@ -6,12 +6,14 @@ use crate::test_support::Within;
 fn charge_the_rewritten_stream_id_on_every_frame() {
     let n = wan_bytes(100, 5, 1, 16384).unwrap();
     assert_eq!(n, 110);
-    assert_eq!(wan_bytes(n, 5, 16384, 1).unwrap(), 100);
+    // A narrower WAN id leaves the bound as it is (uplink.md §8).
+    assert_eq!(wan_bytes(n, 5, 16384, 1).unwrap(), 110);
     assert!(wan_bytes(3, 2, 1, 1).is_err());
     // Each frame holds at least a tag, its stream id and a length byte.
     assert_eq!(wan_bytes(6, 2, 1, 1).unwrap(), 6);
     assert!(wan_bytes(5, 2, 1, 1).is_err());
-    assert!(wan_bytes(10, 0, 1, 1).is_err());
+    // A streamed body's bound already allows the widest id.
+    assert_eq!(wan_bytes(10, 0, 1, 16384).unwrap(), 10);
 }
 
 #[tokio::test]
@@ -690,8 +692,9 @@ async fn the_first_upload_frame_is_checked_before_admission() {
             [reserve(DIRECT_UPLOAD + 1, 0), vec![0]].concat(),
             Err(size),
         ),
-        // The direct limit counts the forwarded OPEN and the WAN stream ids:
-        // ten frames from local id 200 lose one id byte each on the WAN.
+        // The direct limit counts the forwarded OPEN and the WAN stream ids.
+        // Ten frames from local id 200 would lose one id byte each on the
+        // WAN, but the size stays a bound: no credit for narrower ids.
         (OPEN, 1, open((DIRECT_UPLOAD - forwarded) as u32, 2), Ok(())),
         (
             OPEN,
@@ -702,13 +705,13 @@ async fn the_first_upload_frame_is_checked_before_admission() {
         (
             OPEN,
             200,
-            open((DIRECT_UPLOAD - forwarded + 10) as u32, 10),
+            open((DIRECT_UPLOAD - forwarded) as u32, 10),
             Ok(()),
         ),
         (
             OPEN,
             200,
-            open((DIRECT_UPLOAD - forwarded + 11) as u32, 10),
+            open((DIRECT_UPLOAD - forwarded + 1) as u32, 10),
             Err(large),
         ),
     ];

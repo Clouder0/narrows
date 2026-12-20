@@ -146,26 +146,36 @@ impl Peer {
             .within("an upload from the relay")
             .await
             .unwrap();
-        if frames[0].0 == RESERVE {
+        let reserved = frames[0].0 == RESERVE;
+        if reserved {
             self.reply(ADMIT, frames[0].1, Bytes::new());
             frames = self.open.recv().within("OPEN after ADMIT").await.unwrap();
         }
         let Frame(OPEN, id, mut bytes) = frames.remove(0) else {
             panic!()
         };
-        assert_eq!(
-            bytes.get_u32_le() as usize,
-            frames
-                .iter()
-                .filter(|f| f.0 != CANCEL)
-                .map(Frame::len)
-                .sum::<usize>()
-        );
-        let count = frames.iter().filter(|f| f.0 != CANCEL).count();
-        assert_eq!(
-            bytes.get_u32_le() as usize,
-            if count == 0 { self.data.len() } else { count }
-        );
+        let sent = frames
+            .iter()
+            .filter(|f| f.0 != CANCEL)
+            .map(Frame::len)
+            .sum::<usize>();
+        let (size, count) = (bytes.get_u32_le() as usize, bytes.get_u32_le() as usize);
+        let frames_sent = frames.iter().filter(|f| f.0 != CANCEL).count();
+        if reserved {
+            // A streamed body: a bound for the widest id, no frame count.
+            assert!(size >= sent, "OPEN bound {size} below {sent} sent");
+            assert_eq!(count, 0);
+        } else {
+            assert_eq!(size, sent);
+            assert_eq!(
+                count,
+                if frames_sent == 0 {
+                    self.data.len()
+                } else {
+                    frames_sent
+                }
+            );
+        }
         let open = Open::decode(&bytes).unwrap();
         assert_eq!(&bytes[..8], &open.tenant.to_le_bytes());
         assert_eq!(open.hash, *blake3::hash(&self.data).as_bytes());
@@ -542,21 +552,15 @@ async fn interleaved_full_charges_only_its_own_attempt() {
         .sum::<u64>();
     let control = open_bytes(id, &open) + frames.last().unwrap().bytes().len() as u64;
 
-    // BASE went out, but the next upload fails locally after ADMIT.
-    let pool = &peer.relay.shared.budget.encoded;
-    let _all = async {
-        loop {
-            if let Ok(held) = pool.take(256 << 20, 256 << 20) {
-                break held;
-            }
-            tokio::task::yield_now().await;
-        }
-    }
-    .within("all encoded credit")
-    .await;
+    // BASE went out, but the next upload fails locally after ADMIT: its
+    // encoder finds no work credit. (A streamed body waits for encoded
+    // credit instead of failing, uplink.md §8.)
     peer.reply(BASE, ask, Bytes::new());
     let reserve = peer.open.recv().within("RESERVE").await.unwrap().remove(0);
     assert_eq!(reserve.0, RESERVE);
+    let pool = &peer.relay.shared.budget.work;
+    let limit = peer.relay.limits.work;
+    let all = pool.take(limit, limit - pool.used()).unwrap();
     peer.reply(ADMIT, reserve.1, Bytes::new());
     assert_eq!(
         large
@@ -565,8 +569,9 @@ async fn interleaved_full_charges_only_its_own_attempt() {
             .unwrap()
             .unwrap_err()
             .reason(),
-        Some(Reason::RelayEncoded)
+        Some(Reason::RelayWork)
     );
+    drop(all);
     peer.headers(id);
     peer.reply(CLOSE, id, vec![OK]);
     bytes(small.within("the small attempt").await.unwrap().unwrap()).await;
@@ -576,7 +581,7 @@ async fn interleaved_full_charges_only_its_own_attempt() {
     assert_eq!(t.before_full_bytes, first + reserve.bytes().len() as u64);
     assert_eq!(large_bytes.stop(), t.before_full_bytes);
     assert_eq!(small_bytes.stop(), lit + control);
-    assert_eq!(failures(&peer.relay, Reason::RelayEncoded), 1);
+    assert_eq!(failures(&peer.relay, Reason::RelayWork), 1);
     assert_eq!(t.lit_bytes, lit);
     assert_eq!(t.up_control_bytes, control + reserve.bytes().len() as u64);
     assert_eq!(t.ask_bytes, first);

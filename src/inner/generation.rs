@@ -248,7 +248,7 @@ impl InnerService {
         if self.config().worker.allowlist.is_empty() {
             narrows_log!(
                 Warn,
-                "empty allowlist, authenticated relay may select any upstream"
+                "allowlist is [\"*\"]: an authenticated relay may select any upstream"
             );
         }
         loop {

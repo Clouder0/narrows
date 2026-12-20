@@ -47,7 +47,7 @@ where
                     let handler = handler.clone();
                     async move {
                         let (parts, body) = request.into_parts();
-                        let bytes = Limited::new(body, 8 << 20)
+                        let bytes = Limited::new(body, 32 << 20)
                             .collect()
                             .await
                             .map_err(std::io::Error::other)?

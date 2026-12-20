@@ -11,12 +11,15 @@ use futures_util::{StreamExt, stream::BoxStream};
 use std::{io, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
+// An upper bound on the WAN bytes after OPEN (uplink.md §8): `bytes` is the
+// relay's bound and `frames` the frames whose id may widen when remapped.
+// A relay that streams its body sends a bound for the widest id and zero.
 pub(super) fn wan_bytes(bytes: usize, frames: usize, local: u64, id: u64) -> io::Result<usize> {
     ensure(
-        frames > 0 && frames * (width(local) + 2) <= bytes,
+        frames * (width(local) + 2) <= bytes,
         "invalid OPEN frame count",
     )?;
-    Ok(bytes - frames * width(local) + frames * width(id))
+    Ok(bytes + frames * width(id).saturating_sub(width(local)))
 }
 
 pub(super) fn checked(

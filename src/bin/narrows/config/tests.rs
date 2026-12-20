@@ -144,3 +144,34 @@ fn configuration_reference_matches_the_parser() {
         assert!(log.contains(&format!("`{level}`")), "[log] level {level}");
     }
 }
+
+// T-430 review N5: an empty allowlist does not start; any target takes an
+// explicit "*", alone.
+#[test]
+fn an_empty_allowlist_is_refused_and_any_target_needs_a_wildcard() {
+    let with = |list: &str| {
+        inner::parse(&INNER.replace(
+            r#"allowlist = ["127.0.0.1:9000"]"#,
+            &format!("allowlist = {list}"),
+        ))
+    };
+    let error = with("[]").err().unwrap().to_string();
+    assert!(
+        error.contains("empty allowlist") && error.contains(r#"["*"]"#),
+        "{error}"
+    );
+    assert!(inner::parse(&INNER.replace(r#"allowlist = ["127.0.0.1:9000"]"#, "")).is_err());
+    assert!(with(r#"["*", "127.0.0.1:9000"]"#).is_err());
+    assert!(with(r#"["example.com:80"]"#).is_err());
+    assert!(with(r#"["*"]"#).is_ok());
+    let worker = |list: &str| {
+        toml::from_str::<narrows::WorkerConfig>(&format!("store = 's'\nallowlist = {list}"))
+            .unwrap()
+            .allowlist
+    };
+    assert!(worker(r#"["*"]"#).is_empty());
+    assert_eq!(
+        worker(r#"["127.0.0.1:9000"]"#),
+        ["127.0.0.1:9000".parse().unwrap()]
+    );
+}

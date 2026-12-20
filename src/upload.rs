@@ -44,17 +44,26 @@ fn lit_context<'a>() -> CCtx<'a> {
     ctx
 }
 
-fn compress<'a>(
-    ctx: &mut CCtx<'a>,
-    dict: &'a [u8],
-    raw: &[u8],
-    out: &mut Vec<u8>,
-) -> io::Result<()> {
+thread_local! {
+    // One context per thread, reused across literals and requests.
+    static LIT: std::cell::RefCell<CCtx<'static>> = std::cell::RefCell::new(lit_context());
+}
+
+// Compress `raw` with the preceding output `dict` as raw-content prefix.
+// A prefix that starts with the dictionary magic number would be read as a
+// formatted dictionary: use a scoped context in raw prefix mode, as the
+// inner's Expansion does.
+fn compress(dict: &[u8], raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     out.reserve(zstd_safe::compress_bound(raw.len()));
-    ctx.ref_prefix(dict)
-        .map_err(|_| invalid("cannot set LIT compression prefix"))?;
-    ctx.compress2(out, raw)
-        .map_err(|_| invalid("LIT compression failed"))?;
+    let result = if dict.starts_with(&zstd_safe::MAGIC_DICTIONARY.to_le_bytes()) {
+        let mut ctx = lit_context();
+        ctx.ref_prefix(dict)
+            .map_err(|_| invalid("cannot set LIT compression prefix"))?;
+        ctx.compress2(out, raw)
+    } else {
+        LIT.with_borrow_mut(|ctx| ctx.compress_using_dict(out, raw, dict, 1))
+    };
+    result.map_err(|_| invalid("LIT compression failed"))?;
     Ok(())
 }
 
@@ -127,9 +136,9 @@ pub struct Block {
 }
 
 impl Block {
-    fn flush(&mut self, buf: &mut Vec<u8>, body: &mut Vec<Block>) {
+    fn flush(&mut self, buf: &mut Vec<u8>, out: &mut std::collections::VecDeque<Block>) {
         self.bytes = std::mem::take(buf).into_boxed_slice().into();
-        body.push(std::mem::take(self));
+        out.push_back(std::mem::take(self));
     }
 }
 
@@ -153,127 +162,182 @@ pub fn bound(open: &Open, chunks: usize, plan: &Plan) -> io::Result<u32> {
         .map_err(|_| invalid("RESERVE size overflow"))
 }
 
-impl Upload {
-    pub fn encode(id: u64, open: &Open, chunks: &[Bytes], plan: Plan) -> io::Result<Self> {
-        Self::encode_until(id, open, chunks, plan, &Default::default())
+/// Encode a body one block at a time (uplink.md §8), so a large upload
+/// holds only the blocks in flight. Literals take the preceding 16 KiB of
+/// output as prefix and stay raw when compression does not help.
+pub struct Encoder {
+    id: u64,
+    chunks: Vec<Bytes>,
+    ops: std::vec::IntoIter<Op>,
+    // The literal in progress: next source offset and its end.
+    lit: Option<(usize, usize)>,
+    // First source offset of chunks[index].
+    start: usize,
+    index: usize,
+    buf: Vec<u8>,
+    block: Block,
+    out: std::collections::VecDeque<Block>,
+    compressed: Vec<u8>,
+    end: bool,
+    /// Frames and bytes produced so far.
+    pub frames: u32,
+    pub size: usize,
+}
+
+impl Encoder {
+    /// The encoded OPEN header and an encoder for the body after it.
+    pub fn new(id: u64, open: &Open, chunks: &[Bytes], plan: Plan) -> io::Result<(Bytes, Self)> {
+        ensure(!chunks.is_empty(), "missing upload chunks")?;
+        Ok((
+            open.encode()?,
+            Self {
+                id,
+                chunks: chunks.to_vec(),
+                ops: plan.ops.into_iter(),
+                lit: None,
+                start: 0,
+                index: 0,
+                buf: Vec::new(),
+                block: Block::default(),
+                out: Default::default(),
+                compressed: Vec::new(),
+                end: open.base != Base::Ask,
+                frames: 0,
+                size: 0,
+            },
+        ))
     }
-    pub fn encode_until(
-        id: u64,
-        open: &Open,
-        chunks: &[Bytes],
-        plan: Plan,
-        stop: &tokio_util::sync::CancellationToken,
-    ) -> io::Result<Self> {
-        let encoded = open.encode()?;
-        let mut body = vec![];
-        let mut block = Block::default();
-        let mut buf = Vec::new();
-        let mut start = 0;
-        let mut index = 0;
-        let mut part = chunks
-            .first()
-            .ok_or_else(|| invalid("missing upload chunks"))?;
-        let mut compressor = None;
-        let mut compressed = Vec::new();
-        let mut frames = 0u32;
-        for op in plan.ops {
-            match op {
-                Op::Copy(at, len) => {
-                    frames += 1;
-                    let mut data = vec![COPY];
-                    data.extend_from_slice(&at.to_le_bytes());
-                    data.extend_from_slice(&len.to_le_bytes());
-                    let frame = Frame(BODY, id, data.into());
-                    block.copy += frame.len() as u32;
-                    frame.write(&mut buf);
-                    if buf.len() >= UPLOAD_BLOCK {
-                        block.flush(&mut buf, &mut body);
-                    }
-                }
-                Op::Lit(at, len) => {
-                    let mut offset = at as usize;
-                    let end = offset + len as usize;
-                    while offset < end {
-                        ensure(!stop.is_cancelled(), "upload encoding cancelled")?;
-                        while offset >= start + part.len() {
-                            start += part.len();
-                            index += 1;
-                            part = chunks
-                                .get(index)
-                                .ok_or_else(|| invalid("LIT exceeds source chunks"))?;
-                        }
-                        let n = (end - offset)
-                            .min(MAX_BODY_FRAME - 1)
-                            .min(start + part.len() - offset);
-                        let raw = &part[offset - start..offset - start + n];
-                        compressed.clear();
-                        if n >= 256 {
-                            // Only input-backed prefixes live long enough to reuse the context.
-                            match prefix(chunks, index, offset - start) {
-                                Cow::Borrowed(dict) => compress(
-                                    compressor.get_or_insert_with(lit_context),
-                                    dict,
-                                    raw,
-                                    &mut compressed,
-                                )?,
-                                Cow::Owned(dict) => {
-                                    compress(&mut lit_context(), &dict, raw, &mut compressed)?
-                                }
-                            }
-                        }
-                        let (tag, data) = if !compressed.is_empty() && compressed.len() < n {
-                            (LIT_ZSTD, &compressed[..])
-                        } else {
-                            (LIT_RAW, raw)
-                        };
-                        frames += 1;
-                        buf.push(BODY);
-                        varint(id, &mut buf);
-                        varint((1 + data.len()) as u64, &mut buf);
-                        buf.push(tag);
-                        if tag == LIT_RAW && n >= 4096 {
-                            // Share large incompressible literals with the
-                            // caller retry buffer through the h2 write.
-                            block.flush(&mut buf, &mut body);
-                            body.push(Block {
-                                bytes: part.slice(offset - start..offset - start + n),
-                                raw: n as u32,
-                                ..Default::default()
-                            });
-                        } else {
-                            block.raw += n as u32;
-                            buf.extend_from_slice(data);
-                        }
-                        if buf.len() >= UPLOAD_BLOCK {
-                            block.flush(&mut buf, &mut body);
-                        }
-                        offset += n;
-                    }
-                }
+
+    /// The next block, or None after END (or after OPEN for a BASE query).
+    pub fn next(&mut self) -> io::Result<Option<Block>> {
+        while self.out.is_empty() {
+            if !self.step()? {
+                break;
             }
         }
-        if open.base != Base::Ask {
-            frames += 1;
-            let end = Frame::control(END, id, &[]);
-            block.end = end.len() as u32;
-            end.write(&mut buf);
-            block.flush(&mut buf, &mut body);
+        let block = self.out.pop_front();
+        if let Some(b) = &block {
+            self.size += b.bytes.len();
+        }
+        Ok(block)
+    }
+
+    // Emit one frame. False once everything, END included, is flushed.
+    fn step(&mut self) -> io::Result<bool> {
+        let id = self.id;
+        if let Some((offset, end)) = self.lit {
+            while offset >= self.start + self.chunks[self.index].len() {
+                self.start += self.chunks[self.index].len();
+                self.index += 1;
+                ensure(self.index < self.chunks.len(), "LIT exceeds source chunks")?;
+            }
+            let part = &self.chunks[self.index];
+            let n = (end - offset)
+                .min(MAX_BODY_FRAME - 1)
+                .min(self.start + part.len() - offset);
+            let at = offset - self.start;
+            let raw = &part[at..at + n];
+            self.compressed.clear();
+            if n >= 256 {
+                let dict = prefix(&self.chunks, self.index, at);
+                compress(&dict, raw, &mut self.compressed)?;
+            }
+            let (tag, data) = if !self.compressed.is_empty() && self.compressed.len() < n {
+                (LIT_ZSTD, &self.compressed[..])
+            } else {
+                (LIT_RAW, raw)
+            };
+            self.frames += 1;
+            self.buf.push(BODY);
+            varint(id, &mut self.buf);
+            varint((1 + data.len()) as u64, &mut self.buf);
+            self.buf.push(tag);
+            if tag == LIT_RAW && n >= 4096 {
+                // Share large incompressible literals with the caller
+                // retry buffer through the h2 write.
+                self.block.flush(&mut self.buf, &mut self.out);
+                self.out.push_back(Block {
+                    bytes: part.slice(at..at + n),
+                    raw: n as u32,
+                    ..Default::default()
+                });
+            } else {
+                self.block.raw += n as u32;
+                self.buf.extend_from_slice(data);
+            }
+            if self.buf.len() >= UPLOAD_BLOCK {
+                self.block.flush(&mut self.buf, &mut self.out);
+            }
+            self.lit = (offset + n < end).then_some((offset + n, end));
+            return Ok(true);
+        }
+        match self.ops.next() {
+            Some(Op::Copy(at, len)) => {
+                self.frames += 1;
+                let mut data = vec![COPY];
+                data.extend_from_slice(&at.to_le_bytes());
+                data.extend_from_slice(&len.to_le_bytes());
+                let frame = Frame(BODY, id, data.into());
+                self.block.copy += frame.len() as u32;
+                frame.write(&mut self.buf);
+                if self.buf.len() >= UPLOAD_BLOCK {
+                    self.block.flush(&mut self.buf, &mut self.out);
+                }
+            }
+            Some(Op::Lit(at, len)) => {
+                if len > 0 {
+                    self.lit = Some((at as usize, at as usize + len as usize));
+                }
+            }
+            None if self.end => {
+                self.end = false;
+                self.frames += 1;
+                let end = Frame::control(END, id, &[]);
+                self.block.end = end.len() as u32;
+                end.write(&mut self.buf);
+                self.block.flush(&mut self.buf, &mut self.out);
+            }
+            None => {
+                if !self.buf.is_empty() {
+                    self.block.flush(&mut self.buf, &mut self.out);
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The relay's OPEN: encoded body bytes after it and their frame count,
+/// both upper bounds (uplink.md §8), then the encoded header.
+pub fn open_frame(id: u64, size: usize, count: u32, encoded: &[u8]) -> io::Result<Bytes> {
+    let size: u32 = size
+        .try_into()
+        .map_err(|_| invalid("encoded upload size overflow"))?;
+    let payload = [&size.to_le_bytes()[..], &count.to_le_bytes(), encoded].concat();
+    ensure(payload.len() <= MAX_FRAME, "encoded OPEN too large")?;
+    Ok(Frame(OPEN, id, payload.into()).bytes())
+}
+
+impl Upload {
+    /// Encode the whole body at once, with the exact size and frame count.
+    pub fn encode(id: u64, open: &Open, chunks: &[Bytes], plan: Plan) -> io::Result<Self> {
+        let (encoded, mut encoder) = Encoder::new(id, open, chunks, plan)?;
+        let mut body = vec![];
+        while let Some(block) = encoder.next()? {
+            body.push(block);
         }
         // Zero means OPEN-only (BASE). Until BASE returns, use the raw
-        // size for the outer's cancellation decision.
-        let size: u32 = body
-            .iter()
-            .map(|b| b.bytes.len())
-            .sum::<usize>()
-            .try_into()
-            .map_err(|_| invalid("encoded upload size overflow"))?;
-        // Frame count lets outer allow for a change of varint width
-        // when remapping the relay id to the WAN id.
-        let count = if size == 0 { open.size as u32 } else { frames };
-        let payload = [&size.to_le_bytes()[..], &count.to_le_bytes(), &encoded].concat();
-        ensure(payload.len() <= MAX_FRAME, "encoded OPEN too large")?;
+        // size for the outer's cancellation decision. The frame count lets
+        // the outer allow for a change of varint width when remapping the
+        // relay id to the WAN id.
+        let count = if encoder.size == 0 {
+            open.size as u32
+        } else {
+            encoder.frames
+        };
         Ok(Self {
-            open: Frame(OPEN, id, payload.into()).bytes(),
+            open: open_frame(id, encoder.size, count, &encoded)?,
             body,
         })
     }

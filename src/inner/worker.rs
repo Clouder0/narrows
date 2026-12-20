@@ -25,12 +25,30 @@ pub struct WorkerConfig {
     pub memory_bytes: usize,
     /// Existing private directory on the dedicated store volume.
     pub store: PathBuf,
-    /// Exact upstream sockets. An empty list allows all targets, including DNS names.
-    #[serde(default)]
+    /// Exact upstream sockets, or empty for any target including DNS names.
+    /// The TOML list is required: it allows any target only as `["*"]`.
+    #[serde(deserialize_with = "allowlist")]
     pub allowlist: Vec<SocketAddr>,
     /// Writer stall limit for HTTPS or public peers, in milliseconds.
     #[serde(default = "write_timeout")]
     pub upstream_write_ms: std::num::NonZeroU32,
+}
+// An open proxy is a deliberate choice: an empty list is refused, and "*"
+// alone allows any target (T-430 review N5).
+fn allowlist<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SocketAddr>, D::Error> {
+    use serde::de::Error;
+    let entries = <Vec<String> as serde::Deserialize>::deserialize(d)?;
+    match &entries[..] {
+        [] => Err(D::Error::custom(
+            "empty allowlist: list upstream IP:port entries, or [\"*\"] to allow any target",
+        )),
+        [any] if any == "*" => Ok(vec![]),
+        _ => entries
+            .iter()
+            .map(|e| e.parse())
+            .collect::<Result<_, _>>()
+            .map_err(|_| D::Error::custom("allowlist entries are IP:port, or \"*\" alone")),
+    }
 }
 fn default_memory() -> usize {
     InnerMemory::DEFAULT
@@ -50,6 +68,7 @@ impl WorkerConfig {
     }
 
     /// Create worker settings with the default upstream write timeout.
+    /// An empty `allowlist` allows any target.
     pub fn new(store: PathBuf, allowlist: Vec<SocketAddr>) -> Self {
         Self {
             store,

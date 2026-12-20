@@ -635,5 +635,13 @@ fn restore(
     })
 }
 
+/// The largest request body a relay node with `memory_bytes` always accepts,
+/// whatever its content, when it comes in slices of at least 16 KiB with a
+/// request head up to 64 KiB and 128 header fields. Embedding applications
+/// admit no larger body; one may fail `relay_oversize`.
+pub fn largest_body(memory_bytes: usize) -> io::Result<usize> {
+    Ok(transfer::largest_body(Memory::new(memory_bytes, 1)?))
+}
+
 #[cfg(test)]
 mod tests;

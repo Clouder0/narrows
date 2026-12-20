@@ -7,6 +7,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering::Relaxed},
 };
+use std::{collections::HashMap, sync::Mutex};
 
 /// The requested bytes do not fit the current ceiling. The site that
 /// takes the charge names the pool's reason (crate::reason).
@@ -259,6 +260,8 @@ pub struct Budget {
     pub(crate) work: Pool,
     pub(crate) metadata: Pool,
     pub(crate) encoded: Pool,
+    // Tenant shares of `encoded`.
+    pub(crate) encoding: Room,
     pub(crate) responses: Pool,
     pub(crate) limits: RelayMemory,
 }
@@ -272,6 +275,7 @@ impl Budget {
             work: Pool::default(),
             metadata: Pool::default(),
             encoded: Pool::default(),
+            encoding: Room::default(),
             responses: Pool::default(),
             limits: RelayMemory::new(memory, relays)?,
         })
@@ -299,6 +303,95 @@ mod tests {
         assert_eq!(InnerMemory::default().work, 320 << 20);
     }
 
+    // The relay's encoded pool (uplink.md §8): a waiting tenant counts in the
+    // share, so the holder cannot take freed credit back ahead of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_tenant_gets_its_share_of_a_room_before_the_holder() {
+        let (room, pool) = (Room::default(), Pool::default());
+        let first = room.try_take(&pool, 100, 1, 60).unwrap();
+        assert!(room.try_take(&pool, 100, 2, 50).is_err());
+        let waiter = tokio::spawn({
+            let (room, pool) = (room.clone(), pool.clone());
+            async move { room.take(&pool, 100, 2, 50).await }
+        });
+        while room.shares().waiting.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        // Room for 30 more, but tenant 1 already holds beyond half.
+        assert!(room.try_take(&pool, 100, 1, 30).is_err());
+        drop(first);
+        let second = waiter.await.unwrap();
+        assert_eq!(pool.used(), 50);
+        assert!(room.try_take(&pool, 100, 1, 50).is_ok());
+        drop(second);
+        let shares = room.shares();
+        assert!(shares.total == 0 && shares.tenants.is_empty() && shares.waiting.is_empty());
+    }
+
+    // T-434 step 2 review S2-B1: waiters whose share falls below a block.
+    // Three tenants wait for 40 of 100 (share 33 each) after the holder
+    // leaves; 400 tenants wait for 20 KiB blocks of a 64 MiB relay's pool
+    // (share below a block). A tenant that holds nothing takes a block
+    // whenever the total fits.
+    async fn waiters_all_finish(limit: usize, tenants: i64, block: usize) {
+        let (room, pool) = (Room::default(), Pool::default());
+        let first = room.try_take(&pool, limit, 0, limit).unwrap();
+        let mut tasks = vec![];
+        for t in 1..=tenants {
+            let (room, pool) = (room.clone(), pool.clone());
+            tasks.push(tokio::spawn(async move {
+                drop(room.take(&pool, limit, t, block).await)
+            }));
+        }
+        while room.shares().waiting.len() < tenants as usize {
+            tokio::task::yield_now().await;
+        }
+        drop(first);
+        tokio::time::timeout(std::time::Duration::from_secs(600), async {
+            for t in tasks {
+                t.await.unwrap();
+            }
+        })
+        .await
+        .expect("waiters stalled with nothing held");
+        let shares = room.shares();
+        assert!(shares.total == 0 && shares.waiting.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiters_whose_share_is_below_a_block_still_finish() {
+        waiters_all_finish(100, 3, 40).await;
+        waiters_all_finish((64 << 20) * 13 / 128, 400, 20 << 10).await;
+    }
+
+    // A waiter that leaves wakes the others, whose shares just grew.
+    #[tokio::test(start_paused = true)]
+    async fn a_leaving_waiter_wakes_the_others() {
+        let (room, pool) = (Room::default(), Pool::default());
+        let first = room.try_take(&pool, 100, 1, 50).unwrap();
+        let second = room.try_take(&pool, 100, 2, 20).unwrap();
+        let spawn = |tenant, bytes| {
+            let (room, pool) = (room.clone(), pool.clone());
+            tokio::spawn(async move { room.take(&pool, 100, tenant, bytes).await })
+        };
+        // Tenant 3 waits: 40 more do not fit.
+        let third = spawn(3, 40);
+        while room.shares().waiting.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        // 20 more for tenant 2 fit, but not within a third.
+        let more = spawn(2, 20);
+        while room.shares().waiting.len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        third.abort();
+        let held = tokio::time::timeout(std::time::Duration::from_secs(1), more)
+            .await
+            .expect("a waiter whose share grew stays asleep")
+            .unwrap();
+        drop((first, second, held));
+    }
+
     #[test]
     fn response_outlives_the_reader_without_reacquiring_credit() {
         let pool = Pool::default();
@@ -324,5 +417,200 @@ mod tests {
         assert_eq!(pool.used(), 100);
         drop(old);
         assert!(pool.take(60, 60).is_ok());
+    }
+}
+
+/// Holdings of one scarce resource by tenant, under the share rule of
+/// uplink.md §3: widened upload windows (T-410 review N3), the readers of
+/// large uploads (T-430 review B2) and the relay's encoded pool.
+#[derive(Default)]
+pub(crate) struct Shares {
+    pub(crate) total: usize,
+    pub(crate) tenants: HashMap<i64, usize>,
+    // Holders left without the resource and still running, by tenant.
+    pub(crate) waiting: HashMap<i64, usize>,
+}
+
+impl Shares {
+    // Admit if the total stays within the budget and the tenant's own
+    // holding within an equal share of it among the tenants holding or
+    // waiting, counting this one and `room` more. The budget is a hard
+    // limit: windows beyond it would leave initial windows no credit, and
+    // readers beyond it do not exist. A waiting tenant gets its share as
+    // holdings end, and nobody beyond its share can take a freed one first.
+    // A tenant refused a reader cannot wait (its unread relay body would
+    // hold the relay connection's window), so readers leave `room` for one
+    // tenant that has none yet instead.
+    pub(crate) fn admit(&mut self, tenant: i64, extra: usize, budget: usize, room: usize) -> bool {
+        let own = self.tenants.get(&tenant).copied().unwrap_or(0);
+        let others = self
+            .tenants
+            .keys()
+            .chain(
+                self.waiting
+                    .keys()
+                    .filter(|t| !self.tenants.contains_key(t)),
+            )
+            .filter(|&&t| t != tenant)
+            .count();
+        let fits = self.total + extra <= budget && own + extra <= budget / (others + 1 + room);
+        if fits {
+            self.total += extra;
+            *self.tenants.entry(tenant).or_default() += extra;
+        }
+        fits
+    }
+    fn release(&mut self, tenant: i64, extra: usize) {
+        self.total -= extra;
+        if let Some(own) = self.tenants.get_mut(&tenant) {
+            *own -= extra;
+            if *own == 0 {
+                self.tenants.remove(&tenant);
+            }
+        }
+    }
+}
+
+/// One tenant's place in a `Shares`: `extra` held, or waiting if None.
+/// Dropping it releases the holding or ends the wait.
+pub(crate) struct Share {
+    shares: Arc<Mutex<Shares>>,
+    tenant: i64,
+    held: Option<usize>,
+}
+
+impl Share {
+    pub(crate) fn admit(
+        shares: &Arc<Mutex<Shares>>,
+        tenant: i64,
+        extra: usize,
+        budget: usize,
+        room: usize,
+    ) -> Option<Self> {
+        shares
+            .lock()
+            .unwrap()
+            .admit(tenant, extra, budget, room)
+            .then(|| Self {
+                shares: shares.clone(),
+                tenant,
+                held: Some(extra),
+            })
+    }
+    /// Admit a tenant that holds nothing whenever the total fits, whatever
+    /// its share: with more tenants than the budget has units, a share
+    /// could otherwise be below one unit and nobody would ever be admitted.
+    pub(crate) fn first(
+        shares: &Arc<Mutex<Shares>>,
+        tenant: i64,
+        extra: usize,
+        budget: usize,
+    ) -> Option<Self> {
+        let mut s = shares.lock().unwrap();
+        (!s.tenants.contains_key(&tenant) && s.total + extra <= budget).then(|| {
+            s.total += extra;
+            s.tenants.insert(tenant, extra);
+            Self {
+                shares: shares.clone(),
+                tenant,
+                held: Some(extra),
+            }
+        })
+    }
+    pub(crate) fn wait(shares: &Arc<Mutex<Shares>>, tenant: i64) -> Self {
+        *shares.lock().unwrap().waiting.entry(tenant).or_default() += 1;
+        Self {
+            shares: shares.clone(),
+            tenant,
+            held: None,
+        }
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut shares = self.shares.lock().unwrap();
+        match self.held {
+            Some(extra) => shares.release(self.tenant, extra),
+            None => {
+                if let Some(n) = shares.waiting.get_mut(&self.tenant) {
+                    *n -= 1;
+                    if *n == 0 {
+                        shares.waiting.remove(&self.tenant);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A pool whose holdings follow the share rule by tenant (uplink.md §8).
+/// Waiters count in the share and wake as holdings end or waiters leave.
+/// A tenant that holds nothing is admitted whenever the total fits.
+#[derive(Clone, Default)]
+pub(crate) struct Room {
+    shares: Arc<Mutex<Shares>>,
+    freed: Arc<tokio::sync::Notify>,
+}
+
+/// Bytes held in a `Room`'s pool and its tenant share, released on drop.
+pub(crate) struct Held {
+    _charge: Charge,
+    _share: Share,
+    // Last, so waiters wake after the bytes are back.
+    _wake: Wake,
+}
+
+struct Wake(Arc<tokio::sync::Notify>);
+impl Drop for Wake {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
+impl Room {
+    /// Take `bytes` now, or refuse if the pool or the tenant's share is full.
+    pub(crate) fn try_take(
+        &self,
+        pool: &Pool,
+        limit: usize,
+        tenant: i64,
+        bytes: usize,
+    ) -> Result<Held, Full> {
+        let oversize = Full {
+            oversize: bytes > limit,
+        };
+        let share = Share::admit(&self.shares, tenant, bytes, limit, 0)
+            .or_else(|| Share::first(&self.shares, tenant, bytes, limit))
+            .ok_or(oversize)?;
+        Ok(Held {
+            _charge: pool.take(limit, bytes)?,
+            _share: share,
+            _wake: Wake(self.freed.clone()),
+        })
+    }
+
+    /// Wait until `bytes` fit, counting as a waiting tenant meanwhile.
+    /// `bytes` must not exceed `limit`.
+    pub(crate) async fn take(&self, pool: &Pool, limit: usize, tenant: i64, bytes: usize) -> Held {
+        let mut waiting = None;
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            if let Ok(held) = self.try_take(pool, limit, tenant, bytes) {
+                return held;
+            }
+            // A waiter that leaves changes the others' shares: wake them.
+            waiting.get_or_insert_with(|| {
+                (Share::wait(&self.shares, tenant), Wake(self.freed.clone()))
+            });
+            freed.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares(&self) -> std::sync::MutexGuard<'_, Shares> {
+        self.shares.lock().unwrap()
     }
 }

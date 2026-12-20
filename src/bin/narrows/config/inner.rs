@@ -24,8 +24,15 @@ pub(super) struct File {
 }
 
 pub fn parse(text: &str) -> Result<super::Loaded<InnerConfig>, Error> {
-    let mut file: File =
-        toml::from_str(text).map_err(|_| "invalid inner TOML, see examples/inner.toml")?;
+    // The parser's messages can quote the file; pass on only the
+    // allowlist's own, which quote nothing.
+    let mut file: File = toml::from_str(text).map_err(|e| {
+        if e.message().contains("allowlist") {
+            format!("invalid inner TOML: {}", e.message())
+        } else {
+            "invalid inner TOML, see examples/inner.toml".to_owned()
+        }
+    })?;
     if let Some(bytes) = file.memory_bytes {
         file.worker.memory_bytes = bytes;
     }

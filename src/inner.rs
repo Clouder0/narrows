@@ -9,7 +9,7 @@ mod status;
 mod upstream;
 pub(crate) mod worker;
 use crate::{
-    budget::{Charge, Pool, WaitingPool},
+    budget::{Charge, Pool, Share, Shares, WaitingPool},
     dedup::Base,
     ensure, invalid,
     queue::MAX_IN_FLIGHT,
@@ -53,110 +53,6 @@ const READERS: usize = 32;
 // Readers large uploads may hold. The rest stay for small uploads and BASE
 // queries, which hold one for about a round trip.
 const LARGE_READERS: usize = READERS - 4;
-
-// Holdings of one scarce resource by tenant, under the share rule of
-// uplink.md §3: widened upload windows (T-410 review N3) and the readers of
-// large uploads (T-430 review B2).
-#[derive(Default)]
-struct Shares {
-    total: usize,
-    tenants: HashMap<i64, usize>,
-    // Holders left without the resource and still running, by tenant.
-    waiting: HashMap<i64, usize>,
-}
-
-impl Shares {
-    // Admit if the total stays within the budget and the tenant's own
-    // holding within an equal share of it among the tenants holding or
-    // waiting, counting this one and `room` more. The budget is a hard
-    // limit: windows beyond it would leave initial windows no credit, and
-    // readers beyond it do not exist. A waiting tenant gets its share as
-    // holdings end, and nobody beyond its share can take a freed one first.
-    // A tenant refused a reader cannot wait (its unread relay body would
-    // hold the relay connection's window), so readers leave `room` for one
-    // tenant that has none yet instead.
-    fn admit(&mut self, tenant: i64, extra: usize, budget: usize, room: usize) -> bool {
-        let own = self.tenants.get(&tenant).copied().unwrap_or(0);
-        let others = self
-            .tenants
-            .keys()
-            .chain(
-                self.waiting
-                    .keys()
-                    .filter(|t| !self.tenants.contains_key(t)),
-            )
-            .filter(|&&t| t != tenant)
-            .count();
-        let fits = self.total + extra <= budget && own + extra <= budget / (others + 1 + room);
-        if fits {
-            self.total += extra;
-            *self.tenants.entry(tenant).or_default() += extra;
-        }
-        fits
-    }
-    fn release(&mut self, tenant: i64, extra: usize) {
-        self.total -= extra;
-        if let Some(own) = self.tenants.get_mut(&tenant) {
-            *own -= extra;
-            if *own == 0 {
-                self.tenants.remove(&tenant);
-            }
-        }
-    }
-}
-
-// One tenant's place in a `Shares`: `extra` held, or waiting if None.
-// Dropping it releases the holding or ends the wait.
-struct Share {
-    shares: Arc<Mutex<Shares>>,
-    tenant: i64,
-    held: Option<usize>,
-}
-
-impl Share {
-    fn admit(
-        shares: &Arc<Mutex<Shares>>,
-        tenant: i64,
-        extra: usize,
-        budget: usize,
-        room: usize,
-    ) -> Option<Self> {
-        shares
-            .lock()
-            .unwrap()
-            .admit(tenant, extra, budget, room)
-            .then(|| Self {
-                shares: shares.clone(),
-                tenant,
-                held: Some(extra),
-            })
-    }
-    fn wait(shares: &Arc<Mutex<Shares>>, tenant: i64) -> Self {
-        *shares.lock().unwrap().waiting.entry(tenant).or_default() += 1;
-        Self {
-            shares: shares.clone(),
-            tenant,
-            held: None,
-        }
-    }
-}
-
-impl Drop for Share {
-    fn drop(&mut self) {
-        let mut shares = self.shares.lock().unwrap();
-        match self.held {
-            Some(extra) => shares.release(self.tenant, extra),
-            None => {
-                if let Some(n) = shares.waiting.get_mut(&self.tenant) {
-                    *n -= 1;
-                    if *n == 0 {
-                        shares.waiting.remove(&self.tenant);
-                    }
-                }
-            }
-        }
-    }
-}
 
 // An upload's whole window, reserved from the upload credit when the
 // worker accepts its OPEN. Its pieces take from the window, never from the
