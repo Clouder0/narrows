@@ -104,7 +104,7 @@ The outer accepts relays on `listen` and the inner's two WAN connections on
 | --- | --- | --- | --- | --- |
 | `listen` | IP:port | required | restart | mTLS listener for relays. |
 | `wan_listen` | IP:port | required | restart | Listener for the inner. Always a specific address and port, never `0.0.0.0`, `::` or port 0. With `tunnel = true` it must also be a private address (RFC 1918, 100.64.0.0/10, link-local, loopback, or IPv6 unique-local). |
-| `memory_bytes` | integer | 805306368 (768 MiB) | restart | Memory budget for the whole outer; at least 268435456 (256 MiB). See [Memory budgets](#memory-budgets). |
+| `memory_bytes` | integer | 1073741824 (1 GiB) | restart | Memory budget for the whole outer, 256 MiB of it reserved for connections that have not authenticated; at least 536870912 (512 MiB), or the outer refuses to start. See [Memory budgets](#memory-budgets). |
 | `tunnel` | boolean | false | restart | Set to true only if the WAN path is already an authenticated, encrypted tunnel; the WAN hop then runs without TLS. Set either `tunnel = true` or `[wan_tls]`, not both. |
 | `[tls]` | table | required | live | Server certificate for relays, and the CA that signed the relays' client certificates. |
 | `[wan_tls]` | table | none | live | Server certificate for the inner, and the CA that signed the inner's client certificate. Adding or removing the table needs a restart. |
@@ -257,9 +257,13 @@ holds until it is released, is shared the same way: an attempt beyond its
 tenant's share is refused with `relay_metadata`. Large uploads are also limited by WAN time, see
 [Outer `[limits]`](#outer-limits).
 
-**Outer** (default 768 MiB)
+**Outer** (default 1 GiB). 256 MiB is reserved for the handshake pool,
+4096 connections that have not authenticated yet at 64 KiB each (see
+[Network](operations.md#network)); the rest, the transfer budget, is split
+into 24 shares. The table's last column is for the default, a 768 MiB
+transfer budget.
 
-| Pool | Name | Share | At 768 MiB |
+| Pool | Name | Share of the transfer budget | At 768 MiB |
 | --- | --- | --- | --- |
 | Relay connections, 6 MiB + 2^`window_log` each | `connections` | 14/24 | 448 MiB: 64 connections at `window_log` 20 |
 | Upload parsers (wait for space) | `parsers` | 2/24 | 64 MiB |

@@ -49,17 +49,22 @@ inner should be able to reach `wan_listen`.
 The outer's two ports must be reachable by peers without credentials, which
 can open connections at will. A connection takes a relay or lane slot only
 once it has authenticated: a relay after its TLS handshake, an inner after
-its HELLO. Until then it waits in one handshake pool for at most 3 s. The
-pool holds half the outer's open file limit, at most 4096 connections; when
-it is full, each new connection evicts the oldest waiting one. A peer at
-150 ms RTT needs about 1 s in the pool, so keeping it out takes over 4000
-new connections per second, and the cost of a waiting connection is a
-socket and its TLS or h2 handshake state. `narrows_outer_handshakes` shows
-the pool and `narrows_outer_handshakes_evicted_total` the evictions. The
-outer raises its soft open file limit to the hard one at start; give it
-`LimitNOFILE` of at least 16384, so that the pool has 4096 places. If you know your relays' and
-inner's addresses, also allow only those at a firewall in front of both
-ports.
+its HELLO. Until then it waits in one handshake pool for at most 3 s; both
+ports share the pool. The pool holds half the outer's open file limit, at
+most 4096 connections; when it is full, each new connection evicts the
+oldest waiting one. A peer at 150 ms RTT needs about 1 s in the pool, so
+keeping it out takes over 4000 new connections per second (2000 with
+`LimitNOFILE=4096`). A waiting connection may read at most 8 KiB: a
+relay's or inner's ClientHello and certificate flight must fit, which a
+P-256 chain does with room to spare (2.4 KiB in the tests); a larger read
+closes the connection. Each place then costs at most 64 KiB, and
+`memory_bytes` reserves 256 MiB for a full pool
+([Memory budgets](configuration.md#memory-budgets)).
+`narrows_outer_handshakes` shows the pool, `narrows_outer_handshakes_limit`
+its places and `narrows_outer_handshakes_evicted_total` the evictions. The
+outer raises its soft open file limit to the hard one at start. If you know
+your relays' and inner's addresses, also allow only those at a firewall in
+front of both ports.
 
 Whoever holds a relay certificate can name any tenant in its requests: the
 tenant is what the relay says it is. Such a certificate can read the stored
@@ -138,6 +143,19 @@ directory the `narrows` user can write, such as `/var/lib/narrows-relay/`.
 Each process logs to stderr, which journald collects.
 `Restart=on-failure` matters for the inner: if its worker dies, the parent
 exits with an error and systemd starts it again.
+
+Set the outer's unit limits as follows:
+
+- `LimitNOFILE` of 8192 gives the full 4096-place handshake pool; 4096
+  gives 2048 places, enough to keep a peer at 150 ms RTT in against 800
+  new connections per second (tests/security.rs at those settings).
+- `MemoryMax` at least `memory_bytes` + 128 MiB. The outer's pools add up
+  to `memory_bytes`, handshake pool included. The 128 MiB is for the
+  process itself (about 20 MiB RSS idle), allocator retained memory, TLS
+  state of authenticated connections, and the kernel's socket memory,
+  which cgroup v2 charges to the unit (a few KiB for each waiting
+  connection). A handshake flood then cannot push the outer past
+  `MemoryMax`.
 
 The roles can start in any order. The relay and inner keep redialing the
 outer (every 100 ms, backing off to 2 s) until it is up.
@@ -510,7 +528,8 @@ required key, a wrong type, or a value out of range, using the
 
 ### Memory use is higher than `memory_bytes`
 
-Expected: `memory_bytes` counts request data only. Add the allocator's
-retained memory, thread stacks, TLS state and, for the inner, the store
-index and a second worker during a handover. Use the `_used_bytes` gauges
+Expected: `memory_bytes` counts request data only, and on the outer the
+handshake pool. Add the allocator's retained memory, thread stacks, TLS
+state and, for the inner, the store index and a second worker during a
+handover. For the outer's `MemoryMax`, see [Run under systemd](#run-under-systemd). Use the `_used_bytes` gauges
 to see which pool is busy.

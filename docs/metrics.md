@@ -70,6 +70,7 @@ the unsampled tail. Scrapes read independent counters without stopping forwardin
 | `narrows_outer_failures_total` | counter | outcome, reason = every outer and inner reason of [the registry](design/observability.md#11-registry) | Uploads this outer ended without success, by the deciding site: its own reasons and the inner's, forwarded unchanged. Each upload of an attempt counts. |
 | `narrows_outer_handshakes` | gauge | — | Unauthenticated connections in the handshake pool: relay before TLS completes, WAN before HELLO. |
 | `narrows_outer_handshakes_evicted_total` | counter | — | Pending handshakes evicted by newer connections because the pool was full. Rising means a connection flood; see operations.md. |
+| `narrows_outer_handshakes_limit` | gauge | — | Places in the handshake pool, fixed at start from the open file limit ([operations.md](operations.md#network)). |
 | `narrows_outer_lane_disconnects_total` | counter | — | Detached lanes, including replacement by a new connection. |
 | `narrows_outer_lane_online` | gauge | lane = 0, 1 | 1 for each WAN lane with an established peer. |
 | `narrows_outer_opens_limit_bytes` | gauge | — | Credit ceiling for pending OPEN and RESERVE frames. |

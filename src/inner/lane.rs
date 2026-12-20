@@ -66,6 +66,8 @@ async fn connect(
             .initial_connection_window_size(WINDOW)
             .max_send_buffer_size(32 * 1024)
             .max_concurrent_streams(1)
+            .max_header_list_size(HEADER_LIST)
+            .max_pending_accept_reset_streams(RESET_STREAMS)
             .handshake(stream)
             .await
             .map_err(|_| invalid("WAN h2 server handshake failed"))?;

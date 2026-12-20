@@ -1,6 +1,6 @@
 //! Accept relay mTLS and reverse WAN connections. Outer owns stream IDs and scheduling.
 //! A connection takes a relay or lane slot only once authenticated (handshakes.rs).
-use super::{Outer, OuterLimits, RelayConnection};
+use super::{Outer, OuterLimits, RelayConnection, handshakes};
 use crate::Volume;
 use crate::{Body, ensure, invalid, queue::MAX_IN_FLIGHT, transport::*, wire::*};
 use bytes::Bytes;
@@ -47,12 +47,13 @@ async fn accept_inner(
     let local = tcp.local_addr()?;
     let addr = tcp.peer_addr()?;
     // Unauthenticated until HELLO passes: the connection holds a place in
-    // the handshake pool and h2's default 64 KiB windows, nothing else.
+    // the handshake pool and reads at most READ_LIMIT bytes, nothing else.
+    wan_socket(&tcp)?;
+    let (tcp, lift) = handshakes::capped(tcp);
     let (mut connection, client, stream, body, lane, volume, rest) = outer
         .handshakes
         .enter()
         .run(async {
-            wan_socket(&tcp)?;
             let scheme = if tls.is_some() { "https" } else { "http" };
             let stream: Box<dyn Transport> = if let Some(tls) = tls {
                 let stream = tls.accept(tcp).await?;
@@ -64,10 +65,15 @@ async fn accept_inner(
             } else {
                 Box::new(tcp)
             };
-            // h2 would buffer a 16 MiB header list from the peer by
-            // default; the WAN response carries two short fields.
+            // The peer is unauthenticated here in tunnel mode. h2 would buffer
+            // a 16 MiB header list by default; the WAN response carries two
+            // short fields. h2 would also accept unlimited server pushes,
+            // each a stream and a request kept until the connection ends
+            // (T-468 review B3): refuse push and any peer-initiated stream.
             let (mut client, mut connection) = h2::client::Builder::new()
-                .max_header_list_size(16 << 10)
+                .max_header_list_size(HEADER_LIST)
+                .enable_push(false)
+                .max_concurrent_streams(0)
                 .max_send_buffer_size(crate::outer::SEND_WINDOW)
                 .handshake(stream)
                 .await
@@ -110,6 +116,7 @@ async fn accept_inner(
             Ok((connection, client, stream, body, lane, volume, rest))
         })
         .await?;
+    lift.lift();
     // Authenticated: take a lane slot and a decoder, then open the windows.
     let Ok(_slot) = outer.lanes.clone().try_acquire_owned() else {
         return Err(invalid("WAN lane slots full"));
@@ -202,6 +209,8 @@ pub(crate) fn relay_server() -> hyper::server::conn::http2::Builder<TokioExecuto
         // Leave headroom above the global admission limit so the next
         // attempt can receive 503 instead of queuing in the h2 client.
         .max_concurrent_streams((MAX_IN_FLIGHT * 2) as u32)
+        .max_header_list_size(HEADER_LIST)
+        .max_pending_accept_reset_streams(RESET_STREAMS)
         .initial_stream_window_size(256 * 1024)
         .initial_connection_window_size(1024 * 1024);
     builder
@@ -383,6 +392,7 @@ async fn listen_relays(listener: TcpListener, outer: Arc<Outer>) -> io::Result<(
             if socket(&tcp).is_err() {
                 return;
             }
+            let (tcp, lift) = handshakes::capped(tcp);
             let Ok(stream) = pending.run(async { acceptor.accept(tcp).await }).await else {
                 outer
                     .handshake_errors
@@ -390,6 +400,7 @@ async fn listen_relays(listener: TcpListener, outer: Arc<Outer>) -> io::Result<(
                 narrows_log!(Warn, "relay handshake failed");
                 return;
             };
+            lift.lift();
             let peer = stream.get_ref().1;
             if peer.alpn_protocol() != Some(b"h2") {
                 return;

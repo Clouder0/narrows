@@ -72,6 +72,7 @@ impl Outer {
             self.handshake_errors.load(Relaxed),
         );
         r.gauge("handshakes", self.handshakes.pending());
+        r.gauge("handshakes_limit", self.handshakes.capacity);
         r.counter(
             "handshakes_evicted_total",
             self.handshakes.evicted.load(Relaxed),

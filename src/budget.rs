@@ -187,7 +187,8 @@ impl Default for InnerMemory {
     }
 }
 
-// Twenty-one shares for relay traffic. Three remain for WAN decoders
+// Of the transfer budget (memory_bytes less the handshake pool's reserve),
+// twenty-one shares for relay traffic. Three remain for WAN decoders
 // (including reconnects) and slack. Even the smallest budget admits two
 // full WAN histories and a maximum BASE packing batch.
 #[derive(Clone, Copy)]

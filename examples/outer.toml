@@ -1,7 +1,7 @@
 # narrows outer. Every key is described in docs/configuration.md.
 listen = "127.0.0.1:7443"
 wan_listen = "127.0.0.1:7444"
-memory_bytes = 805306368 # 768 MiB, shared by both listeners, restart to change
+memory_bytes = 1073741824 # 1 GiB, 256 MiB of it for handshakes, restart to change
 # Set only inside an authenticated, encrypted tunnel.
 tunnel = true
 

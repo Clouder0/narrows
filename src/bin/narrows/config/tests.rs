@@ -29,7 +29,7 @@ fn examples_and_limits() {
     );
     outer::parse(&wan_tls).unwrap();
 
-    assert!(outer::parse(&example.replace("805306368", "268435455")).is_err());
+    assert!(outer::parse(&example.replace("1073741824", "536870911")).is_err());
     assert!(outer::parse(&example.replace("3750000", "0")).is_err());
     assert!(outer::parse(&example.replace("cancel_ms", "cancel_seconds")).is_err());
 

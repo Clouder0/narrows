@@ -5,8 +5,10 @@ use std::io;
 #[derive(Clone, Copy, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OuterLimits {
-    /// Total transfer budget in bytes, shared by all relay and WAN connections.
-    /// Restart to change it. A role file sets it with top-level `memory_bytes`.
+    /// Total memory budget in bytes: a fixed 256 MiB for connections that have
+    /// not authenticated yet, the rest for transfers shared by all relay and
+    /// WAN connections. At least 512 MiB. Restart to change it. A role file
+    /// sets it with top-level `memory_bytes`.
     #[serde(skip)]
     pub memory_bytes: usize,
     /// Configured WAN cap, 125,000 to 1,250,000,000 bytes per second.
@@ -23,7 +25,7 @@ pub struct OuterLimits {
 impl Default for OuterLimits {
     fn default() -> Self {
         Self {
-            memory_bytes: 768 << 20,
+            memory_bytes: 1 << 30,
             rate_bytes_per_second: RATE,
             max_wait_ms: 100,
             large_share_percent: 30,
@@ -32,11 +34,15 @@ impl Default for OuterLimits {
         }
     }
 }
+/// The smallest `memory_bytes`: the handshake pool's reserve and 256 MiB.
+pub(crate) const MIN_MEMORY: usize = super::handshakes::RESERVE + (256 << 20);
+
 impl OuterLimits {
     pub(crate) fn validate(&self) -> io::Result<()> {
         ensure(
-            (256 << 20..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.memory_bytes),
-            "invalid outer memory_bytes",
+            (MIN_MEMORY..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.memory_bytes),
+            "outer memory_bytes must be at least 536870912 (512 MiB): 256 MiB \
+             for the handshake pool and 256 MiB for transfers",
         )?;
         ensure(
             (MIN_RATE..=1_250_000_000).contains(&self.rate_bytes_per_second)

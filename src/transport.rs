@@ -30,6 +30,12 @@ pub const RESPONSE_BATCH: usize = if TEST_SMALL_QUEUES { 4096 } else { 64 * 1024
 pub(crate) const DECODER_BYTES: usize = 16 << 20;
 pub(crate) const WINDOW: u32 = 2 << 20;
 pub(crate) const CONNECT: Duration = Duration::from_secs(10);
+/// h2 limits set on every hop instead of library defaults: the largest
+/// header list a peer may send (narrows' own requests and responses carry a
+/// few short fields), and streams a peer may open and reset before they are
+/// accepted. Push is refused wherever narrows is the h2 client.
+pub(crate) const HEADER_LIST: u32 = 16 << 10;
+pub(crate) const RESET_STREAMS: usize = 20;
 
 /// Validated zstd parameters for a downlink. The default targets the WAN hop.
 #[derive(Clone, Copy, serde::Deserialize)]

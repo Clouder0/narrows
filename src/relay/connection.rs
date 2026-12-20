@@ -197,6 +197,8 @@ impl Shared {
                 .initial_stream_window_size(transport::WINDOW)
                 .initial_connection_window_size(transport::WINDOW)
                 .max_send_buf_size(32 << 10)
+                .max_header_list_size(transport::HEADER_LIST)
+                .max_pending_accept_reset_streams(transport::RESET_STREAMS)
                 .keep_alive_interval(transport::PING)
                 .keep_alive_timeout(transport::DEAD)
                 .handshake(TokioIo::new(stream))

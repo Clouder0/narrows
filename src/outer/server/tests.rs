@@ -207,7 +207,7 @@ async fn relay_handshake_charges_one_encoder_and_releases_it_on_disconnect() {
         .unwrap(),
     );
     let smaller = OuterLimits {
-        memory_bytes: 384 << 20,
+        memory_bytes: 640 << 20,
         ..Default::default()
     };
     assert!(

@@ -480,7 +480,7 @@ fn shared_credit_tracks_payload_until_the_last_slice_or_queue_drop() {
 #[test]
 fn limits_reject_invalid_settings_before_service() {
     let tiny = OuterLimits {
-        memory_bytes: (256 << 20) - 1,
+        memory_bytes: super::super::limits::MIN_MEMORY - 1,
         ..Default::default()
     };
     assert!(tiny.validate().is_err());
@@ -503,9 +503,11 @@ fn limits_reject_invalid_settings_before_service() {
     }
     let defaults = toml::from_str::<OuterLimits>("").unwrap();
     defaults.validate().unwrap();
-    assert_eq!(defaults.memory_bytes, 768 << 20);
+    assert_eq!(defaults.memory_bytes, 1 << 30);
+    assert_eq!(super::super::limits::MIN_MEMORY, 536_870_912);
+    // 384 MiB for transfers after the handshake pool's 256 MiB.
     let small = OuterLimits {
-        memory_bytes: 384 << 20,
+        memory_bytes: 640 << 20,
         ..defaults
     };
     small.validate().unwrap();

@@ -383,7 +383,8 @@ pub struct Outer {
 }
 impl Outer {
     pub fn new(settings: OuterLimits) -> Self {
-        let memory = Memory::new(settings.memory_bytes);
+        // Validated: memory_bytes holds the handshake reserve and 256 MiB.
+        let memory = Memory::new(settings.memory_bytes - handshakes::RESERVE);
         Self {
             memory,
             unknown: Default::default(),

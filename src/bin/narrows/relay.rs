@@ -96,6 +96,11 @@ async fn serve(current: &Arc<ArcSwap<Proxy>>, listener: TcpListener) {
                 .timer(TokioTimer::new())
                 .keep_alive_interval(HEADER_READ / 2)
                 .keep_alive_timeout(HEADER_READ / 2)
+                // hyper's current defaults, pinned: the listener is on a
+                // trusted network, but its limits should not move silently.
+                .max_concurrent_streams(200)
+                .max_header_list_size(16 << 10)
+                .max_pending_accept_reset_streams(20)
                 .initial_connection_window_size(WINDOW as u32)
                 .initial_stream_window_size(WINDOW as u32)
                 .max_send_buf_size(32 << 10);
