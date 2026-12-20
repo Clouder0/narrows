@@ -36,7 +36,7 @@ fn windows_are_found_by_tenant_and_frame_and_keep_the_eight_newest() {
 }
 
 #[test]
-fn the_read_cache_keeps_four_spans_within_one_window() {
+fn the_read_cache_keeps_four_spans_within_two_windows() {
     let span = |offset, raw| Span {
         addr: Address {
             file: 0,
@@ -52,12 +52,18 @@ fn the_read_cache_keeps_four_spans_within_one_window() {
         assert!(!cache.visit(span(offset * 100, 1)));
     }
     assert_eq!(cache.recent.len(), 4);
-    let half = (WINDOW / 2) as u32;
+    // A base window and a literal frame alternate without evicting each other.
+    let (window, literal) = (WINDOW as u32, WINDOW as u32 / 3);
     let mut cache = Cache::default();
-    cache.visit(span(0, half));
-    cache.visit(span(1000, half));
+    cache.visit(span(0, window));
+    cache.visit(span(5000, literal));
+    for _ in 0..3 {
+        assert!(cache.visit(span(0, window)));
+        assert!(cache.visit(span(5000, literal)));
+    }
+    assert_eq!(cache.seeks, 2);
+    // A second full window evicts the least recent one.
+    assert!(!cache.visit(span(9000, window)));
     assert_eq!(cache.recent.len(), 2);
-    cache.visit(span(2000, 1));
-    assert_eq!(cache.recent.len(), 2);
-    assert!(cache.visit(span(1000, half)));
+    assert!(!cache.visit(span(0, window)));
 }

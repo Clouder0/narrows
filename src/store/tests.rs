@@ -245,6 +245,53 @@ fn compaction_keeps_only_used_ranges_and_bounds_cold_seeks() {
 }
 
 #[test]
+fn a_version_interleaving_a_literal_with_base_ranges_is_read_once_and_kept() {
+    // Every 8 KiB range of a two-window base followed by 1 KiB of new
+    // bytes, as a conversation edited after each message (T-437). The
+    // literal frame and the base window it interleaves with stay cached,
+    // so a cold read decodes each frame once and publication keeps the
+    // ranges in place instead of rewriting the body under the log lock.
+    let store = Store::default();
+    let mut base = vec![0; 2 * WINDOW];
+    blake3::Hasher::new().finalize_xof().fill(&mut base);
+    let first = save(&store, 1, &base);
+    let piece = 8 << 10;
+    let literal = |i: usize| vec![i as u8; 1024];
+    let mut body = vec![];
+    for i in 0..base.len() / piece {
+        body.extend_from_slice(&base[i * piece..][..piece]);
+        body.extend_from_slice(&literal(i));
+    }
+    let mut o = open(1, &body);
+    o.base = Base::Named {
+        name: first.hash,
+        replace: false,
+        selected: false,
+    };
+    let mut w = store.begin(&o).unwrap().unwrap();
+    for i in 0..base.len() / piece {
+        w.copy((i * piece) as u32, piece as u32, |_| Ok(()))
+            .unwrap();
+        w.append(&literal(i));
+    }
+    assert_eq!(w.commit().as_ref(), o.hash);
+    let v = store.access((1, o.hash)).unwrap().unwrap();
+    let saved = store.access((1, first.hash)).unwrap().unwrap();
+    assert_eq!(v.spans.len(), 2 * base.len() / piece);
+    assert_eq!(v.spans[0].addr, saved.spans[0].addr);
+    let mut r = Reader::new(v);
+    let mut got = vec![];
+    r.all(&store, |b| {
+        got.extend_from_slice(b);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(got, body);
+    assert_eq!(r.cache.read, base.len() + body.len() - base.len());
+    assert!(r.cache.seeks <= 3);
+}
+
+#[test]
 fn repeated_tiny_ranges_trigger_rewrite_without_32_seeks() {
     let store = Store::default();
     let source = vec![b'k'; 100_000];

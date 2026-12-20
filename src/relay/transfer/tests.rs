@@ -200,3 +200,58 @@ async fn stage_prepare_finishes_only_on_the_first_h2_poll() {
         0
     );
 }
+
+// The metadata pool follows the share rule (uplink.md §8): while another
+// tenant holds attempts, one tenant's attempts stop at half the pool, so the
+// other's next attempt still finds metadata credit instead of
+// `relay_metadata` (T-434 step 2, item 4: a 64 MiB relay).
+#[test]
+fn one_tenants_attempts_leave_metadata_for_another_tenant() {
+    let memory = 64 << 20;
+    let limits = Memory::new(memory, 1).unwrap();
+    let shared = Shared::new(
+        None,
+        crate::hints::LIMIT,
+        &crate::relay::Budget::for_node(memory, 1).unwrap(),
+    );
+    // About a fifth of the pool each: 128 bytes per slice dominate.
+    let slices = limits.metadata / 5 / 128;
+    let attempt = |tenant| {
+        let chunks: Vec<Bytes> = (0..slices)
+            .map(|i| Bytes::from(vec![i as u8; 64]))
+            .collect();
+        let size = chunks.iter().map(Bytes::len).sum();
+        prepare(
+            http::Method::POST,
+            Attempt {
+                target: "127.0.0.1:1".parse().unwrap(),
+                path: "/v1/messages".parse().unwrap(),
+                headers: Default::default(),
+                tenant,
+                session: None,
+                chunks,
+            },
+            1,
+            size,
+            Arc::new(()),
+            &shared,
+            limits,
+        )
+    };
+    let mut held = vec![attempt(2).ok().unwrap()];
+    while let Ok(pending) = attempt(1) {
+        held.push(pending);
+    }
+    assert!(matches!(
+        attempt(1),
+        Err(Cause {
+            reason: Reason::RelayMetadata,
+            ..
+        })
+    ));
+    let Ok(second) = attempt(2) else {
+        panic!("tenant 2 refused metadata")
+    };
+    held.push(second);
+    assert!(held.len() <= 4);
+}

@@ -110,6 +110,13 @@ impl Scratch {
 
 // Use exactly the same LRU simulation to decide when to compact as to
 // service a cold read. A seek means a discontinuity in file offsets.
+// Four frames within two windows: a version that interleaves one
+// literal frame with ranges of a base frame, as a conversation edited
+// in many places does, decodes each frame once. With one window the two
+// evicted each other at every span, and its rewrite under the log lock
+// decoded a window per span (T-437: 1,538 windows for a 7 MB body).
+pub(super) const CACHED: usize = 2 * WINDOW;
+
 #[derive(Default)]
 pub(super) struct Cache {
     scratch: Scratch,
@@ -141,7 +148,7 @@ impl Cache {
                 .map(|(s, _)| s.raw as usize)
                 .sum::<usize>()
                 + s.raw as usize
-                > WINDOW
+                > CACHED
         {
             self.recent.remove(0);
         }

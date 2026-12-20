@@ -252,7 +252,9 @@ outer uses only 16 MiB of its quarter. A client socket beyond the
 The relay encodes a large body block by block as it sends it, and each
 block holds room in `encoded` only until it is written, so the pool does
 not limit the size of a body. When several uploads wait for room, each
-tenant gets an equal share ([uplink.md §8](design/uplink.md)). Large uploads are also limited by WAN time, see
+tenant gets an equal share ([uplink.md §8](design/uplink.md)). `metadata`, which each attempt
+holds until it is released, is shared the same way: an attempt beyond its
+tenant's share is refused with `relay_metadata`. Large uploads are also limited by WAN time, see
 [Outer `[limits]`](#outer-limits).
 
 **Outer** (default 768 MiB)

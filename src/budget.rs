@@ -262,6 +262,8 @@ pub struct Budget {
     pub(crate) encoded: Pool,
     // Tenant shares of `encoded`.
     pub(crate) encoding: Room,
+    // Tenant shares of `metadata`.
+    pub(crate) describing: Room,
     pub(crate) responses: Pool,
     pub(crate) limits: RelayMemory,
 }
@@ -276,6 +278,7 @@ impl Budget {
             metadata: Pool::default(),
             encoded: Pool::default(),
             encoding: Room::default(),
+            describing: Room::default(),
             responses: Pool::default(),
             limits: RelayMemory::new(memory, relays)?,
         })
@@ -422,7 +425,7 @@ mod tests {
 
 /// Holdings of one scarce resource by tenant, under the share rule of
 /// uplink.md §3: widened upload windows (T-410 review N3), the readers of
-/// large uploads (T-430 review B2) and the relay's encoded pool.
+/// large uploads (T-430 review B2) and the relay's encoded and metadata pools.
 #[derive(Default)]
 pub(crate) struct Shares {
     pub(crate) total: usize,

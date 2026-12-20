@@ -232,7 +232,11 @@ so with more tenants than blocks fit in the pool, where a share is smaller
 than a block, uploads still move; a waiter that leaves wakes the others
 (T-434 review S2-B1). A small upload (at most 64 KiB encoded) still encodes at once and
 takes its whole bound up front, refused with `relay_encoded` beyond its
-share. Literal compression uses one zstd context per thread, reused across
+share. The relay's `metadata` pool, which every attempt holds until
+release (its head, slices, checkpoints and parts), follows the same rule:
+an attempt beyond its tenant's share is refused with `relay_metadata`
+(T-437; at 64 MiB of relay memory one tenant's large uploads used to take
+the whole pool). Literal compression uses one zstd context per thread, reused across
 literals and requests (`compress_using_dict` with the preceding output as
 raw-content dictionary; a prefix that starts with the dictionary magic
 number still takes a scoped context in raw prefix mode, as the inner's

@@ -56,10 +56,11 @@ impl Gate {
 const BATCH: usize = 256 << 10;
 
 // Reserve before opening a version or entering the blocking pool. At
-// most one 1 MiB pread, decoded window, literal and packed frame, plus
-// zstd contexts, both span tables and BASE scanning scratch. Publication
-// releases the reader and literals before allocating compaction buffers.
-const REBUILD: usize = 8 << 20;
+// most one 1 MiB pread, two decoded windows (store::reader's cache),
+// one literal and packed frame, plus zstd contexts, both span tables and
+// BASE scanning scratch. Publication releases the reader and literals
+// before allocating compaction buffers.
+const REBUILD: usize = 9 << 20;
 // HTTP/1 input (64 KiB), IR pending + old/new templates and header scratch
 // outlive the reader. Queued records pay separately until their last slice.
 const RESPONSE: usize = 256 << 10;

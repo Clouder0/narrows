@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     Body, Volume,
+    budget::Held,
     dedup::{Base, MAX_PARTS, Name, Part, Parts, Plan, Points, point_count, read_parts},
     ensure, invalid, now,
     queue::UPLOAD_BLOCK,
@@ -29,7 +30,8 @@ struct Pending {
     // The caller's existing retry charge travels with the slices, even
     // while finishing a cancelled upload or a blocking compression job.
     source: Arc<Vec<Bytes>>,
-    _metadata: Arc<Charge>,
+    // Metadata credit until release, within the tenant's share (uplink.md §8).
+    _metadata: Arc<Held>,
 }
 
 struct Hint {
@@ -57,7 +59,7 @@ impl Pending {
 enum UploadState {
     Resend(Pending),
     StoredEarly(Pending),
-    Released(Hint, Arc<Charge>),
+    Released(Hint, Arc<Held>),
     Complete,
 }
 
@@ -192,11 +194,6 @@ fn prepare(
         a.chunks.len(),
         0,
     );
-    let mut metadata = shared
-        .budget
-        .metadata
-        .take(limits.metadata, cost)
-        .because(Reason::RelayMetadata)?;
     let parts;
     if size == 0 {
         a.chunks = vec![Bytes::new()];
@@ -204,10 +201,19 @@ fn prepare(
         parts = Parts::default();
     } else {
         (open.hash, open.points, parts) = upload::scan(&a.chunks).because(Reason::RelayInternal)?;
-        metadata
-            .grow(limits.metadata, size_of_val(&*parts))
-            .because(Reason::RelayMetadata)?;
     }
+    // One holding, so a tenant that holds nothing takes even the largest
+    // body's metadata whenever the pool has room (budget::Room).
+    let budget = &shared.budget;
+    let metadata = budget
+        .describing
+        .try_take(
+            &budget.metadata,
+            limits.metadata,
+            a.tenant,
+            cost + size_of_val(&*parts),
+        )
+        .because(Reason::RelayMetadata)?;
     let metadata = Arc::new(metadata);
     Ok(Pending {
         open,
