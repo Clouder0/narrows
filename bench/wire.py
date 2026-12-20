@@ -66,7 +66,7 @@ async def pump(reader, writer, capture, pacer):
 
 
 @asynccontextmanager
-async def tap(port, streams, certs=None, paced=False):
+async def tap(port, streams, certs=None, paced=False, host="127.0.0.1"):
     tasks = set()
     errors = []
     up, down = (Pacer(), Pacer()) if paced else (None, None)
@@ -77,7 +77,7 @@ async def tap(port, streams, certs=None, paced=False):
         back = None
         try:
             other, back = await asyncio.open_connection(
-                "127.0.0.1", port, ssl=tls(certs, False) if certs else None
+                host, port, ssl=tls(certs, False) if certs else None
             )
             upload, download = (bytearray(), bytearray()) if streams is not None else (None, None)
             if streams is not None:
@@ -97,7 +97,7 @@ async def tap(port, streams, certs=None, paced=False):
                 back.close()
 
     async with await asyncio.start_server(
-        bridge, "127.0.0.1", 0, ssl=tls(certs, True) if certs else None
+        bridge, host, 0, ssl=tls(certs, True) if certs else None
     ) as server:
         try:
             yield server.sockets[0].getsockname()[1]

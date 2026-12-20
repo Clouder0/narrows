@@ -7,7 +7,7 @@ Allow five physical cores (eight for scale). On shared hosts run the entire comm
 
 * **quick** runs three timed rounds on fresh stacks. Add `--baseline DIR` for ABABAB with a compatible `narrows` executable in DIR as A and this build as B. Compare counters exactly and paired timings against within-build spread.
 * **scale** offers 3,600 RPM each to 1/2/4 independent relays on one tenant and one outer/inner. Sessions stay on one relay. The shared tenant routes all requests to one WAN lane.
-* **link** shapes WAN only at 30 Mbps each way and 50 ms RTT with tc netem in a private user/network namespace, falling back to an asyncio byte pacer. Other scenarios use loopback with a 1 Gbps outer cap.
+* **link** runs inner and its upstream in a separate [netlab](netlab.py) host, across a 50 ms RTT, 30 Mbps link shaped by kernel netem on a router namespace, with BBR and the production TCP settings on both ends. Rows list netlab's link checks per pass; a failed check is a `profile_mismatch` and the run exits 1. Without unprivileged user namespaces it says which sysctl to change and falls back to an asyncio byte pacer (`shaping=pacer`), which shows behaviour but cannot judge link targets. Other scenarios use loopback with a 1 Gbps outer cap.
 * **protocols** compares Chat, Messages and Responses with identical generated text, each against plain zstd on its own SSE. Responses uses the larger Codex requests, so compare only response bytes across protocols.
 
 The [generator](corpus/__init__.py) uses no captures. Target means are 471/1437/1103 KiB per request and 7/27.6/43 KiB growth for CC, Codex and CC with images.
@@ -20,7 +20,8 @@ Hits count successful COPY requests. BASE and MISS count replies. Full resends c
 Live down B/token counts compressed h2 DATA including controls during replay. LOAD and the number of frames ready per batch vary with scheduling.
 Strict IR B/token reorders captured responses by key per connection, renumbers streams, rejoins DELTAS and flushes zstd once per response, excluding controls. Plain uses identical order, flushes, 1 MiB window and level (relay 5, WAN 3).
 Disk B/req counts replay DATA and VERSION journal appends with headers. Live disk measures concurrent rounds, including layout-dependent compaction and time-dependent TOUCH records. Both exclude preallocation, snapshots and filesystem overhead.
-Run `python3 -B bench/test_bench.py` for accounting checks. Short runs on shared cores measure regressions. Capacity planning needs separate sustained runs.
+Run `python3 -B bench/test_bench.py` for accounting checks and `python3 -B bench/test_netlab.py` for netlab's checks and counter-examples (needs iperf3).
+`python3 -B bench/netlab.py calibrate 150/1/200` measures one link's cubic and BBR receiver throughput (RTT ms/loss %/Mbit/s, or a profile name). Short runs on shared cores measure regressions. Capacity planning needs separate sustained runs.
 
 History for `1a5e8a3` used concurrent counter replay. New rows mark serial replay in `counter_replay` to stabilize compaction and stream IDs.
 

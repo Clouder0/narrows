@@ -1,11 +1,8 @@
 """Linux placement, isolation and process measurements."""
 
 import asyncio
-import json
 import os
-import shutil
 import struct
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -140,96 +137,3 @@ def journal(directory, n):
                 f.seek(length, 1)
     require(versions == n, "missing journal versions")
     return total, touches
-
-
-def netem():
-    # Probe ONLY in a throw-away user + network namespace. Never touch host lo.
-    if all(shutil.which(tool) for tool in ("unshare", "ip", "tc")):
-        result = subprocess.run(
-            [
-                "unshare",
-                "-Urn",
-                "sh",
-                "-ec",
-                "ip link set lo up; tc qdisc add dev lo root netem delay 25ms rate 30mbit",
-            ],
-            capture_output=True,
-            check=False,
-        )
-        if result.returncode == 0:
-            return True
-        print(result.stderr.decode(), file=sys.stderr)
-    print("no private tc netem available, using in-process pacer", file=sys.stderr)
-    return False
-
-
-def shape(port):
-    # One prio band per WAN direction. All other traffic stays on band 1.
-    def tc(*args):
-        subprocess.run(["tc", *args], check=True)
-
-    tc(
-        "qdisc",
-        "add",
-        "dev",
-        "lo",
-        "root",
-        "handle",
-        "1:",
-        "prio",
-        "bands",
-        "3",
-        "priomap",
-        *(["0"] * 16),
-    )
-    for band, field in (("2", "sport"), ("3", "dport")):
-        tc(
-            "qdisc",
-            "add",
-            "dev",
-            "lo",
-            "parent",
-            "1:" + band,
-            "handle",
-            band + "0:",
-            "netem",
-            "delay",
-            "25ms",
-            "rate",
-            "30mbit",
-        )
-        tc(
-            "filter",
-            "add",
-            "dev",
-            "lo",
-            "parent",
-            "1:",
-            "protocol",
-            "ip",
-            "prio",
-            band,
-            "u32",
-            "match",
-            "ip",
-            field,
-            str(port),
-            "0xffff",
-            "flowid",
-            "1:" + band,
-        )
-
-
-def isolate():
-    uid, gid = os.getuid(), os.getgid()
-    os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
-    Path("/proc/self/setgroups").write_text("deny")
-    Path("/proc/self/uid_map").write_text(f"0 {uid} 1")
-    Path("/proc/self/gid_map").write_text(f"0 {gid} 1")
-    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
-
-
-def check_netem():
-    stats = json.loads(subprocess.check_output(["tc", "-j", "-s", "qdisc", "show", "dev", "lo"]))
-    bands = [q for q in stats if q["kind"] == "netem"]
-    require(len(bands) == 2 and all(q["bytes"] > 0 for q in bands), "missing shaped traffic")

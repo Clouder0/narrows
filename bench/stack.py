@@ -11,7 +11,6 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from http.client import HTTPConnection
 from pathlib import Path
 
-import machine
 from machine import HOST
 from wire import h2, require, tap
 
@@ -19,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 ADDR = HOST + ":0"
 
 
-def credentials(root):
+def credentials(root, wan_host):
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=root, check=True, capture_output=True)
 
@@ -54,7 +53,7 @@ def credentials(root):
     )
     openssl("req", "-new", "-key", "node.key", "-subj", "/CN=bench", "-out", "node.csr")
     (root / "ext").write_text(
-        "basicConstraints=critical,CA:FALSE\nauthorityKeyIdentifier=keyid:always\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n"
+        f"basicConstraints=critical,CA:FALSE\nauthorityKeyIdentifier=keyid:always\nsubjectAltName=IP:127.0.0.1,IP:{wan_host}\nextendedKeyUsage=serverAuth,clientAuth\n"
     )
     openssl(
         "x509",
@@ -118,21 +117,28 @@ def probe(port):
 
 
 class Stack:
-    def __init__(self, root, cores, bins, count, shaping, capture):
+    """With a netlab `lab` (link scenario), inner and its upstream run in
+    host "inner", across the shaped link "wan" from everything else."""
+
+    def __init__(self, root, cores, bins, count, shaping, capture, lab):
         self.root, self.cores, self.bins = root, cores, bins
         self.count, self.shaping, self.capture = count, shaping, capture
+        self.lab = lab
+        self.wan_host = lab.addr("wan", "edge") if lab else HOST
         self.children = {}
         self.store = root / "store"
         self.taps = {"wan": [], "relay": []}
         self.relays = []
 
-    async def launch(self, role, *cmd):
+    async def launch(self, role, *cmd, cores=None, inner=False):
+        if inner and self.lab:
+            cmd = self.lab.command("inner", cmd)
         with (self.root / role).open("wb") as log:
             fd = os.environ.get("NARROWS_LOAD_FD")
             child = await asyncio.create_subprocess_exec(
                 "taskset",
                 "-c",
-                ",".join(map(str, self.cores[role])),
+                ",".join(map(str, self.cores[cores or role])),
                 *cmd,
                 cwd=self.root,
                 stdout=asyncio.subprocess.PIPE,
@@ -151,16 +157,21 @@ class Stack:
 
     async def start(self, manifest):
         self.store.mkdir(mode=0o700)
-        credentials(self.root)
-        upstream = await self.launch(
-            "upstream", sys.executable, "-B", HERE / "upstream.py", manifest
-        )
-        self.upstream = await upstream()
+        credentials(self.root, self.wan_host)
+        serve = (sys.executable, "-B", HERE / "upstream.py", manifest)
+        # The worker's upstream sits beside inner. Direct replays reach their
+        # own copy without crossing the link; both run only one at a time.
+        upstream = await self.launch("upstream", *serve, inner=True)
+        target = await upstream()
+        self.upstream = target
+        if self.lab:
+            direct = await self.launch("direct", *serve, cores="upstream")
+            self.upstream = await direct()
         binary = self.bins / "narrows"
         # The unshaped scenarios simulate a 1 Gbit/s LAN.
         rate = 3_750_000 if self.shaping else 125_000_000
         (self.root / "outer.toml").write_text(f'''listen = "{ADDR}"
-wan_listen = "{ADDR}"
+wan_listen = "{self.wan_host}:0"
 tunnel = true
 [tls]
 ca = "ca.pem"
@@ -171,25 +182,20 @@ rate_bytes_per_second = {rate}
 ''')
         outer = await self.launch("outer", binary, "outer", "outer.toml")
         relay_port, wan = await outer(), await outer()
-        if self.shaping == "netem":
-            machine.shape(wan)
-            self.cleanup.callback(
-                subprocess.run, ["tc", "qdisc", "del", "dev", "lo", "root"], check=True
-            )
         if self.capture or self.shaping == "pacer":
             connections = self.taps["wan"] if self.capture else None
             wan = await self.links.enter_async_context(
-                tap(wan, connections, paced=self.shaping == "pacer")
+                tap(wan, connections, paced=self.shaping == "pacer", host=self.wan_host)
             )
         if self.capture:
             relay_port = await self.links.enter_async_context(tap(relay_port, self.taps["relay"], self.root))
-        (self.root / "inner.toml").write_text(f'''outer = "{HOST}:{wan}"
+        (self.root / "inner.toml").write_text(f'''outer = "{self.wan_host}:{wan}"
 tunnel = true
 [worker]
 store = "store"
-allowlist = ["{HOST}:{self.upstream}"]
+allowlist = ["{HOST}:{target}"]
 ''')
-        await self.launch("inner", binary, "inner", "inner.toml")
+        await self.launch("inner", binary, "inner", "inner.toml", inner=True)
         while (self.root / "outer").read_text().count(" online") < 2 or "ready in" not in (
             self.root / "inner"
         ).read_text():
@@ -212,7 +218,7 @@ cert = "node.pem"
 key = "node.key"
 [[routes]]
 prefix = "/"
-target = "http://{HOST}:{self.upstream}"
+target = "http://{HOST}:{target}"
 ''')
             relay = await self.launch(name, binary, "relay", config)
             port = await relay()
@@ -221,7 +227,7 @@ target = "http://{HOST}:{self.upstream}"
                 await asyncio.sleep(0.01)
             self.relays.append(port)
 
-        self.pids = {r: p.pid for r, p in self.children.items()}
+        self.pids = {r: p.pid for r, p in self.children.items() if r != "direct"}
         parent = self.pids["inner"]
         (worker,) = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
         self.pids["worker"] = int(worker)
@@ -272,5 +278,7 @@ async def running(manifest, *args):
         async with asyncio.timeout(20):
             await stack.start(manifest)
         yield stack
-        if stack.shaping == "netem":
-            machine.check_netem()
+        if stack.lab:
+            # This pass's window: netlab checks the link since the last verify.
+            # A pass moves megabytes each way; setup and pings only kilobytes.
+            stack.netlab = stack.lab.verify(carried={"wan": (100_000, 100_000)})

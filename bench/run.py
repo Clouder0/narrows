@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import json
 import math
@@ -20,6 +21,7 @@ from itertools import chain
 from pathlib import Path
 
 import machine
+import netlab
 from corpus import SHAPES, TOKENS, session
 from machine import HOST
 from stack import HERE, manifest, running
@@ -179,7 +181,7 @@ async def capture(stack, sessions, rpm, plan):
     return stable, live
 
 
-async def run_case(args, root, cores, bins, count, shaping, shapes, rpm):
+async def run_case(args, root, cores, bins, count, shaping, shapes, rpm, lab):
     sessions = [
         list(session(args.seed, i, shape, matched=args.scenario == "protocols"))
         for shape in shapes
@@ -197,7 +199,7 @@ async def run_case(args, root, cores, bins, count, shaping, shapes, rpm):
             result = results[name]
             with tempfile.TemporaryDirectory(dir=root) as tmp:
                 async with running(
-                    plan, Path(tmp), cores, path, count, shaping, i == rounds
+                    plan, Path(tmp), cores, path, count, shaping, i == rounds, lab
                 ) as stack:
                     if i < rounds:
                         run, values = await timed(stack, sessions, rpm)
@@ -210,6 +212,8 @@ async def run_case(args, root, cores, bins, count, shaping, shapes, rpm):
                             f"timed and captured relay logs differ for {name}: {totals[name]}, capture={stable}",
                         )
                         result.update(counters=stable, live_down_B_tok=live)
+                if lab:
+                    result.setdefault("netlab", []).append(stack.netlab)
     return list(results.values())
 
 
@@ -217,7 +221,7 @@ def command(*cmd):
     return subprocess.check_output(cmd, text=True).strip()
 
 
-async def bench(args, cores, cpus, bins, shaping):
+async def bench(args, cores, cpus, bins, shaping, lab):
     # One blocking HTTP client per session plus the CPU sampler, even
     # when the driver is pinned to one logical CPU.
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=16))
@@ -242,6 +246,7 @@ async def bench(args, cores, cpus, bins, shaping):
         },
         cores=cores,
         shaping=shaping,
+        netlab=lab and dict(link=lab.links["wan"].profile.name, ping=lab.warm()["wan"]),
         busy_cpus=cpus,
         busy=[],
         cases=[],
@@ -265,7 +270,7 @@ async def bench(args, cores, cpus, bins, shaping):
             )
             with tempfile.TemporaryDirectory(dir=args.scratch) as root:
                 data = await run_case(
-                    args, Path(root), cores, bins, count, shaping, shapes, args.rpm or rate
+                    args, Path(root), cores, bins, count, shaping, shapes, args.rpm or rate, lab
                 )
                 facts["cases"].extend(data)
     finally:
@@ -274,11 +279,21 @@ async def bench(args, cores, cpus, bins, shaping):
     if args.baseline:
         a, b = facts["cases"]
         facts["equal_counters"] = a["counters"] == b["counters"]
+    # A pass on a link that failed netlab's checks measured another network.
+    facts["profile_mismatch"] = [
+        problem
+        for case in facts["cases"]
+        for report in case.get("netlab", [])
+        for problem in report["mismatch"]
+    ]
     facts["end_utc"] = now()
     return facts
 
 
 def summary(facts):
+    print("shaping", facts["shaping"])
+    for problem in facts["profile_mismatch"]:
+        print("PROFILE MISMATCH", problem)
     if "equal_counters" in facts:
         print("A/B equal counters", facts["equal_counters"])
     print(
@@ -341,12 +356,12 @@ def main():
         bins["A"] = args.baseline.resolve()
     bins["B"] = Path(target) / "release"
     cores, cpus = machine.placement(args.cores, 4 if args.scenario == "scale" else 1)
-    shaping = None
-    if args.scenario == "link":
-        shaping = "netem" if machine.netem() else "pacer"
-        if shaping == "netem":
-            machine.isolate()
-    facts = asyncio.run(bench(args, cores, cpus, bins, shaping))
+    shaping = lab = None
+    with contextlib.ExitStack() as scope:
+        if args.scenario == "link":
+            lab, shaping = wan(scope)
+        with lab.inside("edge") if lab else contextlib.nullcontext():
+            facts = asyncio.run(bench(args, cores, cpus, bins, shaping, lab))
     path = HERE / "results" / (facts["utc"][:10] + "-" + facts["git"][:12] + ".jsonl")
     path.parent.mkdir(exist_ok=True)
     row = json.dumps(facts, separators=(",", ":"), allow_nan=False)
@@ -355,7 +370,21 @@ def main():
     print(row)
     summary(facts)
     print(f"{path}  {facts['utc']} – {facts['end_utc']}", file=sys.stderr)
+    return 1 if facts["profile_mismatch"] else 0
+
+
+def wan(scope):
+    """The link scenario's WAN: netlab hosts edge and inner, or the pacer."""
+    try:
+        lab = scope.enter_context(netlab.Lab())
+    except netlab.LabError as error:
+        print(f"{error}; using the in-process pacer (shaping=pacer)", file=sys.stderr)
+        return None, "pacer"
+    for host in ("edge", "inner"):
+        lab.host(host, sysctl=netlab.WAN_ENDS)
+    lab.link("wan", "edge", "inner", netlab.symmetric("link-50ms-30mbit", 50, rate_mbit=30))
+    return lab, "netem"
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
