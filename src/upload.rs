@@ -261,7 +261,7 @@ impl Upload {
         // Frame count lets outer allow for a change of varint width
         // when remapping the relay id to the WAN id.
         let count = if size == 0 { open.size as u32 } else { frames };
-        let payload = [&size.to_be_bytes()[..], &count.to_be_bytes(), &encoded].concat();
+        let payload = [&size.to_le_bytes()[..], &count.to_le_bytes(), &encoded].concat();
         ensure(payload.len() <= MAX_FRAME, "encoded OPEN too large")?;
         Ok(Self {
             open: Frame(OPEN, id, payload.into()).bytes(),

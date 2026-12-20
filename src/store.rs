@@ -76,7 +76,7 @@ impl Store {
     }
     pub fn read_error(&self) {
         self.read_errors.fetch_add(1, Relaxed);
-        narrows_log!("store read failed");
+        narrows_log!(Error, "store read failed");
     }
 
     #[cfg(test)]
@@ -337,7 +337,7 @@ impl Write<'_> {
             }
             Err(_) => {
                 store.publish_errors.fetch_add(1, Relaxed);
-                narrows_log!("store publication failed");
+                narrows_log!(Error, "store publication failed");
                 Bytes::new()
             }
         }

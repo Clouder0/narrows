@@ -70,14 +70,28 @@ impl Limiter {
     }
 }
 
-/// Emit a bounded diagnostic. Use literal formats and safe fields only.
+/// Write a diagnostic line to stderr. Use literal formats and safe fields only.
+///
+/// `narrows_log!(Event, ...)` reports a process lifecycle step: always written,
+/// never suppressed. Other levels pass the configured threshold, then a per-site
+/// limiter. `narrows_log!(Warn[lane; 2], ...)` keeps one limiter per key below 2,
+/// so one lane cannot suppress the other.
 #[macro_export]
 macro_rules! narrows_log {
+    (Event, $fmt:literal $(, $arg:expr)* $(,)?) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "narrows: {}", format_args!($fmt $(, $arg)*));
+    }};
+    ($level:ident[$key:expr; $n:literal], $fmt:literal $(, $arg:expr)* $(,)?) => {{
+        static LIMIT: std::sync::LazyLock<[$crate::logging::Limiter; $n]> = std::sync::LazyLock::new(Default::default);
+        if $crate::logging::Level::$level.enabled() {
+            LIMIT[$key % $n].emit(std::io::stderr(), format_args!($fmt $(, $arg)*));
+        }
+    }};
     ($level:ident, $fmt:literal $(, $arg:expr)* $(,)?) => {{
         static LIMIT: std::sync::LazyLock<$crate::logging::Limiter> = std::sync::LazyLock::new(Default::default);
         if $crate::logging::Level::$level.enabled() {
-            LIMIT.emit(std::io::stderr(),format_args!($fmt $(, $arg)*));
+            LIMIT.emit(std::io::stderr(), format_args!($fmt $(, $arg)*));
         }
     }};
-    ($fmt:literal $(, $arg:expr)* $(,)?) => { $crate::narrows_log!(Error, $fmt $(, $arg)*) };
 }

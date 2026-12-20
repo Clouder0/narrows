@@ -224,7 +224,7 @@ async fn route(capture: peer::Capture) {
     assert!(has(7, 1, &[]) && has(7, 3, &peer::base(&capture.first)));
     assert!(has(18, 0, &[]) && has(6, 7, &[]) && has(11, 6, &[2]));
     for id in [8, 9, 10] {
-        assert!(has(9, id, &[1]));
+        assert!(has(9, id, &[]));
     }
     for local in [2, 4, 5] {
         let mut decoder = crate::ir::Decoder::default();

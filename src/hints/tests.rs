@@ -260,20 +260,21 @@ fn snapshot_validates_row_limits_before_reading_variable_fields() {
     let mut recovered = Hints::read_at(&path, LIMIT, || 1).unwrap();
     assert_eq!(recovered.best(1, &points, 1).unwrap().1, parts);
 
-    // Keep a valid checksum and one complete fixed header. Neither
-    // checkpoint count nor part length may drive an unbounded resize.
+    // Keep a valid checksum and one complete fixed header. A part table
+    // length must not drive an unbounded resize, and the parts must reach
+    // the first checkpoint because they alone determine the point count.
     let mut bytes = fs::read(&path).unwrap();
-    bytes.truncate(20 + 52);
-    for (count, len, expected) in [
-        (0, 0, "invalid hint checkpoint count"),
-        (1, 12, "invalid hint parts length"),
-        (1, 12 * MAX_PARTS + 1, "invalid hint parts length"),
+    bytes.truncate(20 + 48);
+    let small = [&12u64.to_le_bytes()[..], &4095u32.to_le_bytes()].concat();
+    for (len, table, expected) in [
+        (12, vec![], "invalid hint parts length"),
+        (12 * MAX_PARTS + 1, vec![], "invalid hint parts length"),
+        (12, small, "hint body below the first checkpoint"),
     ] {
         let mut row = bytes.clone();
-        row[68..72].copy_from_slice(&(count as u32).to_le_bytes());
-        row.resize(row.len() + 8 * count, 0);
         crate::wire::varint(len as u64, &mut row);
-        row.extend_from_slice(blake3::hash(&row).as_bytes());
+        row.extend_from_slice(&table);
+        row.extend_from_slice(&crate::CRC.checksum(&row).to_le_bytes());
         fs::write(&path, row).unwrap();
         let error = Hints::read_at(&path, LIMIT, || 1).err().unwrap();
         assert_eq!(error.to_string(), expected);

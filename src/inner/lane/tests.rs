@@ -1,5 +1,6 @@
 //! Retry timing with a silent WAN peer, independent of the worker.
 use super::*;
+use std::time::Duration;
 use tokio::{net::TcpListener, time::Instant};
 #[tokio::test(start_paused = true)]
 async fn inner_redials_silent_peer_with_bounded_backoff() {

@@ -86,9 +86,9 @@ class BenchTests(unittest.TestCase):
         case = Case("x", "s", "/", b"x", (b"data: ok\n\n",))
         digest = b"a" * 32
         prefix = bytes(9) + b"\x01t\x04POST\x01/\x01" + digest
-        suffix = b"\0\x07x-bench\x01x"
+        suffix = b"\x07x-bench\x01x"
         upload = (
-            frame(wire.OPEN, 1, prefix + b"\x02" + bytes(33) + suffix)
+            frame(wire.OPEN, 1, prefix + b"\x02" + bytes(32) + suffix)
             + frame(wire.BODY, 1, b"\x01" + bytes(8))
             + frame(wire.END, 1)
             + frame(wire.OPEN, 2, prefix + b"\0" + suffix)

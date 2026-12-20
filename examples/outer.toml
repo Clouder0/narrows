@@ -1,5 +1,6 @@
 listen = "127.0.0.1:7443"
 wan_listen = "127.0.0.1:7444"
+memory_bytes = 805306368 # 768 MiB, shared by both listeners, restart to change
 # Set only inside an authenticated, encrypted tunnel.
 tunnel = true
 
@@ -9,7 +10,6 @@ cert = "outer.pem"
 key = "outer.key"
 
 [limits]
-memory_bytes = 805306368 # 768 MiB, shared by both listeners, restart to change
 rate_bytes_per_second = 3750000 # 30 Mbit/s
 max_wait_ms = 100
 large_share_percent = 30

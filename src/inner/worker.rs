@@ -16,13 +16,14 @@ use tokio::{
     sync::mpsc,
     time::Instant,
 };
-pub(super) const IPC_VERSION: u8 = 2;
+pub(super) const IPC_VERSION: u8 = 1;
 /// Settings inherited by each inner worker generation.
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerConfig {
     /// Transfer and store work budget for the bridge and active worker.
-    #[serde(default = "default_memory")]
+    /// Restart to change it. A role file sets it with top-level `memory_bytes`.
+    #[serde(skip, default = "default_memory")]
     pub memory_bytes: usize,
     /// Existing private directory on the dedicated store volume.
     pub store: PathBuf,
@@ -127,7 +128,8 @@ pub(super) async fn worker(
         _ => return Err(invalid("invalid worker acquisition command")),
     }
     let store = tokio::task::spawn_blocking(move || {
-        Store::discover(&config.store, memory).inspect_err(|_| narrows_log!("store open failed"))
+        Store::discover(&config.store, memory)
+            .inspect_err(|_| narrows_log!(Error, "store open failed"))
     })
     .await??;
     socket.write_all(&store.volume).await?;
@@ -168,7 +170,7 @@ pub(super) async fn worker(
             state
                 .store
                 .recover()
-                .inspect_err(|_| narrows_log!("store recovery failed"))
+                .inspect_err(|_| narrows_log!(Error, "store recovery failed"))
         })
         .await??;
         inner
@@ -262,7 +264,7 @@ async fn maintain(inner: &Arc<Inner>, draining: &mut mpsc::Receiver<()>) -> io::
                 // successor. Continue forwarding as on other write errors.
                 state.store.clock()?;
                 state.store.checkpoint_errors.fetch_add(1, Relaxed);
-                narrows_log!("checkpoint failed");
+                narrows_log!(Error, "checkpoint failed");
             }
             Ok::<_, io::Error>(())
         })

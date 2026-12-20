@@ -160,9 +160,9 @@ def request(data):
     size, pos = number(data, pos)
     digest = data[pos : pos + 32]
     base = data[pos + 32]
-    pos += 33 + (33 if base in (2, 3) else 0)
-    count, pos = number(data, pos)
-    pos += count * 8
+    pos += 33 + (32 if base >= 2 else 0)
+    # The body size fixes the checkpoint count (dedup::point_count).
+    pos += 8 * ((size >= 4096) + (size >= 16384) + size // 65536)
     headers = []
     while pos < len(data):
         n, pos = number(data, pos)

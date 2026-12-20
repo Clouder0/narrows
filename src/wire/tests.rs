@@ -16,8 +16,8 @@ fn empty_body_requires_its_digest_and_no_base() {
     };
     let bytes = open.encode().unwrap();
     assert_eq!(Open::decode(&bytes).unwrap().hash, [0; 32]);
-    // Digest, base tag and checkpoint count are the last 34 bytes.
-    assert!(Open::decode(&bytes[..bytes.len() - 34]).is_err());
+    // Digest and base tag are the last 33 bytes.
+    assert!(Open::decode(&bytes[..bytes.len() - 33]).is_err());
     open.size = 0;
     assert!(Open::decode(&open.encode().unwrap()).is_err());
     open.hash = *blake3::hash(b"").as_bytes();
@@ -61,7 +61,7 @@ fn errors_identify_the_field_without_echoing_input() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(error.to_string(), "invalid OPEN method");
 
-    let mut headers = 200u16.to_be_bytes().to_vec();
+    let mut headers = 200u16.to_le_bytes().to_vec();
     put(b"x-test", &mut headers);
     put(b"synthetic-log-canary\r\n", &mut headers);
     let error = read_response(&headers).unwrap_err();
@@ -119,4 +119,55 @@ fn admission_size_matches_named_open_with_repeated_headers_at_frame_limit() {
         HeaderValue::from_bytes(&vec![b'x'; padding + 1]).unwrap(),
     );
     assert!(open.encoded_len().is_err());
+}
+
+#[test]
+fn varints_have_one_encoding() {
+    for (bytes, value) in [(&[0][..], 0), (&[0x80, 1], 128)] {
+        assert_eq!(number(&mut &bytes[..], "n").unwrap(), value);
+    }
+    let mut max = vec![];
+    varint(u64::MAX, &mut max);
+    assert_eq!(number(&mut &max[..], "n").unwrap(), u64::MAX);
+    for bytes in [&[0x80, 0][..], &[0x81, 0x80, 0], &max[..9]] {
+        assert!(number(&mut &bytes[..], "n").is_err());
+    }
+}
+
+#[test]
+fn open_base_byte_and_checkpoint_table_are_exact() {
+    let body = vec![7; crate::dedup::FIRST_POINT];
+    let mut open = crate::test_support::open(1, &body);
+    let name = [9; 32];
+    for (selected, replace) in [(false, false), (true, false), (false, true), (true, true)] {
+        open.base = Base::Named {
+            name,
+            replace,
+            selected,
+        };
+        assert_eq!(
+            Open::decode(&open.encode().unwrap()).unwrap().base,
+            open.base
+        );
+    }
+    // The base byte sits after the 32-byte digest, with the name and one checkpoint behind it.
+    let bytes = open.encode().unwrap().to_vec();
+    let at = bytes.len() - 32 - 8 - 1;
+    assert_eq!(bytes[at], 7);
+    for tag in [8, 10, 255] {
+        let mut bad = bytes.clone();
+        bad[at] = tag;
+        assert_eq!(
+            Open::decode(&bad).err().unwrap().to_string(),
+            "invalid base tag"
+        );
+    }
+    // Without headers the table is the tail. One byte short must fail, not panic.
+    assert_eq!(
+        Open::decode(&bytes[..bytes.len() - 1])
+            .err()
+            .unwrap()
+            .to_string(),
+        "truncated OPEN checkpoint table"
+    );
 }

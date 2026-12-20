@@ -150,14 +150,14 @@ pub(super) async fn capture() -> Capture {
         if id == 2 {
             read(&mut body, &mut buf, 20).await;
             assert_eq!(buf[..3], [16, 2, 17]);
-            assert_eq!(buf[15..], [0, 1, 212, 192, 0]);
+            assert_eq!(buf[15..], [192, 212, 1, 0, 0]);
             send(&[17, 2, 0]); // ADMIT
         }
         buf.extend_from_slice(&body.collect().await.unwrap().to_bytes());
         assert_eq!(buf[buf.len() - 3..], [4, id, 0]);
         if id == 4 {
-            // selected=true, base digest, replace=true
-            let named = [&[3][..], blake3::hash(&first).as_bytes(), &[1]].concat();
+            // Named base with selected and replace flags, then its digest.
+            let named = [&[7][..], blake3::hash(&first).as_bytes()].concat();
             assert!(buf.windows(named.len()).any(|b| b == named));
         }
         uploads.push(buf);
@@ -167,7 +167,7 @@ pub(super) async fn capture() -> Capture {
             reply.extend_from_slice(&[8, id, 32]);
             reply.extend_from_slice(blake3::hash(&data).as_bytes());
         }
-        reply.extend_from_slice(&[13, id, 2, 0, 200]); // HEADERS
+        reply.extend_from_slice(&[13, id, 2, 200, 0]); // HEADERS
         if id == 6 {
             send(&reply);
             // Hold the upload ACK so there can only be one CANCEL.

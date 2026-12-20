@@ -241,26 +241,26 @@ impl Hints {
             .mode(0o600)
             .open(&tmp)?;
         let mut writer = io::BufWriter::with_capacity(256 << 10, file);
-        let mut checksum = blake3::Hasher::new();
+        let mut checksum = crate::CRC.digest();
         let mut buf = MAGIC.to_vec();
         buf.extend_from_slice(&volume);
+        // The part lengths sum to the body size, which fixes the checkpoint count.
         for (_, used, tenant, name, points, parts) in rows {
             buf.extend_from_slice(&used.to_le_bytes());
             buf.extend_from_slice(&tenant.to_le_bytes());
             buf.extend_from_slice(&name);
-            buf.extend_from_slice(&(points.len() as u32).to_le_bytes());
+            crate::wire::varint((parts.len() * 12) as u64, &mut buf);
+            write_parts(&parts, &mut buf);
             for p in points.iter() {
                 buf.extend_from_slice(&p.to_le_bytes());
             }
-            crate::wire::varint((parts.len() * 12) as u64, &mut buf);
-            write_parts(&parts, &mut buf);
             checksum.update(&buf);
             writer.write_all(&buf)?;
             buf.clear();
         }
         checksum.update(&buf);
         writer.write_all(&buf)?;
-        writer.write_all(checksum.finalize().as_bytes())?;
+        writer.write_all(&checksum.finalize().to_le_bytes())?;
         writer.flush()?;
         fs::rename(tmp, path)
     }
@@ -275,16 +275,16 @@ impl Hints {
 
     fn read_at(path: &Path, limit: usize, now: impl FnOnce() -> u64) -> io::Result<Self> {
         // Read only one row ahead. The table remains private until the
-        // digest over these exact bytes succeeds, including on short reads.
+        // checksum over these exact bytes succeeds, including on short reads.
         let file = fs::File::open(path)?;
         let size = file.metadata()?.len();
         ensure(
-            (52..=limit as u64).contains(&size),
+            (24..=limit as u64).contains(&size),
             "invalid hint snapshot size",
         )?;
         let mut input = io::BufReader::with_capacity(64 << 10, file);
-        let mut data = input.by_ref().take(size - 32);
-        let mut checksum = blake3::Hasher::new();
+        let mut data = input.by_ref().take(size - 4);
+        let mut checksum = crate::CRC.digest();
         let mut head = [0; 20];
         data.read_exact(&mut head)?;
         checksum.update(&head);
@@ -294,7 +294,7 @@ impl Hints {
         let time = now();
         let mut buf = Vec::new();
         while data.limit() != 0 {
-            let mut fields = [0; 52];
+            let mut fields = [0; 48];
             data.read_exact(&mut fields)?;
             checksum.update(&fields);
             let mut row = &fields[..];
@@ -302,16 +302,6 @@ impl Hints {
             let tenant = row.get_i64_le();
             let mut name = [0; 32];
             row.copy_to_slice(&mut name);
-            let count = row.get_u32_le() as usize;
-            ensure(
-                count > 0 && count <= point_count(crate::dedup::MAX_BODY),
-                "invalid hint checkpoint count",
-            )?;
-            buf.resize(count * 8, 0);
-            data.read_exact(&mut buf)?;
-            checksum.update(&buf);
-            let mut points = &buf[..];
-            let points: Points = (0..count).map(|_| points.get_u64_le()).collect();
             let mut length = [0; 10];
             for byte in &mut length {
                 data.read_exact(std::slice::from_mut(byte))?;
@@ -329,20 +319,22 @@ impl Hints {
             data.read_exact(&mut buf)?;
             checksum.update(&buf);
             let parts = read_parts(&buf)?;
-            let size = parts.iter().map(|part| part.len as usize).sum();
-            ensure(
-                count == point_count(size),
-                "hint checkpoints disagree with parts",
-            )?;
+            let count = point_count(parts.iter().map(|part| part.len as usize).sum());
+            ensure(count > 0, "hint body below the first checkpoint")?;
+            buf.resize(count * 8, 0);
+            data.read_exact(&mut buf)?;
+            checksum.update(&buf);
+            let mut points = &buf[..];
+            let points: Points = (0..count).map(|_| points.get_u64_le()).collect();
             // Unlike a live entry, a snapshot from the future is untrusted.
             if used <= time && is_fresh(used, time) {
                 hints.insert((tenant, name), points, parts, used);
             }
         }
-        let mut digest = [0; 32];
+        let mut digest = [0; 4];
         input.read_exact(&mut digest)?;
         ensure(
-            checksum.finalize().as_bytes() == &digest && input.read(&mut [0])? == 0,
+            checksum.finalize() == u32::from_le_bytes(digest) && input.read(&mut [0])? == 0,
             "invalid hint snapshot checksum or size",
         )?;
         Ok(hints)

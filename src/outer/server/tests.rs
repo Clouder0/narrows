@@ -35,7 +35,7 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
                     };
                     // FULL is the barrier following the connection-wide alert.
                     tx.send(Frame::control(STALL, 0, &[])).await.unwrap();
-                    tx.send(Frame::full(id)).await.unwrap();
+                    tx.send(Frame::control(REFUSED, id, &[])).await.unwrap();
                     Body::default()
                 };
                 Ok::<_, io::Error>(Response::new(body))
@@ -66,7 +66,7 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
             .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
-    assert_eq!(relay.stats().traffic().down_control_bytes, 4);
+    assert_eq!(relay.stats().traffic().down_control_bytes, 3);
     server.abort();
 }
 

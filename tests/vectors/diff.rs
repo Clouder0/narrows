@@ -30,7 +30,7 @@ pub(super) fn explain(name: &str, hex: &str, actual: &[u8]) -> String {
         "hints" => match at {
             0..4 => "snapshot.magic",
             4..20 => "snapshot.volume",
-            _ if at >= expected.len().saturating_sub(32) => "snapshot.checksum",
+            _ if at >= expected.len().saturating_sub(4) => "snapshot.checksum",
             _ => "snapshot.hint",
         }
         .into(),
@@ -120,7 +120,7 @@ fn open_field(bytes: &[u8], at: usize) -> Option<&'static str> {
             return Some(label);
         }
     }
-    number(&mut rest, "size").ok()?;
+    let size = number(&mut rest, "size").ok()? as usize;
     if left > rest.len() {
         return Some("size");
     }
@@ -128,12 +128,11 @@ fn open_field(bytes: &[u8], at: usize) -> Option<&'static str> {
     if left > rest.len() {
         return Some("digest");
     }
-    rest = rest.get(if *rest.first()? >= 2 { 34 } else { 1 }..)?;
+    rest = rest.get(if *rest.first()? >= 2 { 33 } else { 1 }..)?;
     if left > rest.len() {
         return Some("base");
     }
-    let count = number(&mut rest, "checkpoints").ok()? as usize;
-    rest = rest.get(count.checked_mul(8)?..)?;
+    rest = rest.get(8 * crate::dedup::point_count(size)..)?;
     Some(if left > rest.len() {
         "checkpoints"
     } else {

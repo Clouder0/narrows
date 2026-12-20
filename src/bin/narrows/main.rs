@@ -80,7 +80,7 @@ async fn outer(path: &str) -> Result<(), Error> {
     tokio::select! {
         result=server.serve(relay,wan)=>result?,
         _=control.run(move||current.report(),|next,_|{
-            config::unchanged(&[("listen",config.listen!=next.listen),("wan_listen",config.wan_listen!=next.wan_listen)])?;
+            narrows::require_unchanged(&[("listen",config.listen!=next.listen),("wan_listen",config.wan_listen!=next.wan_listen)])?;
             Ok(server.reload(next.service)?)
         })=>{}
     }

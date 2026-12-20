@@ -1,6 +1,7 @@
 //! Exercise the real relay decoder with a ready backlog.
 use super::*;
 use futures_util::stream;
+use std::time::Duration;
 
 #[tokio::test(start_paused = true)]
 async fn delivery_keeps_only_same_stream_deltas_and_yields_between_blocks() {
@@ -85,4 +86,31 @@ fn packed_tail_preserves_sequence_credit_and_wire_bytes_across_deliveries() {
     assert!(batches >= 2);
     assert_eq!((charged, measured), (credit, bytes.len()));
     assert_eq!(output, input.as_bytes());
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_redials_silent_outer_with_the_shared_backoff() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls = crate::test_support::localhost_tls()();
+    let relay = super::super::Relay::start(
+        listener.local_addr().unwrap().to_string(),
+        "localhost".into(),
+        tls,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut peer = listener.accept().await.unwrap();
+    for ms in [100, 200, 400, 800, 1600, 2000] {
+        // The peer accepts TCP but never answers the TLS handshake.
+        let start = Instant::now();
+        let next = listener.accept().await.unwrap();
+        assert_eq!(
+            start.elapsed(),
+            transport::CONNECT + Duration::from_millis(ms)
+        );
+        drop(peer);
+        peer = next;
+    }
+    drop(relay);
 }

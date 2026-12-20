@@ -6,6 +6,8 @@ use std::io;
 #[serde(default, deny_unknown_fields)]
 pub struct OuterLimits {
     /// Total transfer budget in bytes, shared by all relay and WAN connections.
+    /// Restart to change it. A role file sets it with top-level `memory_bytes`.
+    #[serde(skip)]
     pub memory_bytes: usize,
     /// Configured WAN cap, 125,000 to 1,250,000,000 bytes per second.
     pub rate_bytes_per_second: usize,

@@ -12,6 +12,7 @@ struct File {
     pub admin: Option<super::Admin>,
     #[serde(default)]
     pub log: super::Log,
+    memory_bytes: Option<usize>,
     listen: SocketAddr,
     wan_listen: SocketAddr,
     tls: Identity,
@@ -34,13 +35,15 @@ pub fn parse(text: &str) -> Result<super::Loaded<Config>, Error> {
     let file: File =
         toml::from_str(text).map_err(|_| "invalid outer TOML, see examples/outer.toml")?;
     let tls = wan(file.tunnel, file.wan_tls)?;
+    let mut limits = file.limits;
+    limits.memory_bytes = file.memory_bytes.unwrap_or(limits.memory_bytes);
     Ok(super::Loaded {
         admin: file.admin,
         log: file.log,
         value: Config {
             listen: file.listen,
             wan_listen: file.wan_listen,
-            service: OuterConfig::new(file.tls.load()?, tls, file.limits, file.compression)?,
+            service: OuterConfig::new(file.tls.load()?, tls, limits, file.compression)?,
         },
     })
 }

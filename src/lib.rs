@@ -49,6 +49,9 @@ fn is_fresh(used: u64, time: u64) -> bool {
 
 type Volume = [u8; 16];
 
+// CRC-32C protects every durable record and snapshot file.
+const CRC: crc::Crc<u32, crc::Table<16>> = crc::Crc::<u32, crc::Table<16>>::new(&crc::CRC_32_ISCSI);
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -62,6 +65,23 @@ fn invalid(context: &'static str) -> io::Error {
 }
 fn ensure(ok: bool, context: &'static str) -> io::Result<()> {
     if ok { Ok(()) } else { Err(invalid(context)) }
+}
+
+/// Reject a reload that changes fields read only at startup.
+/// Each entry names a field and whether it changed.
+pub fn require_unchanged(fields: &[(&str, bool)]) -> io::Result<()> {
+    let changed: Vec<_> = fields
+        .iter()
+        .filter_map(|&(field, changed)| changed.then_some(field))
+        .collect();
+    if changed.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "restart required: {}",
+            changed.join(", ")
+        )))
+    }
 }
 
 /// Streaming relay response. Dropping the body cancels an unfinished attempt.

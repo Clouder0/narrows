@@ -74,14 +74,14 @@ impl Outer {
             local != 0 && data.len() >= 16 && matches!(tag, OPEN | RESERVE),
             "invalid OPEN or RESERVE prefix",
         )?;
-        let remaining = data.get_u32() as usize;
+        let remaining = data.get_u32_le() as usize;
         let count = if tag == OPEN {
-            data.get_u32() as usize
+            data.get_u32_le() as usize
         } else {
             0
         };
         let query_size = if remaining == 0 { count } else { 0 };
-        let tenant = (&data[..]).get_i64();
+        let tenant = (&data[..]).get_i64_le();
         let now = Instant::now();
         let mut cancelled = false;
         let budget = if tag == RESERVE {
@@ -89,7 +89,7 @@ impl Outer {
                 data.len() == 13 && remaining > DIRECT_UPLOAD,
                 "invalid RESERVE size or length",
             )?;
-            let ms = (&data[8..]).get_u32();
+            let ms = (&data[8..]).get_u32_le();
             cancelled = data[12] != 0;
             Duration::from_millis(ms as u64).min(crate::MAX_UPLOAD_TIME)
         } else {
@@ -212,9 +212,14 @@ impl Outer {
             actual == local && data.len() >= 16,
             "invalid reserved OPEN id or length",
         )?;
-        let remaining = wan_bytes(data.get_u32() as usize, data.get_u32() as usize, local, id)?;
+        let remaining = wan_bytes(
+            data.get_u32_le() as usize,
+            data.get_u32_le() as usize,
+            local,
+            id,
+        )?;
         ensure(
-            (&data[..]).get_i64() == tenant,
+            (&data[..]).get_i64_le() == tenant,
             "reserved OPEN tenant mismatch",
         )?;
         let mut state = self.state.lock().unwrap();

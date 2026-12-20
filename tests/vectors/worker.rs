@@ -58,7 +58,7 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
             tokio::time::resume();
             assert_eq!(
                 load.bytes().as_ref(),
-                [14, 0, 12, 0, 0, 0, 0, 1, 255, 255, 255, 0, 0, 0, 0]
+                [14, 0, 12, 0, 0, 0, 0, 255, 255, 255, 1, 0, 0, 0, 0]
             );
             priority.try_send(load).unwrap();
             Some(held)

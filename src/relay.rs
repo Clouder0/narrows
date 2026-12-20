@@ -6,7 +6,7 @@ use crate::{
     invalid, ir,
     queue::MAX_IN_FLIGHT,
     stream_body,
-    transport::RESPONSE_BATCH,
+    transport::{Backoff, RESPONSE_BATCH},
     wire::*,
 };
 use bytes::Bytes;
@@ -28,11 +28,13 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
-use crate::budget::RelayLimits as Limits;
+use crate::budget::RelayMemory as Memory;
 pub use crate::budget::{Budget, Charge, Full, Pool};
 mod status;
 mod traffic;
 pub use crate::dedup::MAX_BODY;
+/// Deadline used by [`Relay::send`], from attempt start to response headers.
+pub const DEFAULT_DEADLINE: Duration = crate::MAX_UPLOAD_TIME;
 use traffic::{Meter, Reporting, StreamMeter};
 pub use traffic::{OnFinish, Traffic, Uplink, UplinkCounter};
 
@@ -185,14 +187,14 @@ impl Shared {
             Ok(Ok(()))
         ) {
             self.stats.snapshots_failed.fetch_add(1, Relaxed);
-            narrows_log!("hint snapshot write failed");
+            narrows_log!(Error, "hint snapshot write failed");
         }
     }
 }
 /// A reconnecting client for one outer. Dropping it stops connection maintenance.
 pub struct Relay {
     shared: Arc<Shared>,
-    limits: Limits,
+    limits: Memory,
     _stop: Arc<tokio_util::sync::DropGuard>,
 }
 impl Relay {
@@ -238,12 +240,16 @@ impl Relay {
         };
         tokio::spawn(async move {
             let maintain = async {
+                let mut backoff = Backoff::new();
                 loop {
                     let tls = shared.connector.load_full().unwrap();
-                    if shared.connect(&address, name.clone(), &tls).await.is_err() {
+                    let result = shared
+                        .connect(&address, name.clone(), &tls, &mut backoff)
+                        .await;
+                    if result.is_err() {
                         narrows_log!(Warn, "outer connection failed or closed");
                     }
-                    sleep(Duration::from_millis(100)).await;
+                    backoff.wait().await;
                 }
             };
             let snapshots = async {
@@ -264,7 +270,7 @@ impl Relay {
     /// Reuse the live transport, counters and outstanding charges. The next handshake
     /// uses the new identity. Only standalone relays own their entire node budget.
     pub fn reconfigure(&self, memory: usize, tls: TlsConnector) -> io::Result<Self> {
-        let limits = Limits::new(memory, 1)?;
+        let limits = Memory::new(memory, 1)?;
         self.shared
             .hints
             .lock()
@@ -299,7 +305,7 @@ impl Relay {
     /// Send a POST with the default upload deadline. Keep `hold` alive with the body slices.
     /// Dropping the future or unread response cancels the attempt.
     pub async fn send(&self, attempt: Attempt, hold: Arc<dyn Send + Sync>) -> Reply {
-        self.send_until(attempt, hold, Instant::now() + crate::MAX_UPLOAD_TIME, None)
+        self.send_until(attempt, hold, Instant::now() + DEFAULT_DEADLINE, None)
             .await
     }
     /// Send a POST after stripping reserved `x-narrows-` fields. The deadline informs

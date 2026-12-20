@@ -20,7 +20,7 @@ async fn load_reports_actual_queue_and_readers_every_100ms() {
         };
         assert_eq!(start.elapsed(), Duration::from_millis(ms));
         assert_eq!((tag, id), (LOAD, 0));
-        assert_eq!(payload, expected.map(u32::to_be_bytes).concat());
+        assert_eq!(payload, expected.map(u32::to_le_bytes).concat());
         drop(held.take());
     }
 }
@@ -120,4 +120,41 @@ async fn event_credit_precedes_encoding_and_survives_slicing() {
     assert_eq!(last.as_ref(), b"\0\n\n");
     drop(last);
     assert_eq!(budget.used(), 0);
+}
+#[tokio::test]
+async fn open_header_needs_upload_credit_before_any_work() {
+    let (target, mut requests, _server) = crate::test_support::upstream(1).await;
+    let inner = Arc::new(Inner::new(vec![target]));
+    let (mut receiver, _data, mut replies) = crate::test_support::receiver(inner.clone(), 8);
+    let open = Open {
+        target: target.into(),
+        ..crate::test_support::open(5, b"abc")
+    };
+    let encoded = open.encode().unwrap();
+    // An OPEN holds its length plus 1 KiB of upload credit. Leave one byte less.
+    let limit = inner.store.memory.uploads;
+    let mut held = inner
+        .uploads
+        .take(limit, limit - encoded.len() - 1024 + 1)
+        .unwrap();
+    receiver
+        .receive(Frame(OPEN, 1, encoded.clone()))
+        .await
+        .unwrap();
+    let Frame(tag, id, code) = replies.try_recv().unwrap();
+    assert_eq!((tag, id, code.as_ref()), (CLOSE, 1, &[FULL][..]));
+    assert!(receiver.uploads.is_empty());
+    held.shrink(held.bytes() - 1);
+    receiver.receive(Frame(OPEN, 2, encoded)).await.unwrap();
+    assert!(replies.try_recv().is_err());
+    assert_eq!(inner.uploads.used(), limit);
+    drop(held);
+    for frame in [
+        Frame::control(BODY, 2, b"\0abc"),
+        Frame::control(END, 2, &[]),
+    ] {
+        receiver.receive(frame).await.unwrap();
+    }
+    assert_eq!(replies.recv().await.unwrap().0, READY);
+    assert_eq!(requests.recv().await.unwrap(), "abc");
 }

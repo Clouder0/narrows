@@ -51,15 +51,3 @@ pub struct Loaded<T> {
     pub log: Log,
     pub value: T,
 }
-
-pub fn unchanged(checks: &[(&str, bool)]) -> Result<(), crate::Error> {
-    let fields: Vec<_> = checks
-        .iter()
-        .filter_map(|&(field, changed)| changed.then_some(field))
-        .collect();
-    if fields.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("restart required: {}", fields.join(", ")).into())
-    }
-}

@@ -159,7 +159,7 @@ pub type OnFinish = Box<dyn FnOnce(Traffic) + Send + Sync>;
 // standalone access log and aggregate stats still close at last drop.
 pub(super) struct Meter {
     pub size: usize,
-    pub limits: super::Limits,
+    pub limits: super::Memory,
     outcomes: Arc<super::status::Outcomes>,
     totals: Arc<Counters>,
     reporting: Option<Reporting>,
@@ -171,7 +171,7 @@ impl Meter {
         stats: &Stats,
         size: usize,
         reporting: Option<Reporting>,
-        limits: super::Limits,
+        limits: super::Memory,
     ) -> Arc<Self> {
         Arc::new(Self {
             size,

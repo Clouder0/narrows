@@ -45,9 +45,9 @@ async fn cancelled_base_query_drops_large_source_without_waiting_for_inner() {
     let _lane = ready_lane(&outer).await;
     let (relay, mut data, _ctl) = connection(&outer);
     let bytes = [
-        &0u32.to_be_bytes()[..],
-        &50_000_000u32.to_be_bytes(),
-        &1i64.to_be_bytes(),
+        &0u32.to_le_bytes()[..],
+        &50_000_000u32.to_le_bytes(),
+        &1i64.to_le_bytes(),
     ]
     .concat();
     outer
@@ -120,7 +120,7 @@ async fn duplicate_worker_load_and_completion_cap() {
     assert_eq!(ctl.try_recv().unwrap().0, HELLO);
     for (id, backlog) in [(1, 200000u32), (2, 375001)] {
         for lane in &lanes {
-            let load = [backlog, 0, 0].map(u32::to_be_bytes).concat();
+            let load = [backlog, 0, 0].map(u32::to_le_bytes).concat();
             outer.receive(lane, Frame(LOAD, 0, load.into())).unwrap();
         }
         outer.upload(&relay, request(1, id, 100)).await.unwrap();
@@ -232,7 +232,7 @@ async fn measured_rate_download_and_inner_pressure_refuse_at_open() {
     outer.downloaded(RATE / 2 * 9 / 10);
     outer.upload(&relay, request(2, 4, 1500)).await.unwrap();
     let frame = control.try_recv().unwrap();
-    assert_eq!((frame.0, frame.1, frame.2.as_ref()), (REFUSED, 4, &[1][..]));
+    assert_eq!((frame.0, frame.1, frame.2.as_ref()), (REFUSED, 4, &[][..]));
     assert_eq!(start, Instant::now());
     for _ in 0..10 {
         busy_sample(&outer, &active, &mut sample).await;
@@ -244,7 +244,7 @@ async fn measured_rate_download_and_inner_pressure_refuse_at_open() {
         outer
             .receive(
                 &active,
-                Frame(LOAD, 0, payload.map(u32::to_be_bytes).concat().into()),
+                Frame(LOAD, 0, payload.map(u32::to_le_bytes).concat().into()),
             )
             .unwrap();
         let id = 5 + i as u64;
@@ -331,8 +331,13 @@ fn shared_credit_tracks_payload_until_the_last_slice_or_queue_drop() {
 
 #[test]
 fn limits_reject_invalid_settings_before_service() {
+    let tiny = OuterLimits {
+        memory_bytes: (256 << 20) - 1,
+        ..Default::default()
+    };
+    assert!(tiny.validate().is_err());
+    assert!(toml::from_str::<OuterLimits>("memory_bytes = 402653184").is_err());
     for line in [
-        "memory_bytes = 268435455",
         "rate_bytes_per_second = 124999",
         "rate_bytes_per_second = 1250000001",
         "max_wait_ms = 1001",
@@ -351,7 +356,10 @@ fn limits_reject_invalid_settings_before_service() {
     let defaults = toml::from_str::<OuterLimits>("").unwrap();
     defaults.validate().unwrap();
     assert_eq!(defaults.memory_bytes, 768 << 20);
-    let small: OuterLimits = toml::from_str("memory_bytes=402653184").unwrap();
+    let small = OuterLimits {
+        memory_bytes: 384 << 20,
+        ..defaults
+    };
     small.validate().unwrap();
     let outer = Outer::new(small);
     let report = outer.report_status();

@@ -2,7 +2,6 @@
 //! its CRC field) as well as the payload, including the verbatim fallback.
 use super::*;
 use bytes::{Buf, BufMut};
-use crc::{CRC_32_ISCSI, Crc};
 
 pub(super) const WINDOW: usize = 1 << 20;
 pub(super) const MAX_SPANS: usize = 8192;
@@ -10,7 +9,7 @@ pub(super) const HEADER: usize = 16;
 pub(super) const DATA: u32 = u32::from_le_bytes(*b"NR1D");
 pub(super) const VERSION: u32 = u32::from_le_bytes(*b"NR1V");
 pub(super) const TOUCH: u32 = u32::from_le_bytes(*b"NR1T");
-pub(super) const CRC: Crc<u32, crc::Table<16>> = Crc::<u32, crc::Table<16>>::new(&CRC_32_ISCSI);
+pub(super) use crate::CRC;
 
 pub(super) fn frame(tag: u32, raw: &[u8]) -> io::Result<Vec<u8>> {
     ensure(
@@ -150,11 +149,15 @@ impl Version {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         let mut buf = touch(self.key, self.time);
         buf.put_u32_le(self.size as u32);
+        // The shared base byte, without the relay's selection flag. The two
+        // high bits mark a relocated record.
         match self.base {
-            Base::Named { name, replace, .. } => {
-                buf.push(if replace { 2 } else { 1 });
-                buf.extend_from_slice(&name);
+            Base::Named { name, replace, .. } => Base::Named {
+                name,
+                replace,
+                selected: false,
             }
+            .encode(&mut buf),
             Base::None => buf.push(0),
             Base::Ask => return Err(invalid("unresolved base in VERSION")),
         }
@@ -180,17 +183,13 @@ impl Version {
         let size = data.get_u32_le() as usize;
         ensure((1..=MAX_BODY).contains(&size), "invalid VERSION size")?;
         let flags = data.get_u8();
-        let base = match flags & 0x3f {
-            0 => Base::None,
-            v @ (1 | 2) if data.len() >= 32 => {
-                let mut name = [0; 32];
-                data.copy_to_slice(&mut name);
-                Base::Named {
-                    name,
-                    replace: v == 2,
-                    selected: false,
-                }
-            }
+        let base = match Base::decode(flags & 0x3f, &mut data) {
+            Ok(
+                base @ (Base::None
+                | Base::Named {
+                    selected: false, ..
+                }),
+            ) => base,
             _ => return Err(invalid("invalid VERSION base")),
         };
         let moved = match flags >> 6 {

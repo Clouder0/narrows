@@ -138,7 +138,7 @@ impl Receiver {
                 let used = inner.uploads.used() + readers * (5 << 20);
                 let mut payload = Vec::with_capacity(12);
                 for n in [queued.used(), used, readers] {
-                    payload.extend_from_slice(&(n as u32).to_be_bytes());
+                    payload.extend_from_slice(&(n as u32).to_le_bytes());
                 }
                 if control_tx
                     .send(Frame(LOAD, 0, payload.into()))

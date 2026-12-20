@@ -91,14 +91,12 @@ fn fragmented_batches_keep_stream_order_collisions_gaps_and_controls() {
 #[test]
 fn charge_actual_varints_and_shared_header_once() {
     let mut frames = Frames::default();
-    // Non-minimal ID varint on CLOSE. DELTAS has two records:
-    // IDs 1 and 129, value lengths 1 and 2, common header of 3.
-    let wire = [
-        CLOSE, 129, 0, 1, OK, DELTAS, 2, 8, 1, 128, 1, 1, 2, 10, 11, 12,
-    ];
+    // DELTAS has two records: IDs 1 and 129 (one- and two-byte gaps),
+    // value lengths 1 and 2, common header of 3.
+    let wire = [CLOSE, 1, 1, OK, DELTAS, 2, 8, 1, 128, 1, 1, 2, 10, 11, 12];
     frames.push(&wire);
     let mut unpack = Unpack::default();
-    for (id, expected) in [(1, 5), (1, 6), (129, 5)] {
+    for (id, expected) in [(1, 4), (1, 6), (129, 5)] {
         let (f, n) = unpack.next(&mut frames).unwrap().unwrap();
         assert_eq!((f.1, n), (id, expected));
     }

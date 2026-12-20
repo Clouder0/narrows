@@ -1,6 +1,6 @@
 //! Plan and drive one upload, including BASE, MISS and STORED. Connection owns h2 and demultiplexing.
 use super::{
-    Attempt, Charge, Connection, Delivery, Error, Head, Limits, Meter, Shared, StreamMeter,
+    Attempt, Charge, Connection, Delivery, Error, Head, Memory, Meter, Shared, StreamMeter,
 };
 use crate::{
     Body, Volume,
@@ -117,7 +117,7 @@ fn prepare(
     size: usize,
     hold: Arc<dyn Send + Sync>,
     shared: &Shared,
-    limits: Limits,
+    limits: Memory,
 ) -> Result<Pending, Error> {
     ensure(size <= crate::dedup::MAX_BODY, "upload exceeds body limit")?;
     a.headers.retain(|name, _| {
@@ -195,7 +195,7 @@ fn prepare_upload(
     choice: Choice,
     id: u64,
     shared: &Shared,
-    limits: Limits,
+    limits: Memory,
 ) -> Result<(Pending, Prepared), Error> {
     let open = &mut pending.open;
     let mut work = shared
@@ -248,7 +248,7 @@ pub(super) struct Encoding {
 
 fn encoding_credit(
     shared: &Shared,
-    limits: Limits,
+    limits: Memory,
     pending: &Pending,
     plan: &Plan,
     bound: u32,
@@ -400,9 +400,9 @@ pub(super) async fn drive(
                     .as_millis()
                     .min(crate::MAX_UPLOAD_TIME.as_millis()) as u32;
                 let data = [
-                    &bound.to_be_bytes()[..],
-                    &pending.open.tenant.to_be_bytes(),
-                    &ms.to_be_bytes(),
+                    &bound.to_le_bytes()[..],
+                    &pending.open.tenant.to_le_bytes(),
+                    &ms.to_le_bytes(),
                     &[cancel.is_cancelled() as u8],
                 ]
                 .concat();
@@ -473,7 +473,7 @@ pub(super) async fn drive(
                 }
                 REFUSED => {
                     ensure(
-                        data.as_ref() == [1] && state.resend().is_some(),
+                        data.is_empty() && state.resend().is_some(),
                         "invalid REFUSED payload or state",
                     )?;
                     shared.stats.full.fetch_add(1, Relaxed);

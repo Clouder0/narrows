@@ -28,7 +28,7 @@ pub const READY: u8 = 5;
 pub const MISS: u8 = 6;
 pub const BASE: u8 = 7;
 pub const STORED: u8 = 8;
-// Relay frame displayed as FULL by narrows dump. Distinct from a WAN CLOSE code.
+// Capacity refusal on the relay hop, with no payload. The WAN uses CLOSE FULL.
 pub const REFUSED: u8 = 9;
 pub const LOAD: u8 = 14;
 // Compact OPEN and grant on the relay hop only.
@@ -65,7 +65,8 @@ fn partial_number(input: &mut &[u8], field: &'static str) -> io::Result<Option<u
             return Ok(None);
         };
         *input = rest;
-        ensure(shift != 63 || b <= 1, field)?;
+        // One encoding per value: no high bits past 64 and no trailing zero byte.
+        ensure((shift != 63 || b <= 1) && (shift == 0 || b != 0), field)?;
         n |= u64::from(b & 127) << shift;
         if b < 128 {
             return Ok(Some(n));
@@ -106,10 +107,6 @@ impl Frame {
         self.write(&mut out);
         out.into()
     }
-    pub fn full(id: u64) -> Self {
-        Self::control(REFUSED, id, &[1])
-    }
-
     pub fn control(tag: u8, id: u64, data: &'static [u8]) -> Self {
         Self(tag, id, Bytes::from_static(data))
     }
@@ -131,7 +128,7 @@ impl Frame {
             MISS => "MISS",
             BASE => "BASE",
             STORED => "STORED",
-            REFUSED => "FULL",
+            REFUSED => "REFUSED",
             LOAD => "LOAD",
             EVENT => "EVENT",
             DELTAS => "DELTAS",
@@ -232,7 +229,7 @@ fn read_headers(mut input: &[u8]) -> io::Result<HeaderMap> {
     Ok(map)
 }
 pub fn response(status: http::StatusCode, map: &HeaderMap) -> io::Result<Bytes> {
-    let mut buf = status.as_u16().to_be_bytes().to_vec();
+    let mut buf = status.as_u16().to_le_bytes().to_vec();
     headers(map, &mut buf);
     ensure(buf.len() <= MAX_FRAME, "HEADERS frame too large")?;
     Ok(buf.into())
@@ -240,7 +237,7 @@ pub fn response(status: http::StatusCode, map: &HeaderMap) -> io::Result<Bytes> 
 pub fn read_response(input: &[u8]) -> io::Result<(http::StatusCode, HeaderMap)> {
     ensure(input.len() >= 2, "truncated HEADERS status")?;
     Ok((
-        http::StatusCode::from_u16((&input[..2]).get_u16())
+        http::StatusCode::from_u16((&input[..2]).get_u16_le())
             .map_err(|_| invalid("invalid HEADERS status"))?,
         read_headers(&input[2..])?,
     ))
@@ -271,9 +268,8 @@ impl Open {
             + field(self.method.as_str().len())
             + field(self.path.as_str().len())
             + width(self.size as u64)
-            + 33
-            + 33 * usize::from(matches!(self.base, Base::Named { .. }))
-            + width(self.points.len() as u64)
+            + 32
+            + self.base.encoded_len()
             + size_of_val(&*self.points);
         for (name, value) in &self.headers {
             len += field(name.as_str().len()) + field(value.len());
@@ -283,32 +279,24 @@ impl Open {
     }
 
     pub fn encode(&self) -> io::Result<Bytes> {
+        // The body size alone determines the checkpoint count on the wire.
+        ensure(
+            self.points.len() == point_count(self.size),
+            "OPEN checkpoint count mismatch",
+        )?;
         let len = self.encoded_len()?;
         let mut buf = Vec::with_capacity(len);
-        buf.extend_from_slice(&self.tenant.to_be_bytes());
+        buf.extend_from_slice(&self.tenant.to_le_bytes());
         buf.push(self.session.is_some() as u8);
         if let Some(s) = self.session {
-            buf.extend_from_slice(&s.to_be_bytes());
+            buf.extend_from_slice(&s.to_le_bytes());
         }
         put(self.target.to_string().as_bytes(), &mut buf);
         put(self.method.as_str().as_bytes(), &mut buf);
         put(self.path.as_str().as_bytes(), &mut buf);
         varint(self.size as u64, &mut buf);
         buf.extend_from_slice(&self.hash);
-        match self.base {
-            Base::None => buf.push(0),
-            Base::Ask => buf.push(1),
-            Base::Named {
-                name,
-                replace,
-                selected,
-            } => {
-                buf.push(if selected { 3 } else { 2 });
-                buf.extend_from_slice(&name);
-                buf.push(replace as u8);
-            }
-        }
-        varint(self.points.len() as u64, &mut buf);
+        self.base.encode(&mut buf);
         for point in self.points.iter() {
             buf.extend_from_slice(&point.to_le_bytes());
         }
@@ -318,10 +306,10 @@ impl Open {
     }
     pub fn decode(mut input: &[u8]) -> io::Result<Self> {
         ensure(input.len() >= 17, "truncated OPEN prefix")?;
-        let tenant = input.get_i64();
+        let tenant = input.get_i64_le();
         let session = match input.get_u8() {
             0 => None,
-            1 => Some(input.get_u64()),
+            1 => Some(input.get_u64_le()),
             _ => return Err(invalid("invalid OPEN session tag")),
         };
         let target = str::from_utf8(take(&mut input, "invalid OPEN target")?)
@@ -341,31 +329,15 @@ impl Open {
         ensure(input.len() >= 33, "truncated OPEN digest or base tag")?;
         let mut hash = [0; 32];
         input.copy_to_slice(&mut hash);
-        let base = match input.get_u8() {
-            0 => Base::None,
-            1 => Base::Ask,
-            tag @ (2 | 3) => {
-                ensure(input.len() >= 33, "truncated OPEN base name or flags")?;
-                let mut name = [0; 32];
-                input.copy_to_slice(&mut name);
-                let replace = input.get_u8() != 0;
-                Base::Named {
-                    name,
-                    replace,
-                    selected: tag == 3,
-                }
-            }
-            _ => return Err(invalid("invalid OPEN base tag")),
-        };
+        let tag = input.get_u8();
+        let base = Base::decode(tag, &mut input)?;
         ensure(
             size != 0 || (base == Base::None && hash == *blake3::hash(b"").as_bytes()),
             "invalid empty OPEN digest or base",
         )?;
-        let count = number(&mut input, "invalid OPEN checkpoint count")? as usize;
-        ensure(
-            size <= MAX_BODY && count == point_count(size) && input.len() >= count * 8,
-            "invalid OPEN size or checkpoint table",
-        )?;
+        ensure(size <= MAX_BODY, "invalid OPEN size")?;
+        let count = point_count(size);
+        ensure(input.len() >= count * 8, "truncated OPEN checkpoint table")?;
         let points: Points = (0..count).map(|_| input.get_u64_le()).collect();
         let mut headers = read_headers(input)?;
         // The gate owns HTTP/1 framing. Do not allow a second framing

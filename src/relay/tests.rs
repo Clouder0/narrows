@@ -90,7 +90,7 @@ impl Peer {
         shared.live.send_replace(Some(conn.clone()));
         let relay = Arc::new(Relay {
             shared,
-            limits: Limits::new(usize::MAX, 1).unwrap(),
+            limits: Memory::new(usize::MAX, 1).unwrap(),
             _stop: Arc::new(CancellationToken::new().drop_guard()),
         });
         Self {
@@ -140,7 +140,7 @@ impl Peer {
             panic!()
         };
         assert_eq!(
-            bytes.get_u32() as usize,
+            bytes.get_u32_le() as usize,
             frames
                 .iter()
                 .filter(|f| f.0 != CANCEL)
@@ -149,11 +149,11 @@ impl Peer {
         );
         let count = frames.iter().filter(|f| f.0 != CANCEL).count();
         assert_eq!(
-            bytes.get_u32() as usize,
+            bytes.get_u32_le() as usize,
             if count == 0 { self.data.len() } else { count }
         );
         let open = Open::decode(&bytes).unwrap();
-        assert_eq!(&bytes[..8], &open.tenant.to_be_bytes());
+        assert_eq!(&bytes[..8], &open.tenant.to_le_bytes());
         assert_eq!(open.hash, *blake3::hash(&self.data).as_bytes());
         assert_eq!(open.session, Some(17));
         assert_eq!(open.size, self.data.len());
@@ -308,16 +308,16 @@ async fn full_before_compression_does_not_take_encoded_credit_or_send_content() 
         panic!()
     };
     assert_eq!(data.len(), 17);
-    assert!(data.get_u32() > 100000);
-    assert_eq!(data.get_i64(), 12);
-    assert_eq!(data.get_u32(), 79000);
-    peer.reply(REFUSED, id, vec![1]);
+    assert!(data.get_u32_le() > 100000);
+    assert_eq!(data.get_i64_le(), 12);
+    assert_eq!(data.get_u32_le(), 79000);
+    peer.reply(REFUSED, id, vec![]);
     assert_eq!(task.await.unwrap().unwrap_err(), Error::Full);
     assert_eq!(peer.relay.stats().full.load(Relaxed), 1);
     let t = peer.relay.stats().traffic();
     assert_eq!((t.attempts, t.ask_bytes, t.base_bytes), (1, ask, 3));
     assert_eq!((t.lit_bytes, t.copy_bytes, t.resend_bytes), (0, 0, 0));
-    assert_eq!((t.up_control_bytes, t.down_control_bytes), (20, 4));
+    assert_eq!((t.up_control_bytes, t.down_control_bytes), (20, 3));
     assert_eq!(t.before_full_bytes, ask + 20);
     assert_eq!(Arc::strong_count(&hold), 1);
 }
@@ -593,3 +593,16 @@ async fn upstream_415_and_428_are_responses_not_link_retries() {
 
 mod credits;
 mod freeze;
+
+#[tokio::test]
+async fn refused_with_a_payload_is_a_protocol_error_not_capacity() {
+    let mut peer = Peer::new().await;
+    peer.data = "small".repeat(100).into();
+    for (payload, expected, full) in [(vec![1], Error::Disconnected, 0), (vec![], Error::Full, 1)] {
+        let task = peer.attempt(1, Arc::new(()));
+        let (id, ..) = peer.next().await;
+        peer.reply(REFUSED, id, payload);
+        assert_eq!(task.await.unwrap().unwrap_err(), expected);
+        assert_eq!(peer.relay.stats().full.load(Relaxed), full);
+    }
+}

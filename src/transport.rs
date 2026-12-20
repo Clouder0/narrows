@@ -241,6 +241,11 @@ pub async fn hello(
     let frame = timeout(CONNECT, stream.next())
         .await?
         .ok_or_else(|| invalid("missing HELLO"))??;
+    hello_fields(&frame, role, volume)
+}
+
+// Check version, role and length. Return the volume, if any.
+pub(crate) fn hello_fields(frame: &Frame, role: &[u8], volume: bool) -> io::Result<Bytes> {
     ensure(
         frame.0 == HELLO
             && frame.1 == 0
@@ -397,8 +402,27 @@ pub(crate) fn incoming(mut body: h2::RecvStream) -> BoxStream<'static, io::Resul
 }
 
 pub(crate) const LANE: &str = "narrows-lane";
-const PING: Duration = Duration::from_secs(1);
+// Both hops ping every second and drop a peer silent for three.
+pub(crate) const PING: Duration = Duration::from_secs(1);
 pub(crate) const DEAD: Duration = Duration::from_secs(3);
+
+/// Redial delay for the relay and inner dialers: 100 ms doubling to 2 s.
+/// Reset once the peer's HELLO arrives.
+pub(crate) struct Backoff(Duration);
+impl Backoff {
+    const FIRST: Duration = Duration::from_millis(100);
+    const MAX: Duration = Duration::from_secs(2);
+    pub fn new() -> Self {
+        Self(Self::FIRST)
+    }
+    pub fn reset(&mut self) {
+        self.0 = Self::FIRST;
+    }
+    pub async fn wait(&mut self) {
+        tokio::time::sleep(self.0).await;
+        self.0 = (self.0 * 2).min(Self::MAX);
+    }
+}
 
 pub(crate) async fn heartbeat(mut ping: h2::PingPong) -> io::Result<()> {
     let mut tick = tokio::time::interval_at(Instant::now() + PING, PING);

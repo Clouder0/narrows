@@ -178,7 +178,7 @@ impl InnerService {
         let changes = [
             ("outer", old.outer != config.outer),
             (
-                "worker.memory_bytes",
+                "memory_bytes",
                 old.worker.memory_bytes != config.worker.memory_bytes,
             ),
             ("worker.store", old.worker.store != config.worker.store),
@@ -188,16 +188,7 @@ impl InnerService {
                 old.tls.as_ref().map(|x| &x.1) != config.tls.as_ref().map(|x| &x.1),
             ),
         ];
-        let fields: Vec<_> = changes
-            .iter()
-            .filter_map(|&(name, changed)| changed.then_some(name))
-            .collect();
-        if !fields.is_empty() {
-            return Err(io::Error::other(format!(
-                "restart required: {}",
-                fields.join(", ")
-            )));
-        }
+        crate::require_unchanged(&changes)?;
         ensure(!state.switching, "worker switching")?;
         let bridge = state
             .bridge
@@ -264,19 +255,19 @@ impl InnerService {
             loop {
                 tokio::select! {
                     _=lanes.join_next()=>return Err(invalid("WAN lane task stopped")),
-                    Some(done)=tasks.join_next()=>{if done?? {break;}self.state.lock().unwrap().draining=false;eprintln!("narrows: drained");}
+                    Some(done)=tasks.join_next()=>{if done?? {break;}self.state.lock().unwrap().draining=false;narrows_log!(Event, "drained");}
                     _=self.switch.notified(),if process && waiting.is_none() && pending.is_none() && tasks.len()==1=>{
                         self.state.lock().unwrap().switching=true;
                         let next=Launch{config:self.config(),process};
                         let socket=match next.start().await {
                             Ok(s)=>s,
-                            Err(_)=>{self.state.lock().unwrap().switching=false;narrows_log!("replacement failed to start");continue;}
+                            Err(_)=>{self.state.lock().unwrap().switching=false;narrows_log!(Error, "replacement failed to start");continue;}
                         };
                         since=Instant::now();
                         let old=bridge.drain()?;
                         pending=Some((old,socket));
                         self.state.lock().unwrap().draining=true;
-                        eprintln!("narrows: switching");
+                        narrows_log!(Event, "switching");
                     }
                     event=events.recv()=>match event.ok_or_else(|| invalid("handover event channel closed"))? {
                         Notice::Aborted=>{
@@ -288,7 +279,7 @@ impl InnerService {
                                 state.draining=false;
                             }
                             let _=socket.write_u8(0).await;
-                            narrows_log!("handover aborted, checkpoint failed");
+                            narrows_log!(Error, "handover aborted, checkpoint failed");
                         }
                         Notice::Ready(sample)=>{
                             let mut state=self.state.lock().unwrap();
@@ -296,7 +287,7 @@ impl InnerService {
                             if process {bridge.configure(state.config.policy.clone())?;}
                             state.generation+=1;
                             state.switching=false;
-                            eprintln!("narrows: ready in {} us generation={}",since.elapsed().as_micros(),state.generation);
+                            narrows_log!(Event, "ready in {} us generation={}",since.elapsed().as_micros(),state.generation);
                         }
                         Notice::Released=>{
                             let (_old,mut socket)=pending.take().ok_or_else(|| invalid("release without pending handover"))?;

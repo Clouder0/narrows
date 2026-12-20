@@ -210,7 +210,7 @@ impl OuterMemory {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct RelayLimits {
+pub(crate) struct RelayMemory {
     pub inbound: usize,
     pub link: usize,
     pub links: usize,
@@ -220,7 +220,7 @@ pub(crate) struct RelayLimits {
     pub responses: usize,
     pub hints: usize,
 }
-impl RelayLimits {
+impl RelayMemory {
     pub fn new(memory: usize, relays: usize) -> std::io::Result<Self> {
         // At most a quarter for decoder connections, one eighth
         // for work and one eighth for upload/response queues and hints.
@@ -253,7 +253,7 @@ pub struct Budget {
     pub(crate) metadata: Pool,
     pub(crate) encoded: Pool,
     pub(crate) responses: Pool,
-    pub(crate) limits: RelayLimits,
+    pub(crate) limits: RelayMemory,
 }
 impl Budget {
     /// Split a node budget in bytes across shared credit pools and per-relay hints.
@@ -266,7 +266,7 @@ impl Budget {
             metadata: Pool::default(),
             encoded: Pool::default(),
             responses: Pool::default(),
-            limits: RelayLimits::new(memory, relays)?,
+            limits: RelayMemory::new(memory, relays)?,
         })
     }
 }

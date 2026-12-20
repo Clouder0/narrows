@@ -47,7 +47,7 @@ side opened the TCP connection.
 | OPEN / BODY / END | Describe a request, supply reconstruction operations and terminate the upload. An OPEN can also ask for a base. |
 | BASE | The inner suggests a base and its parts, or reports none. The relay replans once. |
 | MISS | Reconstruction failed. The relay can resend once using only LIT. |
-| FULL | Capacity refusal. The outer sends REFUSED (displayed as FULL) on the relay hop. The inner reports FULL or RECOVERING in a WAN CLOSE. The standalone relay returns HTTP 503. |
+| FULL | Capacity refusal. The outer sends REFUSED on the relay hop. The inner reports FULL or RECOVERING in a WAN CLOSE. The standalone relay returns HTTP 503. |
 | READY / STORED | READY ends the resend window, as does HEADERS. STORED separately reports a saved name or no new base. |
 | HEADERS / EVENT / CLOSE | Response status and headers, numbered response records, then terminal status. |
 | IR | Lossless response representation for SSE and raw bytes. DELTAS packs runs of short delta records on the downlink. |

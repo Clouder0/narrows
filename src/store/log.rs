@@ -218,6 +218,7 @@ impl Log {
             volume = rand::random();
             // The only trace of a step back while stopped.
             narrows_log!(
+                Event,
                 "error: clock went back while stopped, volume invalidated \
                  last_seen={last} now={current} old_volume={} new_volume={}",
                 uuid(&old),

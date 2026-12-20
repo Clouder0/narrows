@@ -614,3 +614,60 @@ fn warm_data_is_verified_again_and_released_with_the_log() {
     drop((cold, warm));
     assert!(store.reserve(store.memory.work).is_some());
 }
+
+#[test]
+fn version_base_byte_drops_selection_and_rejects_relay_only_values() {
+    let span = format::Span {
+        addr: format::Address {
+            file: 0,
+            offset: 0,
+            bytes: 17,
+        },
+        raw: 1,
+        start: 0,
+        len: 1,
+    };
+    let mut version = Version {
+        moved: None,
+        key: (1, [2; 32]),
+        size: 1,
+        base: Base::Named {
+            name: [3; 32],
+            replace: true,
+            selected: true,
+        },
+        points: Default::default(),
+        time: 5,
+        spans: vec![span],
+    };
+    // VERSION frames are stored verbatim after the 16-byte header.
+    let raw = version.encode().unwrap()[format::HEADER..].to_vec();
+    assert_eq!(raw[52], 6);
+    let Base::Named {
+        selected, replace, ..
+    } = Version::decode(&raw).unwrap().base
+    else {
+        panic!()
+    };
+    assert!(replace && !selected);
+    for (tag, ok) in [
+        (0, false),
+        (1, false),
+        (2, true),
+        (3, false),
+        (6, true),
+        (7, false),
+        (0x86, true),
+        (0xc6, true),
+    ] {
+        let mut bad = raw.clone();
+        bad[52] = tag;
+        if tag & 0x80 != 0 {
+            bad.splice(85..85, 9u64.to_le_bytes());
+        }
+        // Tag 0 is valid only without a name, so its 32 trailing bytes break the span table.
+        assert_eq!(Version::decode(&bad).is_ok(), ok, "base byte {tag:#x}");
+    }
+    version.base = Base::Ask;
+    assert!(version.encode().is_err());
+}

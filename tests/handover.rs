@@ -42,7 +42,7 @@ fn upload(
     path: &str,
     end: bool,
 ) -> Vec<u8> {
-    let mut open = 1i64.to_be_bytes().to_vec();
+    let mut open = 1i64.to_le_bytes().to_vec();
     open.push(0);
     put(format!("http://{target}").as_bytes(), &mut open);
     put(b"POST", &mut open);
@@ -54,7 +54,6 @@ fn upload(
     if copy {
         open.push(2);
         open.extend_from_slice(name.as_bytes());
-        open.push(0);
         op.extend_from_slice(&[1, 0, 0, 0, 0]);
         op.extend_from_slice(&(body.len() as u32).to_le_bytes());
     } else {
@@ -62,7 +61,6 @@ fn upload(
         op.push(0);
         op.extend_from_slice(body);
     }
-    open.push(0); // below the first prefix point
     if matches!(path, "/hold" | "/refused") {
         put(b"authorization", &mut open);
         put(b"Bearer synthetic-log-canary", &mut open);

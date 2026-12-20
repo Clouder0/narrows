@@ -20,7 +20,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::Duration,
 };
 use tokio::{
     net::TcpStream,
@@ -143,6 +142,7 @@ impl Shared {
         addr: &str,
         name: ServerName<'static>,
         tls: &TlsConnector,
+        backoff: &mut transport::Backoff,
     ) -> io::Result<()> {
         let _link = self
             .budget
@@ -150,7 +150,7 @@ impl Shared {
             .take(self.budget.limits.links, self.budget.limits.link)
             .map_err(|_| invalid("relay connection budget exhausted"))?;
         let mut stage = 0;
-        let (conn, mut frames, mut driver) = timeout(Duration::from_secs(10), async {
+        let (conn, mut frames, mut driver) = timeout(transport::CONNECT, async {
             let tcp = TcpStream::connect(addr).await?;
             transport::socket(&tcp)?;
             stage = 1;
@@ -165,8 +165,8 @@ impl Shared {
                 .initial_stream_window_size(transport::WINDOW)
                 .initial_connection_window_size(transport::WINDOW)
                 .max_send_buf_size(32 << 10)
-                .keep_alive_interval(Duration::from_secs(1))
-                .keep_alive_timeout(Duration::from_secs(3))
+                .keep_alive_interval(transport::PING)
+                .keep_alive_timeout(transport::DEAD)
                 .handshake(TokioIo::new(stream))
                 .await
                 .map_err(|_| invalid("outer h2 handshake failed"))?;
@@ -197,13 +197,7 @@ impl Shared {
                 true,
             )
             .await?;
-            self.available.store(volume[..] != [0; 16], Relaxed);
-            if volume[..] != [0; 16] {
-                self.hints
-                    .lock()
-                    .unwrap()
-                    .bind(volume[..].try_into().unwrap());
-            }
+            self.advertised(&volume);
             let conn = Arc::new(Connection {
                 client,
                 url: format!("https://{addr}{UPLOAD}"),
@@ -220,12 +214,13 @@ impl Shared {
         .inspect_err(|_| {
             self.stats.connect_errors[stage].fetch_add(1, Relaxed);
         })?;
-        narrows_log!("outer connected");
+        backoff.reset();
+        narrows_log!(Error, "outer connected");
         self.live.send_replace(Some(conn.clone()));
         let _closed = scopeguard::guard((), |_| {
             self.live.send_replace(None);
             self.stats.disconnects.fetch_add(1, Relaxed);
-            narrows_log!("outer disconnected");
+            narrows_log!(Error, "outer disconnected");
             conn.stop.cancel();
             conn.routes.lock().unwrap().clear();
         });
@@ -244,22 +239,22 @@ impl Shared {
                 )?;
                 self.stats.outer_stalls.fetch_add(1, Relaxed);
             } else if frame.0 == HELLO {
-                ensure(
-                    frame.1 == 0 && frame.2.starts_with(OUTER) && frame.2.len() == 18,
-                    "invalid outer HELLO",
-                )?;
-                let ready = frame.2[2..] != [0; 16];
-                if ready {
-                    self.hints
-                        .lock()
-                        .unwrap()
-                        .bind(frame.2[2..].try_into().unwrap());
-                }
-                self.available.store(ready, Relaxed);
+                self.advertised(&transport::hello_fields(&frame, OUTER, true)?);
             } else {
                 conn.receive(frame, size, arrival, self, following);
             }
         }
+    }
+}
+
+impl Shared {
+    // An all-zero volume withdraws the route. Bind hints only to a live volume.
+    fn advertised(&self, volume: &[u8]) {
+        let ready = volume != [0; 16];
+        if ready {
+            self.hints.lock().unwrap().bind(volume.try_into().unwrap());
+        }
+        self.available.store(ready, Relaxed);
     }
 }
 

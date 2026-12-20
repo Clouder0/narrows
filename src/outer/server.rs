@@ -240,14 +240,16 @@ impl OuterService {
     /// Replace identities for future handshakes and limits for new admissions.
     pub fn reload(&self, config: OuterConfig) -> io::Result<()> {
         let mut state = self.0.state.lock().unwrap();
-        ensure(
-            state.config.as_ref().unwrap().wan.is_some() == config.wan.is_some(),
-            "restart required: tunnel",
-        )?;
-        ensure(
-            state.settings.memory_bytes == config.limits.memory_bytes,
-            "restart required: memory_bytes",
-        )?;
+        crate::require_unchanged(&[
+            (
+                "tunnel",
+                state.config.as_ref().unwrap().wan.is_some() != config.wan.is_some(),
+            ),
+            (
+                "memory_bytes",
+                state.settings.memory_bytes != config.limits.memory_bytes,
+            ),
+        ])?;
         state.settings = config.limits;
         state.config = Some(config);
         let cap = state.settings.rate_bytes_per_second;
@@ -344,7 +346,7 @@ async fn listen_relays(listener: TcpListener, outer: Arc<Outer>) -> io::Result<(
 
             let conn = relay_server().serve_connection(TokioIo::new(stream), service);
             tokio::select! {_=conn=>{},_=connection.stop.cancelled()=>{}}
-            narrows_log!("relay disconnected");
+            narrows_log!(Error, "relay disconnected");
         });
     }
 }

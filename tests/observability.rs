@@ -169,7 +169,7 @@ async fn exercise() {
     relay.ready(false).await;
     outer.ready(false).await;
     let inner_file = format!(
-        "outer='{}'\ntunnel=true\n{ADMIN}[worker]\nmemory_bytes=281018368\nstore='store'\nallowlist=['{a}','{b}']\n",
+        "outer='{}'\ntunnel=true\nmemory_bytes=281018368\n{ADMIN}[worker]\nstore='store'\nallowlist=['{a}','{b}']\n",
         outer.ports[1]
     );
     let inner = Node::start(root, "inner", &inner_file);
@@ -249,7 +249,7 @@ async fn exercise() {
         snapshot["last_reload"]["reason"]
             .as_str()
             .unwrap()
-            .contains("worker.memory_bytes")
+            .contains("restart required: memory_bytes")
     );
     for (key, mib) in [("uploads", 16), ("downlink_queue", 32), ("ipc", 16)] {
         assert_eq!(snapshot["budgets"][key]["limit_bytes"], mib << 20, "{key}");

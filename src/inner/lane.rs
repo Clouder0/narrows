@@ -6,27 +6,21 @@ use http::Response;
 use http_body_util::BodyExt;
 
 use super::generation::InnerService;
-use std::{io, sync::atomic::Ordering::Relaxed, time::Duration};
-use tokio::{
-    net::TcpStream,
-    time::{sleep, timeout},
-};
-const RETRY: Duration = Duration::from_millis(100);
-const MAX_RETRY: Duration = Duration::from_secs(2);
+use std::{io, sync::atomic::Ordering::Relaxed};
+use tokio::{net::TcpStream, time::timeout};
 
 pub(super) async fn dial(parent: InnerService, inner: bridge::Bridge, lane: usize) {
-    let mut delay = RETRY;
+    let mut backoff = Backoff::new();
     loop {
         narrows_log!(Debug, "WAN lane={lane} dialing");
-        if connect(&parent, inner.clone(), lane, &mut delay)
+        if connect(&parent, inner.clone(), lane, &mut backoff)
             .await
             .is_err()
         {
             parent.counters.failures.fetch_add(1, Relaxed);
             narrows_log!(Warn, "WAN lane={lane} connection failed");
         }
-        sleep(delay).await;
-        delay = (delay * 2).min(MAX_RETRY);
+        backoff.wait().await;
     }
 }
 
@@ -36,7 +30,7 @@ async fn connect(
     parent: &InnerService,
     inner: bridge::Bridge,
     lane: usize,
-    delay: &mut Duration,
+    backoff: &mut Backoff,
 ) -> io::Result<()> {
     let config = parent.config();
     let addr = config.outer;
@@ -98,18 +92,10 @@ async fn connect(
     let mut body = downstream(queues, config.compression, Some(inner.volume)).into_data_stream();
     let receive = async {
         timeout(DEAD, hello(&mut input, OUTER, false)).await??;
-        *delay = RETRY;
-        if lane == 0 {
-            narrows_log!("WAN lane=0 online");
-        } else {
-            narrows_log!("WAN lane=1 online");
-        }
+        backoff.reset();
+        narrows_log!(Error[lane; 2], "WAN lane={lane} online");
         let _offline = scopeguard::guard((), |_| {
-            if lane == 0 {
-                narrows_log!("WAN lane=0 offline");
-            } else {
-                narrows_log!("WAN lane=1 offline");
-            }
+            narrows_log!(Error[lane; 2], "WAN lane={lane} offline");
         });
         inner
             .lane_routes(data_tx, control_tx, lane)

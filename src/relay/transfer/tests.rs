@@ -13,7 +13,7 @@ async fn frozen_queued_yields_are_suppressed() {
                 &stats,
                 3,
                 Some(Reporting::Live(uplink)),
-                Limits::new(usize::MAX, 1).unwrap(),
+                Memory::new(usize::MAX, 1).unwrap(),
             ),
             resend: false,
         };

@@ -109,7 +109,7 @@ async fn compression_waits_before_pack_and_h2_tail_holds_both_credits() {
         None,
         Some(relay),
     );
-    tx.try_send(Frame::full(1)).unwrap();
+    tx.try_send(Frame::control(REFUSED, 1, &[])).unwrap();
     assert!(futures_util::poll!(body.frame()).is_pending());
     assert_eq!(tx.capacity(), 2);
     drop(taken);

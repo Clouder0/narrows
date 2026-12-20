@@ -2,7 +2,7 @@
 //! Only the signal handler can publish a new configuration.
 use crate::{
     Error, VERSION,
-    config::{self, Admin, Loaded},
+    config::{Admin, Loaded},
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -11,7 +11,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use narrows::{logging::Limiter, observe::Report};
+use narrows::observe::Report;
 use serde_json::json;
 use std::{
     convert::Infallible,
@@ -113,9 +113,11 @@ impl<T: Send + 'static> Control<T> {
 
     pub fn started(&self) -> Result<(), Error> {
         let m = self.meta.lock().unwrap();
-        eprintln!(
-            "narrows: start role={} version={VERSION} config_digest={}",
-            m.role, m.digest
+        narrows::narrows_log!(
+            Event,
+            "start role={} version={VERSION} config_digest={}",
+            m.role,
+            m.digest
         );
         if let Some(server) = &self.listener {
             println!("admin {}", server.local_addr()?);
@@ -129,10 +131,11 @@ impl<T: Send + 'static> Control<T> {
         apply: impl Fn(T, bool) -> Result<(), Error>,
     ) {
         let role = self.meta.lock().unwrap().role;
-        let _stop = scopeguard::guard((), move |_| eprintln!("narrows: stop role={role}"));
+        let _stop = scopeguard::guard((), move |_| {
+            narrows::narrows_log!(Event, "stop role={role}")
+        });
         let http = serve(self.listener, self.meta.clone(), Arc::new(snapshot));
         let reload = async {
-            let warnings: [Limiter; 5] = Default::default();
             while self.hup.recv().await.is_some() {
                 let path = self.path.clone();
                 let parse = self.parse;
@@ -141,7 +144,7 @@ impl<T: Send + 'static> Control<T> {
                     .unwrap_or_else(|_| Err("config loader failed".into()));
                 let mut meta = self.meta.lock().unwrap();
                 let result = parsed.and_then(|(config, digest)| {
-                    config::unchanged(&[("admin.listen", self.admin != config.admin)])
+                    narrows::require_unchanged(&[("admin.listen", self.admin != config.admin)])
                         .map_err(|e| e.to_string())?;
                     apply(config.value, meta.digest == digest).map_err(|e| e.to_string())?;
                     config.log.level.install();
@@ -149,7 +152,9 @@ impl<T: Send + 'static> Control<T> {
                     Ok(())
                 });
                 match &result {
-                    Ok(()) => eprintln!("narrows: config reload success digest={}", meta.digest),
+                    Ok(()) => {
+                        narrows::narrows_log!(Event, "config reload success digest={}", meta.digest)
+                    }
                     Err(reason) => {
                         // Fixed categories across repeated attempts. Never key
                         // a limiter by a filename, digest or dynamic message.
@@ -164,10 +169,7 @@ impl<T: Send + 'static> Control<T> {
                         } else {
                             4
                         };
-                        warnings[kind].emit(
-                            std::io::stderr(),
-                            format_args!("config reload error reason={reason}"),
-                        );
+                        narrows::narrows_log!(Error[kind; 5], "config reload error reason={reason}");
                     }
                 }
                 meta.reloads[result.is_err() as usize] += 1;

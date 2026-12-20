@@ -109,7 +109,7 @@ impl Proxy {
         })
     }
     fn reload(&self, config: Config, tls: TlsConnector) -> Result<Self, crate::Error> {
-        crate::config::unchanged(&[
+        narrows::require_unchanged(&[
             ("listen", self.config.listen != config.listen),
             ("outer", self.config.outer != config.outer),
             ("hints", self.config.hints != config.hints),
@@ -204,7 +204,7 @@ impl Proxy {
             session,
             chunks,
         };
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + relay::DEFAULT_DEADLINE;
         // Link accounting can finish on either side of the HTTP body. Log
         // once both owners have dropped, including on client cancellation.
         if !log.enabled {

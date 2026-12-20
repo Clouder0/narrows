@@ -49,7 +49,7 @@ per relay hop for h2 and the decoder, including fragmented BASE input.
 The relay needs at least 64 MiB per configured outer. Embedded callers
 handle a budget error from `Budget::for_node` or `Relay::reconfigure`.
 
-The outer sets one transfer budget with `limits.memory_bytes`. It defaults
+The outer sets one transfer budget with `memory_bytes`. It defaults
 to 768 MiB and requires at least 256 MiB. Restart to resize it. The
 following amounts scale in proportion to the budget, except that the WAN
 pool always holds two to four 16 MiB decoder slots. At the default the
@@ -63,7 +63,7 @@ share 64 MiB and wait for space before reading. OPEN and RESERVE share
 last h2 slice share another 64 MiB. These are allocation reservations.
 RSS also includes allocator retention, task stacks and other process state.
 
-The inner sets one budget with `worker.memory_bytes` (532 MiB by default,
+The inner sets one budget with `memory_bytes` (532 MiB by default,
 minimum 37 MiB). Restart to resize it. A fixed 4 MiB is reserved for store
 maintenance. The rest scales proportionally. At the default, the worker
 reserves 320 MiB for reconstruction, response scratch and retained windows,
@@ -83,8 +83,7 @@ server name, hint path or store directory.
 Worker policy changes precede the next OPEN on the same IPC queue.
 An unchanged inner TOML also requests executable handover. A failed
 checkpoint keeps the old writer. The reload result describes file application.
-Check the generation and handover log separately for executable replacement. This release uses private worker IPC v2.
-Restart the inner parent when upgrading from IPC v1.
+Check the generation and handover log separately for executable replacement.
 
 ## Logs
 

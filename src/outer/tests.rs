@@ -51,15 +51,15 @@ fn connection(
     (connection, rx, control)
 }
 fn request(tenant: i64, id: u64, n: u32) -> BoxStream<'static, io::Result<Frame>> {
-    let mut bytes = n.to_be_bytes().to_vec();
-    bytes.extend_from_slice(&(if n == 0 { 100u32 } else { 2 }).to_be_bytes());
-    bytes.extend_from_slice(&tenant.to_be_bytes());
+    let mut bytes = n.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&(if n == 0 { 100u32 } else { 2 }).to_le_bytes());
+    bytes.extend_from_slice(&tenant.to_le_bytes());
     let mut frames = vec![];
     if n as usize > DIRECT_UPLOAD {
         let reserve = [
-            &(n + 32).to_be_bytes()[..],
-            &tenant.to_be_bytes(),
-            &120000u32.to_be_bytes(),
+            &(n + 32).to_le_bytes()[..],
+            &tenant.to_le_bytes(),
+            &120000u32.to_le_bytes(),
             &[0],
         ]
         .concat();
@@ -252,9 +252,9 @@ async fn recovery_wakes_pacing_sleep_and_finishes_admitted_body_before_deadline(
             let Frame(tag, id, bytes) = r.unwrap();
             let mut data = bytes.to_vec();
             if tag == RESERVE {
-                data[12..16].copy_from_slice(&1280u32.to_be_bytes());
+                data[12..16].copy_from_slice(&1280u32.to_le_bytes());
             } else {
-                data[4..8].copy_from_slice(&9u32.to_be_bytes());
+                data[4..8].copy_from_slice(&9u32.to_le_bytes());
             }
             Ok(Frame(tag, id, data.into()))
         })
@@ -495,7 +495,7 @@ async fn stale_lane_neither_routes_new_uploads_nor_applies_old_pressure() {
         .find(|n| blake3::hash(&n.to_be_bytes()).as_bytes()[0] & 1 == 0)
         .unwrap();
     outer.upload(&relay, request(tenant, 1, 100)).await.unwrap();
-    let pressure = [RATE as u32, 192 << 20, 32].map(u32::to_be_bytes).concat();
+    let pressure = [RATE as u32, 192 << 20, 32].map(u32::to_le_bytes).concat();
     outer.receive(&a, Frame(LOAD, 0, pressure.into())).unwrap();
     tokio::time::advance(crate::transport::DEAD).await;
     heartbeat(&outer, &b);

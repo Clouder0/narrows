@@ -360,7 +360,51 @@ pub enum Base {
     },
 }
 
+// One base byte for OPEN and journal VERSION records: none, ask, or a
+// named base with two flags. The 32-byte name follows a named base.
+const BASE_NONE: u8 = 0;
+const BASE_ASK: u8 = 1;
+const BASE_NAMED: u8 = 2;
+const BASE_SELECTED: u8 = 1;
+const BASE_REPLACE: u8 = 4;
+
 impl Base {
+    pub fn encoded_len(self) -> usize {
+        1 + 32 * usize::from(matches!(self, Self::Named { .. }))
+    }
+    pub fn encode(self, out: &mut Vec<u8>) {
+        match self {
+            Self::None => out.push(BASE_NONE),
+            Self::Ask => out.push(BASE_ASK),
+            Self::Named {
+                name,
+                replace,
+                selected,
+            } => {
+                let selected = if selected { BASE_SELECTED } else { 0 };
+                let replace = if replace { BASE_REPLACE } else { 0 };
+                out.push(BASE_NAMED | selected | replace);
+                out.extend_from_slice(&name);
+            }
+        }
+    }
+    // Read the name that follows an already consumed base byte.
+    pub fn decode(tag: u8, input: &mut &[u8]) -> io::Result<Self> {
+        Ok(match tag {
+            BASE_NONE => Self::None,
+            BASE_ASK => Self::Ask,
+            tag if tag & !(BASE_SELECTED | BASE_REPLACE) == BASE_NAMED => Self::Named {
+                name: *input
+                    .split_off(..32)
+                    .ok_or_else(|| invalid("truncated base name"))?
+                    .as_array()
+                    .unwrap(),
+                replace: tag & BASE_REPLACE != 0,
+                selected: tag & BASE_SELECTED != 0,
+            },
+            _ => return Err(invalid("invalid base tag")),
+        })
+    }
     pub fn replaced(self) -> Option<Name> {
         match self {
             Self::Named {

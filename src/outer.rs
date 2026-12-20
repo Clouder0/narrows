@@ -282,7 +282,7 @@ impl State {
     fn refuse(&mut self, connection: &RelayConnection, local: u64, reason: Refusal) {
         self.refusals[reason as usize] += 1;
         self.total_refusals[reason as usize] += 1;
-        connection.deliver(Frame::full(local));
+        connection.deliver(Frame::control(REFUSED, local, &[]));
     }
     fn remove(&mut self, id: u64, disconnected: bool) -> Option<Route> {
         let r = self.routes.remove(&id)?;
@@ -346,7 +346,7 @@ impl Outer {
             "duplicate relay connection",
         )?;
         s.hello(state.advertised.unwrap_or_default());
-        narrows_log!("relay connected");
+        narrows_log!(Error, "relay connected");
         Ok(())
     }
     pub fn disconnect(&self, s: &Arc<RelayConnection>) {
@@ -383,11 +383,7 @@ impl Outer {
             self.changed.notify_one();
         }
         let stop = CancellationToken::new();
-        if lane == 0 {
-            narrows_log!("WAN lane=0 online");
-        } else {
-            narrows_log!("WAN lane=1 online");
-        }
+        narrows_log!(Error[lane; 2], "WAN lane={lane} online");
         state.lanes[lane] = Some(Lane {
             stop: stop.clone(),
             tx,
@@ -417,11 +413,7 @@ impl Outer {
             .iter()
             .filter_map(|(&id, r)| (r.lane == lane).then_some(id))
             .collect::<Vec<_>>();
-        if lane == 0 {
-            narrows_log!("WAN lane=0 offline streams={}", ids.len());
-        } else {
-            narrows_log!("WAN lane=1 offline streams={}", ids.len());
-        }
+        narrows_log!(Error[lane; 2], "WAN lane={lane} offline streams={}", ids.len());
         for id in ids {
             let r = state.remove(id, false).unwrap();
             r.connection
@@ -502,9 +494,9 @@ impl Outer {
             let l = state.lanes[lane]
                 .as_mut()
                 .ok_or_else(|| invalid("LOAD on offline lane"))?;
-            l.backlog = frame.2.get_u32() as usize;
-            let bytes = frame.2.get_u32();
-            let readers = frame.2.get_u32();
+            l.backlog = frame.2.get_u32_le() as usize;
+            let bytes = frame.2.get_u32_le();
+            let readers = frame.2.get_u32_le();
             if readers == u32::MAX {
                 l.backlog = 0;
             }

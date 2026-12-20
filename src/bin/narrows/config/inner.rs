@@ -12,6 +12,7 @@ struct File {
     pub admin: Option<super::Admin>,
     #[serde(default)]
     pub log: super::Log,
+    memory_bytes: Option<usize>,
     outer: SocketAddr,
     #[serde(default)]
     tunnel: bool,
@@ -23,8 +24,11 @@ struct File {
 }
 
 pub fn parse(text: &str) -> Result<super::Loaded<InnerConfig>, Error> {
-    let file: File =
+    let mut file: File =
         toml::from_str(text).map_err(|_| "invalid inner TOML, see examples/inner.toml")?;
+    if let Some(bytes) = file.memory_bytes {
+        file.worker.memory_bytes = bytes;
+    }
     let tls = match (wan(file.tunnel, file.wan_tls)?, file.server_name) {
         (Some(tls), Some(name)) => Some((tls, name)),
         (None, None) => None,
