@@ -126,9 +126,10 @@ impl Fixture {
         let config = narrows::OuterConfig::new(
             tls,
             None,
-            narrows::OuterLimits {
-                large_share_percent: 1,
-                ..Default::default()
+            {
+                let mut limits = narrows::OuterLimits::default();
+                limits.large_share_percent = 1;
+                limits
             },
             narrows::Compression::for_relay(),
         )

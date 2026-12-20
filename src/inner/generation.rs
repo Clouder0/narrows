@@ -81,6 +81,7 @@ impl InnerConfig {
     }
 }
 /// Execution model for the inner store owner.
+#[non_exhaustive]
 pub enum WorkerMode {
     /// Run the worker on the current runtime without signal-driven handover.
     Embedded,

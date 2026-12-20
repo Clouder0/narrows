@@ -89,10 +89,8 @@ async fn positional_upload_exceeds_relay_budget_and_read_failure_never_commits()
         narrows::InnerConfig::new(wan.local_addr().unwrap(), None, worker, Default::default())
             .unwrap();
     tokio::spawn(serve_inner(config, narrows::WorkerMode::Embedded));
-    let limits = narrows::OuterLimits {
-        rate_bytes_per_second: 125_000_000,
-        ..Default::default()
-    };
+    let mut limits = narrows::OuterLimits::default();
+    limits.rate_bytes_per_second = 125_000_000;
     let config =
         narrows::OuterConfig::new(tls(), None, limits, narrows::Compression::for_relay()).unwrap();
     tokio::spawn(serve_outer(outer, wan, config));
@@ -129,14 +127,14 @@ async fn positional_upload_exceeds_relay_budget_and_read_failure_never_commits()
             fail,
         });
         std::fs::remove_file(&path).unwrap();
-        let attempt = relay::Attempt {
-            tenant: 7,
-            session: None,
-            headers: Default::default(),
-            target: target.into(),
-            path: "/upload".parse().unwrap(),
-            body: spool.clone(),
-        };
+        let attempt = relay::Attempt::new(
+            target.into(),
+            "/upload".parse().unwrap(),
+            Default::default(),
+            7,
+            None,
+            spool.clone(),
+        );
         let reply = client
             .send(attempt, Arc::new(()))
             .within_for(Duration::from_secs(60), "upload from spool")
@@ -209,14 +207,14 @@ async fn sampled_source_rss() {
         });
         let mut headers = http::HeaderMap::new();
         headers.insert("x-bench", key.parse().unwrap());
-        let attempt = relay::Attempt {
-            tenant: 7,
-            session: None,
+        let attempt = relay::Attempt::new(
+            std::env::var("TARGET").unwrap().parse().unwrap(),
+            "/upload".parse().unwrap(),
             headers,
-            target: std::env::var("TARGET").unwrap().parse().unwrap(),
-            path: "/upload".parse().unwrap(),
-            body: spool.clone(),
-        };
+            7,
+            None,
+            spool.clone(),
+        );
         let start = rss_kib();
         let mut peak = start;
         let mut samples = 0;

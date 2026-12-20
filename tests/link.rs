@@ -118,9 +118,10 @@ async fn roundtrip(mtls: bool) {
         let config = narrows::OuterConfig::new(
             tls(),
             mtls.then(&tls),
-            narrows::OuterLimits {
-                large_share_percent: 1,
-                ..Default::default()
+            {
+                let mut limits = narrows::OuterLimits::default();
+                limits.large_share_percent = 1;
+                limits
             },
             narrows::Compression::for_relay(),
         )
@@ -137,14 +138,14 @@ async fn roundtrip(mtls: bool) {
             headers.insert("authorization", "Bearer test".parse().unwrap());
             headers.insert("x-api-key", "synthetic".parse().unwrap());
             headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
-            let attempt = relay::Attempt {
-                tenant,
-                session: Some(3),
+            let attempt = relay::Attempt::new(
+                target.into(),
+                format!("/{path}").parse().unwrap(),
                 headers,
-                target: target.into(),
-                path: format!("/{path}").parse().unwrap(),
-                body: std::sync::Arc::new(vec![data.slice(..1), data.slice(1..)]),
-            };
+                tenant,
+                Some(3),
+                std::sync::Arc::new(vec![data.slice(..1), data.slice(1..)]),
+            );
             client.send(attempt, std::sync::Arc::new(()))
         };
         for id in [12, 13] {

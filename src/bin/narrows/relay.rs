@@ -212,14 +212,14 @@ impl Proxy {
             }
             Err(status) => return log.reject(status),
         };
-        let attempt = Attempt {
-            target: route.target.clone(),
+        let attempt = Attempt::new(
+            route.target.clone(),
             path,
-            headers: parts.headers,
+            parts.headers,
             tenant,
             session,
-            body: Arc::new(chunks),
-        };
+            Arc::new(chunks),
+        );
         let deadline = Instant::now() + relay::DEFAULT_DEADLINE;
         // Link accounting can finish on either side of the HTTP body. Log
         // once both owners have dropped, including on client cancellation.

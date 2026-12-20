@@ -49,12 +49,12 @@ fn main() -> Result<(), Error> {
         ("status", [addr]) => return admin::status(addr),
         ("check", args) => return check::run(args),
         ("inner", [flag, store, ms, memory, addrs @ ..]) if flag == "--worker" => {
-            return worker(narrows::WorkerConfig {
-                store: store.into(),
-                memory_bytes: memory.parse()?,
-                upstream_write_ms: ms.parse()?,
-                allowlist: addrs.iter().map(|s| s.parse()).collect::<Result<_, _>>()?,
-            });
+            let (memory_bytes, upstream_write_ms) = (memory.parse()?, ms.parse()?);
+            let allowlist = addrs.iter().map(|s| s.parse()).collect::<Result<_, _>>()?;
+            let mut config = narrows::WorkerConfig::new(store.into(), allowlist);
+            config.memory_bytes = memory_bytes;
+            config.upstream_write_ms = upstream_write_ms;
+            return worker(config);
         }
         (role @ ("inner" | "outer" | "relay"), [path]) if !path.starts_with('-') => match role {
             "relay" => return relay::run(path),

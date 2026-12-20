@@ -191,6 +191,7 @@ impl Outcomes {
 
 /// What an embedding gateway's heartbeat needs from one relay.
 #[derive(Clone, Debug, serde::Serialize)]
+#[non_exhaustive]
 pub struct Snapshot {
     /// A live connection to the outer.
     pub connected: bool,
@@ -214,6 +215,7 @@ pub struct Snapshot {
 
 /// One `(outcome, reason)` count of [`Snapshot::attempts`].
 #[derive(Clone, Debug, serde::Serialize)]
+#[non_exhaustive]
 pub struct Attempts {
     /// The outcome label.
     pub outcome: &'static str,

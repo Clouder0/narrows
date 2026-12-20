@@ -107,14 +107,14 @@ async fn first_request_under(attack: Attack, mtls: bool) -> Duration {
     async {
         client.ready().await.unwrap();
         loop {
-            let attempt = relay::Attempt {
-                tenant: 7,
-                session: None,
-                headers: Default::default(),
-                target: target.into(),
-                path: "/probe".parse().unwrap(),
-                body: Arc::new(bytes::Bytes::from_static(b"p")),
-            };
+            let attempt = relay::Attempt::new(
+                target.into(),
+                "/probe".parse().unwrap(),
+                Default::default(),
+                7,
+                None,
+                Arc::new(bytes::Bytes::from_static(b"p")),
+            );
             if let Ok(r) = client.send(attempt, Arc::new(())).await
                 && r.status() == 200
             {
@@ -159,10 +159,8 @@ async fn one_tenants_large_uploads_leave_readers_for_another_tenant() {
     let relay_address = relays.local_addr().unwrap();
     // 100 Mbit/s: fast enough that the outer admits more large uploads
     // of one tenant than there are readers (the review's 12.5 MB/s case).
-    let limits = narrows::OuterLimits {
-        rate_bytes_per_second: 12_500_000,
-        ..Default::default()
-    };
+    let mut limits = narrows::OuterLimits::default();
+    limits.rate_bytes_per_second = 12_500_000;
     let config =
         narrows::OuterConfig::new(tls(), None, limits, narrows::Compression::for_relay()).unwrap();
     tokio::spawn(serve_outer(relays, wan, config));
@@ -179,13 +177,15 @@ async fn one_tenants_large_uploads_leave_readers_for_another_tenant() {
         )
         .unwrap(),
     );
-    let attempt = move |tenant: i64, body: bytes::Bytes| relay::Attempt {
-        tenant,
-        session: None,
-        headers: Default::default(),
-        target: target.into(),
-        path: "/x".parse().unwrap(),
-        body: Arc::new(body),
+    let attempt = move |tenant: i64, body: bytes::Bytes| {
+        relay::Attempt::new(
+            target.into(),
+            "/x".parse().unwrap(),
+            Default::default(),
+            tenant,
+            None,
+            Arc::new(body),
+        )
     };
     async {
         client.ready().await.unwrap();
@@ -244,10 +244,8 @@ async fn link(
     let address = wan.local_addr().unwrap();
     let relays = listener().await;
     let relay_address = relays.local_addr().unwrap();
-    let limits = narrows::OuterLimits {
-        rate_bytes_per_second: rate,
-        ..Default::default()
-    };
+    let mut limits = narrows::OuterLimits::default();
+    limits.rate_bytes_per_second = rate;
     let config =
         narrows::OuterConfig::new(tls(), None, limits, narrows::Compression::for_relay()).unwrap();
     tokio::spawn(serve_outer(relays, wan, config));
@@ -270,14 +268,14 @@ async fn link(
         let mut h = blake3::Hasher::new();
         h.update(&tenant.to_le_bytes());
         h.finalize_xof().fill(&mut data);
-        relay::Attempt {
+        relay::Attempt::new(
+            target.into(),
+            "/x".parse().unwrap(),
+            Default::default(),
             tenant,
-            session: None,
-            headers: Default::default(),
-            target: target.into(),
-            path: "/x".parse().unwrap(),
-            body: Arc::new(bytes::Bytes::from(data)),
-        }
+            None,
+            Arc::new(bytes::Bytes::from(data)),
+        )
     };
     async {
         client.ready().await.unwrap();

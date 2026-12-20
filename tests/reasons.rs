@@ -122,14 +122,14 @@ impl Stack {
         path: &str,
         data: Bytes,
     ) -> Result<http::Response<narrows::Body>, relay::Error> {
-        let attempt = relay::Attempt {
-            tenant: 7,
-            session: None,
-            headers: Default::default(),
-            target: target.into(),
-            path: path.parse().unwrap(),
-            body: Arc::new(data),
-        };
+        let attempt = relay::Attempt::new(
+            target.into(),
+            path.parse().unwrap(),
+            Default::default(),
+            7,
+            None,
+            Arc::new(data),
+        );
         self.relay.send(attempt, Arc::new(())).await
     }
 
@@ -233,10 +233,8 @@ fn an_upstream_body_cut_short_ends_the_response_with_a_read_error() {
 #[test]
 fn a_large_upload_beyond_the_deadline_budget_is_refused_at_admission() {
     with_store(|root| async move {
-        let limits = narrows::OuterLimits {
-            large_share_percent: 1,
-            ..Default::default()
-        };
+        let mut limits = narrows::OuterLimits::default();
+        limits.large_share_percent = 1;
         let s = stack(root, limits).await;
         let error = s
             .send(s.target, "/", vec![b'x'; 5_000_000].into())

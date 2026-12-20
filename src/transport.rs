@@ -104,6 +104,8 @@ impl Encoder {
 }
 
 /// Mutual TLS credentials for one hop. Upstream HTTPS uses independent roots.
+/// Build it with [`Tls::new`] or [`Tls::load`].
+#[non_exhaustive]
 pub struct Tls {
     /// Trusted peer certificate authorities.
     pub roots: RootCertStore,
@@ -113,6 +115,15 @@ pub struct Tls {
     pub key: PrivateKeyDer<'static>,
 }
 impl Tls {
+    /// Credentials from already parsed roots, chain and key. Unlike
+    /// [`Tls::load`], this leaves process dumps as they are.
+    pub fn new(
+        roots: RootCertStore,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Self {
+        Self { roots, chain, key }
+    }
     /// Load CA, certificate chain and key from PEM file paths. Disable process dumps.
     pub fn load(ca: &str, cert: &str, key: &str) -> io::Result<Self> {
         rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;

@@ -17,6 +17,7 @@ use tokio::time::Instant;
 /// response and other download frames partition the download. Resends
 /// and bytes sent before FULL are subsets of the upload.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+#[non_exhaustive]
 pub struct Traffic {
     /// Attempts whose last producer has finished.
     pub attempts: u64,

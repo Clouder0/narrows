@@ -2,8 +2,10 @@
 use crate::{RATE, ensure, rate::MIN_RATE};
 use std::io;
 /// Policy shared by both WAN lanes. Validated by [`crate::OuterConfig::new`].
+/// Start from [`OuterLimits::default`] and set fields; later releases may add some.
 #[derive(Clone, Copy, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct OuterLimits {
     /// Total memory budget in bytes: a fixed 256 MiB for connections that have
     /// not authenticated yet, the rest for transfers shared by all relay and

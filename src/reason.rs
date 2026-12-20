@@ -52,8 +52,11 @@ pub(crate) enum Hop {
 macro_rules! registry {
     ($($variant:ident = $code:literal, $name:literal, $outcome:ident;)*) => {
         /// Why an attempt or upload failed, named at the site that decided it.
+        /// Later releases add reasons: classify an unknown one by
+        /// [`Reason::outcome`].
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u8)]
+        #[non_exhaustive]
         pub enum Reason {
             $(
                 #[doc = $name]

@@ -15,9 +15,11 @@ use tokio::{
     sync::mpsc,
     time::Instant,
 };
-/// Settings inherited by each inner worker generation.
+/// Settings inherited by each inner worker generation. Build it with
+/// [`WorkerConfig::new`] and set fields; later releases may add some.
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct WorkerConfig {
     /// Transfer and store work budget for the bridge and active worker.
     /// Restart to change it. A role file sets it with top-level `memory_bytes`.

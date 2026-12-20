@@ -106,14 +106,14 @@ async fn relay(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
         let before = counts(relay.snapshot());
         let sent = Instant::now();
         last_sent = sent;
-        let attempt = relay::Attempt {
-            target: target.into(),
-            path: "/v1/chat/completions".parse()?,
+        let attempt = relay::Attempt::new(
+            target.into(),
+            "/v1/chat/completions".parse()?,
             headers,
             tenant,
-            session: Some(1),
-            body: Arc::new(body.clone()),
-        };
+            Some(1),
+            Arc::new(body.clone()),
+        );
         let outcome = match relay.send(attempt, Arc::new(())).await {
             Ok(response) => {
                 let status = response.status();

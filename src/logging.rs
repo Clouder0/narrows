@@ -5,6 +5,7 @@ use tokio::time::Instant;
 /// Diagnostic verbosity. Lifecycle and store events are unconditional.
 #[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Level {
     /// Only required events.
     Error,

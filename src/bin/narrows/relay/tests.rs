@@ -12,11 +12,11 @@ fn proxy() -> Proxy {
     config.hints = None;
     config.memory_bytes = 64 << 20;
     let tls = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let connector = narrows::Tls {
-        roots: rustls::RootCertStore::empty(),
-        chain: vec![tls.cert.der().clone()],
-        key: rustls::pki_types::PrivatePkcs8KeyDer::from(tls.signing_key.serialize_der()).into(),
-    }
+    let connector = narrows::Tls::new(
+        rustls::RootCertStore::empty(),
+        vec![tls.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(tls.signing_key.serialize_der()).into(),
+    )
     .client()
     .unwrap();
     Proxy::start(config, connector).unwrap()

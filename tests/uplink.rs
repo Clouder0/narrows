@@ -31,10 +31,11 @@ async fn one_tenant_with_many_large_uploads_does_not_stall() {
     let config = narrows::OuterConfig::new(
         tls(),
         None,
-        narrows::OuterLimits {
-            rate_bytes_per_second: 20_000_000,
-            max_wait_ms: 1000,
-            ..Default::default()
+        {
+            let mut limits = narrows::OuterLimits::default();
+            limits.rate_bytes_per_second = 20_000_000;
+            limits.max_wait_ms = 1000;
+            limits
         },
         narrows::Compression::for_relay(),
     )
@@ -43,13 +44,15 @@ async fn one_tenant_with_many_large_uploads_does_not_stall() {
     let client =
         relay::Relay::start(addr.to_string(), "localhost".into(), tls(), None, None).unwrap();
     client.ready().within("client.ready()").await.unwrap();
-    let attempt = |data: Bytes| relay::Attempt {
-        tenant: 7,
-        session: None,
-        headers: http::HeaderMap::new(),
-        target: target.into(),
-        path: "/upload".parse().unwrap(),
-        body: std::sync::Arc::new(data),
+    let attempt = |data: Bytes| {
+        relay::Attempt::new(
+            target.into(),
+            "/upload".parse().unwrap(),
+            http::HeaderMap::new(),
+            7,
+            None,
+            std::sync::Arc::new(data),
+        )
     };
     // The relay is ready before the inner volume reaches it.
     async {

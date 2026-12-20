@@ -81,14 +81,14 @@ async fn check_reports_turns_hits_mismatch_and_silence() {
     .unwrap();
     async {
         loop {
-            let attempt = narrows::relay::Attempt {
-                target: digest.into(),
-                path: "/".parse().unwrap(),
-                headers: Default::default(),
-                tenant: 1,
-                session: None,
-                body: std::sync::Arc::new(bytes::Bytes::from("probe")),
-            };
+            let attempt = narrows::relay::Attempt::new(
+                digest.into(),
+                "/".parse().unwrap(),
+                Default::default(),
+                1,
+                None,
+                std::sync::Arc::new(bytes::Bytes::from("probe")),
+            );
             if probe.send(attempt, std::sync::Arc::new(())).await.is_ok() {
                 break;
             }

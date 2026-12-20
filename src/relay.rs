@@ -154,6 +154,23 @@ impl<T> Because<T> for Result<T, Full> {
 }
 
 /// A single upstream request after routing and header rewriting.
+///
+/// Build it with [`Attempt::new`]; later releases may add fields, so a
+/// struct literal does not compile outside narrows:
+///
+/// ```compile_fail,E0639
+/// # use std::sync::Arc;
+/// # use narrows::relay::{Attempt, target};
+/// let attempt = Attempt {
+///     target: target("http://127.0.0.1:8080").unwrap().target,
+///     path: "/".parse().unwrap(),
+///     headers: Default::default(),
+///     tenant: 1,
+///     session: None,
+///     body: Arc::new(bytes::Bytes::new()),
+/// };
+/// ```
+#[non_exhaustive]
 pub struct Attempt {
     /// Upstream scheme and authority, interpreted by the inner.
     pub target: Target,
@@ -167,6 +184,42 @@ pub struct Attempt {
     pub session: Option<u64>,
     /// Final request body. The relay retains this handle through possible resends.
     pub body: Arc<dyn Source>,
+}
+
+impl Attempt {
+    /// Build an attempt from every field. Fields added later get defaults
+    /// that keep this constructor's behaviour.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use narrows::relay::{Attempt, target};
+    /// let attempt = Attempt::new(
+    ///     target("http://127.0.0.1:8080").unwrap().target,
+    ///     "/".parse().unwrap(),
+    ///     Default::default(),
+    ///     1,
+    ///     None,
+    ///     Arc::new(bytes::Bytes::new()),
+    /// );
+    /// assert_eq!(attempt.tenant, 1);
+    /// ```
+    pub fn new(
+        target: Target,
+        path: http::uri::PathAndQuery,
+        headers: HeaderMap,
+        tenant: i64,
+        session: Option<u64>,
+        body: Arc<dyn Source>,
+    ) -> Self {
+        Self {
+            target,
+            path,
+            headers,
+            tenant,
+            session,
+            body,
+        }
+    }
 }
 
 type Reply = Result<http::Response<Body>, Error>;

@@ -12,6 +12,7 @@ use std::{collections::HashMap, sync::Mutex};
 /// The requested bytes do not fit the current ceiling. The site that
 /// takes the charge names the pool's reason (crate::reason).
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Full {
     /// The charge alone exceeds the pool's whole limit, so waiting cannot help.
     pub oversize: bool,
