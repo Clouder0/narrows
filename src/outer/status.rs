@@ -41,16 +41,8 @@ impl Outer {
             self.memory.connections,
         );
         r.budget("opens", self.opens.used(), self.memory.opens);
-        r.budget(
-            "parsers",
-            self.memory.parsers - self.parsers.available_permits(),
-            self.memory.parsers,
-        );
-        r.budget(
-            "packed",
-            self.memory.packed - self.packed.available_permits(),
-            self.memory.packed,
-        );
+        r.budget("parsers", self.parsers.used(), self.memory.parsers);
+        r.budget("packed", self.packed.used(), self.memory.packed);
         r.gauge("relays", peers);
         r.gauge("streams", active);
         r.series(

@@ -45,33 +45,3 @@ impl OuterLimits {
         )
     }
 }
-
-// Twenty-one shares for relay traffic. Three remain for WAN decoders
-// (including reconnects) and slack. Even the smallest budget admits two
-// full WAN histories and a maximum BASE packing batch.
-#[derive(Clone, Copy)]
-pub(super) struct Memory {
-    pub connections: usize,
-    pub parsers: usize,
-    pub opens: usize,
-    pub packed: usize,
-    pub queue: usize,
-    pub control: usize,
-    pub wan: usize,
-}
-
-impl Memory {
-    pub fn new(bytes: usize) -> Self {
-        let unit = bytes / 24;
-        let decoder = crate::transport::DECODER_BYTES;
-        Self {
-            connections: 14 * unit,
-            parsers: 2 * unit,
-            opens: unit,
-            packed: 2 * unit,
-            queue: 2 * unit,
-            control: unit / 8,
-            wan: (2 * unit).clamp(2 * decoder, 4 * decoder),
-        }
-    }
-}

@@ -94,7 +94,7 @@ async fn connect(
     let ping = driver
         .ping_pong()
         .ok_or_else(|| invalid("WAN h2 server ping unavailable"))?;
-    let (data_tx, control_tx, queues) = bridge::wan_queues();
+    let (data_tx, control_tx, queues) = bridge::wan_queues(config.memory);
     let mut body = downstream(queues, config.compression, Some(inner.volume)).into_data_stream();
     let receive = async {
         timeout(DEAD, hello(&mut input, OUTER, false)).await??;

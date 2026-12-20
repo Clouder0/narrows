@@ -4,7 +4,10 @@ use super::Stats;
 use crate::{upload::Block, wire::*};
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering::Relaxed},
+    atomic::{
+        AtomicU64,
+        Ordering::{AcqRel, Acquire, Relaxed},
+    },
 };
 
 /// Cumulative bytes on the relay hop, before shared downlink zstd.
@@ -39,10 +42,70 @@ pub struct Traffic {
     pub before_full_bytes: u64,
 }
 
-/// One contribution per attempt, after its last upload/control producer.
-pub trait Uplink: Send + Sync {
-    /// Record the final relay-hop uplink byte count.
-    fn add(&self, bytes: u64);
+// One attempt has at most an ASK, a planned upload and one literal
+// resend. The high bit is outside even their combined wire bounds.
+const STOPPED: u64 = 1 << 63;
+
+/// Live uplink bytes for one attempt, including base queries, resends and CANCEL.
+/// Keep the counter in the caller's settlement record. Sum attempts only
+/// after rounding any per-attempt transport overhead.
+#[derive(Default)]
+pub struct UplinkCounter {
+    state: AtomicU64,
+    stopped: tokio_util::sync::CancellationToken,
+}
+
+impl UplinkCounter {
+    /// Bytes handed to h2 so far. After stop this is the final value.
+    pub fn bytes(&self) -> u64 {
+        self.state.load(Acquire) & !STOPPED
+    }
+
+    /// Forcibly end this attempt's uplink and return the final byte count.
+    /// Synchronous and idempotent even if a producer is stuck behind h2
+    /// flow control. Ordinary caller cancellation still permits a bounded tail.
+    pub fn stop(&self) -> u64 {
+        let previous = self.state.fetch_or(STOPPED, AcqRel);
+        self.stopped.cancel();
+        previous & !STOPPED
+    }
+
+    // The handoff and stop contend on the same word. Only a successful
+    // update authorizes a yield. No await separates the two.
+    fn publish(&self, bytes: usize) -> bool {
+        self.state
+            .try_update(AcqRel, Acquire, |n| {
+                (n & STOPPED == 0).then(|| n + bytes as u64)
+            })
+            .is_ok()
+    }
+}
+
+/// Single-use producer passed to [super::Relay::send_until].
+pub struct Uplink {
+    counter: Arc<UplinkCounter>,
+    _owner: Arc<dyn Send + Sync>,
+}
+
+impl Uplink {
+    /// Start a fresh attempt. The producer keeps the caller's settlement
+    /// owner alive until normal completion, including any queued CANCEL.
+    /// The counter itself does not retain the owner.
+    pub fn new(owner: Arc<dyn Send + Sync>) -> (Self, Arc<UplinkCounter>) {
+        let counter = Arc::<UplinkCounter>::default();
+        (
+            Self {
+                counter: counter.clone(),
+                _owner: owner,
+            },
+            counter,
+        )
+    }
+}
+
+pub(super) enum Reporting {
+    Live(Uplink),
+    Finish(OnFinish),
 }
 
 impl Traffic {
@@ -92,14 +155,14 @@ counters!(
 /// Called once when the last metered producer releases the attempt.
 pub type OnFinish = Box<dyn FnOnce(Traffic) + Send + Sync>;
 
-// The h2 body and the cancellation channel can outlive drive(). Publish
-// once, after the last producer has yielded or dropped its pending bytes.
+// The h2 body and the cancellation channel can outlive drive(). The
+// standalone access log and aggregate stats still close at last drop.
 pub(super) struct Meter {
     pub size: usize,
     pub limits: super::Limits,
     outcomes: Arc<super::status::Outcomes>,
     totals: Arc<Counters>,
-    on_finish: Option<OnFinish>,
+    reporting: Option<Reporting>,
     attempt: Counters,
 }
 
@@ -107,17 +170,31 @@ impl Meter {
     pub fn new(
         stats: &Stats,
         size: usize,
-        on_finish: Option<OnFinish>,
+        reporting: Option<Reporting>,
         limits: super::Limits,
     ) -> Arc<Self> {
         Arc::new(Self {
             size,
             limits,
             outcomes: stats.outcomes.clone(),
-            on_finish,
+            reporting,
             totals: stats.traffic.clone(),
             attempt: Counters::default(),
         })
+    }
+
+    pub fn counter(&self) -> Option<&UplinkCounter> {
+        match &self.reporting {
+            Some(Reporting::Live(upload)) => Some(&upload.counter),
+            _ => None,
+        }
+    }
+
+    pub async fn stopped(&self) {
+        match self.counter() {
+            Some(counter) => counter.stopped.cancelled().await,
+            None => std::future::pending().await,
+        }
     }
 
     pub fn download(&self, tag: u8, n: usize) {
@@ -144,7 +221,7 @@ impl Drop for Meter {
         self.outcomes.uplink.observe(t.uplink_bytes());
         t.attempts = 1;
         t.request_bytes = self.size as u64;
-        if let Some(report) = self.on_finish.take() {
+        if let Some(Reporting::Finish(report)) = self.reporting.take() {
             report(t);
         }
         self.totals.add(&t);
@@ -158,7 +235,28 @@ pub(super) struct StreamMeter {
 }
 
 impl StreamMeter {
-    pub fn control(&self, n: usize, ask: bool) {
+    // A combined OPEN + BODY is one h2 yield, as is a borrowed raw
+    // payload without its header. Never authorize parts of a yield.
+    #[must_use]
+    pub fn emit(&self, control: usize, ask: bool, block: Option<&Block>) -> bool {
+        let bytes = control + block.map_or(0, |b| b.bytes.len());
+        if self
+            .meter
+            .counter()
+            .is_some_and(|counter| !counter.publish(bytes))
+        {
+            return false;
+        }
+        if control != 0 {
+            self.control(control, ask);
+        }
+        if let Some(block) = block {
+            self.block(block);
+        }
+        true
+    }
+
+    fn control(&self, n: usize, ask: bool) {
         let t = &self.meter.attempt;
         if ask {
             t.ask_bytes.fetch_add(n as u64, Relaxed);
@@ -170,7 +268,7 @@ impl StreamMeter {
         }
     }
 
-    pub fn block(&self, b: &Block) {
+    fn block(&self, b: &Block) {
         let t = &self.meter.attempt;
         t.raw_lit_bytes.fetch_add(u64::from(b.raw), Relaxed);
         t.copy_bytes.fetch_add(u64::from(b.copy), Relaxed);

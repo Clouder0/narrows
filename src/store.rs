@@ -7,6 +7,7 @@ mod log;
 mod reader;
 mod reclaim;
 
+use crate::budget::{Charge, InnerMemory, Pool};
 use crate::{
     RETENTION_SECS, Volume,
     dedup::{Base, MAX_BODY, MAX_PARTS, Name, Points, point_count, write_parts},
@@ -25,7 +26,6 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-use tokio::sync::Semaphore;
 
 // Each log head and relocation bucket can span one rotation interval.
 const ROTATION_SECS: u64 = 300;
@@ -43,15 +43,6 @@ pub(crate) struct Usage {
     pub segments: usize,
 }
 
-// Separate from upload and reply queues. A reader can finish without
-// acquiring any of the queue credit held by other requests. Leave space
-// above 32 reconstruction arenas for HTTP batches and retained windows.
-// The sequence mutex owns the maintenance share exclusively. Requests
-// must never borrow it: an expired segment needs a durable successor
-// even if every reader is occupied and old responses are still draining.
-const CHECKPOINT_BYTES: usize = 4 << 20;
-pub(crate) const WORK_BYTES: usize = (324 << 20) - CHECKPOINT_BYTES;
-
 pub struct Store {
     pub published: AtomicU64,
     pub publish_errors: AtomicU64,
@@ -60,18 +51,18 @@ pub struct Store {
     pub volume: Volume,
     log: Mutex<Log>,
     sequence: Mutex<u64>,
-    replies: Arc<Semaphore>,
-    work: Arc<Semaphore>,
+    pub(crate) memory: InnerMemory,
+    replies: Pool,
+    work: Pool,
     #[cfg(test)]
     _scratch: Option<Temp>,
+    #[cfg(test)]
+    cut: Option<tests::Cut>,
 }
 
 impl Store {
-    pub(crate) fn reserve(&self, bytes: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.work
-            .clone()
-            .try_acquire_many_owned(bytes.try_into().ok()?)
-            .ok()
+    pub(crate) fn reserve(&self, bytes: usize) -> Option<Charge> {
+        self.work.take(self.memory.work, bytes).ok()
     }
 
     pub fn usage(&self) -> Option<Usage> {
@@ -90,7 +81,7 @@ impl Store {
 
     #[cfg(test)]
     pub fn open(root: &Path) -> io::Result<Self> {
-        let store = Self::discover(root)?;
+        let store = Self::discover(root, InnerMemory::default())?;
         store.recover()?;
         Ok(store)
     }
@@ -105,12 +96,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn discover(root: &Path) -> io::Result<Self> {
+    pub fn discover(root: &Path, memory: InnerMemory) -> io::Result<Self> {
         let (volume, log) = Log::discover(root)?;
-        Ok(Self::from_log(volume, log))
+        Ok(Self::from_log(volume, log, memory))
     }
 
-    fn from_log(volume: Volume, log: Log) -> Self {
+    fn from_log(volume: Volume, log: Log, memory: InnerMemory) -> Self {
         Self {
             volume,
             published: Default::default(),
@@ -119,10 +110,13 @@ impl Store {
             checkpoint_errors: Default::default(),
             log: Mutex::new(log),
             sequence: Mutex::new(0),
-            work: Arc::new(Semaphore::new(WORK_BYTES)),
-            replies: Arc::new(Semaphore::new(16 << 20)),
+            memory,
+            work: Pool::default(),
+            replies: Pool::default(),
             #[cfg(test)]
             _scratch: None,
+            #[cfg(test)]
+            cut: None,
         }
     }
 
@@ -136,6 +130,10 @@ impl Store {
                 return log;
             }
             drop(log);
+            #[cfg(test)]
+            if let Some(cut) = &self.cut {
+                cut.waiting();
+            }
             drop(self.sequence.lock().unwrap());
         }
     }
@@ -180,8 +178,7 @@ impl Store {
         };
         let mut charge = self
             .replies
-            .clone()
-            .try_acquire_many_owned((32 + MAX_PARTS * 12) as u32)
+            .take(self.memory.replies, 32 + MAX_PARTS * 12)
             .ok()?;
         let Ok(Some(v)) = self.access(key) else {
             return Some(Bytes::new());
@@ -192,8 +189,8 @@ impl Store {
         let mut data = Vec::with_capacity(32 + parts.len() * 12);
         data.extend_from_slice(&key.1);
         write_parts(&parts, &mut data);
-        let used = charge.split(data.len()).unwrap();
-        Some(crate::held_bytes(data, used))
+        charge.shrink(data.len());
+        Some(crate::held_bytes(data, charge))
     }
 
     pub fn begin(&self, open: &Open) -> io::Result<Option<Write<'_>>> {

@@ -533,7 +533,7 @@ async fn plain_http_reports_connection_and_local_budget() {
     let (tx, rx) = mpsc::channel(1);
     let (out, _data) = mpsc::channel(8);
     let (connected, ready) = oneshot::channel();
-    let budget = Arc::new(Semaphore::new(DOWN_BYTES));
+    let budget = WaitingPool::new(crate::budget::InnerMemory::default().down);
     let inner = Inner::new(vec![]);
     let upstream = send_upstream(open, 1, rx, &out, &budget, inner.upstream, connected);
     let upload = async move {
@@ -593,7 +593,7 @@ async fn json_and_http_errors_are_literal_even_with_template_fields() {
         };
         let (_, rx) = mpsc::channel(1);
         let (out, mut frames) = mpsc::channel(8);
-        let budget = Arc::new(Semaphore::new(DOWN_BYTES));
+        let budget = WaitingPool::new(crate::budget::InnerMemory::default().down);
         let (result, ()) = tokio::join!(http1(socket, open, 1, rx, &out, &budget), respond);
         result.unwrap();
         assert_eq!(frames.try_recv().unwrap().0, HEADERS);

@@ -212,7 +212,7 @@ fn snapshot_rejects_future_entries_and_expires_at_one_hour() {
     let mut hints = Hints::default();
     hints.stored(1, hash, points.clone(), parts.clone(), None, || 100);
     let cache = Mutex::new(hints);
-    let pool = crate::relay::Pool::default();
+    let pool = crate::budget::Pool::default();
     let needed = cache.lock().unwrap().charged + (4 << 20);
     assert!(Hints::snapshot(&cache, &path, || 3699, &pool, needed - 1).is_err());
     assert!(!path.exists());

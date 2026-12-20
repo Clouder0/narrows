@@ -28,7 +28,7 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let new_inner = || Inner::for_vectors(listener.local_addr().unwrap(), Store::for_vectors());
     let (mut inner, mut budget) = new_inner();
-    let (tx, priority, queues) = crate::inner::bridge::wan_queues();
+    let (tx, priority, queues) = crate::inner::bridge::wan_queues(inner.store.memory);
     let mut frames = Frames::default();
     frames.push(input);
     let hello = frames.next().unwrap().unwrap();
@@ -46,7 +46,9 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
         let (output, mut replies) = mpsc::channel(32);
         let mut worker = Receiver::new(inner.clone(), output.clone(), output);
         let _held = if id == 9 {
-            let held = budget.try_acquire_many((32 << 20) - 1).unwrap();
+            let held = budget
+                .take(inner.store.memory.uploads, (32 << 20) - 1)
+                .unwrap();
             tokio::time::pause();
             let (report, mut sample) = mpsc::channel(1);
             let load = tokio::select! {

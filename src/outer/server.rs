@@ -150,7 +150,7 @@ async fn request(
     down: Arc<std::sync::Mutex<Option<Downstream>>>,
     req: Request<Incoming>,
     config: Compression,
-    guard: Arc<crate::relay::Charge>,
+    guard: Arc<crate::budget::Charge>,
 ) -> io::Result<Response<Body>> {
     ensure(req.method() == http::Method::POST, "expected relay POST")?;
     match req.uri().path() {

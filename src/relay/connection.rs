@@ -30,6 +30,17 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
+pub(super) fn control_body(mut rx: mpsc::Receiver<(Bytes, StreamMeter)>) -> Body {
+    stream_body(async_stream::try_stream! {
+        yield Frame::control(HELLO,0,RELAY).bytes();
+        while let Some((bytes,meter))=rx.recv().await{
+            let allowed=meter.emit(bytes.len(),false,None);
+            drop(meter);
+            if allowed {yield bytes}
+        }
+    })
+}
+
 impl Connection {
     pub(super) fn next_id(&self) -> u64 {
         self.next.fetch_add(1, Relaxed)
@@ -160,15 +171,8 @@ impl Shared {
                 .await
                 .map_err(|_| invalid("outer h2 handshake failed"))?;
             let driver = scopeguard::guard(tokio::spawn(driver), |d| d.abort());
-            let (control, mut rx) = mpsc::channel::<(Bytes, StreamMeter)>(MAX_IN_FLIGHT);
-            let body = stream_body(async_stream::try_stream! {
-                yield Frame::control(HELLO,0,RELAY).bytes();
-                while let Some((bytes,meter))=rx.recv().await{
-                    meter.control(bytes.len(),false);
-                    drop(meter);
-                    yield bytes
-                }
-            });
+            let (control, rx) = mpsc::channel::<(Bytes, StreamMeter)>(MAX_IN_FLIGHT);
+            let body = control_body(rx);
             let request = Request::post(format!("https://{addr}{PATH}"))
                 .body(body)
                 .map_err(|_| invalid("invalid relay control request"))?;

@@ -25,7 +25,9 @@ fn examples_and_limits() {
     assert!(outer::parse(&example.replace("cancel_ms", "cancel_seconds")).is_err());
 
     inner::parse(INNER).unwrap();
+    inner::parse(&INNER.replace("memory_bytes = 557842432", "")).unwrap();
     for (key, invalid) in [
+        ("557842432", "38797311"),
         ("1000", "0"),
         ("level = 3", "level = 6"),
         ("window_log = 20", "window_log = 24"),

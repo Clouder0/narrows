@@ -169,7 +169,7 @@ async fn exercise() {
     relay.ready(false).await;
     outer.ready(false).await;
     let inner_file = format!(
-        "outer='{}'\ntunnel=true\n{ADMIN}[worker]\nstore='store'\nallowlist=['{a}','{b}']\n",
+        "outer='{}'\ntunnel=true\n{ADMIN}[worker]\nmemory_bytes=281018368\nstore='store'\nallowlist=['{a}','{b}']\n",
         outer.ports[1]
     );
     let inner = Node::start(root, "inner", &inner_file);
@@ -241,6 +241,19 @@ async fn exercise() {
         outer.reload(&rejected, "error").await["rate_bytes_per_second"]["limit"],
         5000000
     );
+    // At 268 MiB each scalable pool has half its default capacity.
+    let snapshot = inner
+        .reload(&inner_file.replace("281018368", "557842432"), "error")
+        .await;
+    assert!(
+        snapshot["last_reload"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("worker.memory_bytes")
+    );
+    for (key, mib) in [("uploads", 16), ("downlink_queue", 32), ("ipc", 16)] {
+        assert_eq!(snapshot["budgets"][key]["limit_bytes"], mib << 20, "{key}");
+    }
     let denied = inner_file.replace(&b.to_string(), "127.0.0.1:1");
     inner.reload(&denied, "success").await;
     assert_eq!(http(addr, "/", Some("abc")).await.0, 503);

@@ -303,8 +303,8 @@ pub(crate) fn downstream(rx: Downstream, config: Compression, volume: Option<Vol
 }
 
 pub(crate) struct RelayOutput {
-    pub connection: Arc<crate::relay::Charge>,
-    pub packed: Arc<tokio::sync::Semaphore>,
+    pub connection: Arc<crate::budget::Charge>,
+    pub packed: crate::budget::WaitingPool,
 }
 
 pub(crate) fn send_batches(
@@ -330,7 +330,7 @@ pub(crate) fn send_batches(
             let charge = if let Some(link) = &relay {
                 let bytes = batch.iter().map(Frame::len).sum::<usize>();
                 let space = 128*1024 + 8*bytes + batch.len()*size_of::<Frame>();
-                Some(link.packed.clone().acquire_many_owned(space as u32).await.unwrap())
+                Some(link.packed.wait(space).await)
             } else {None};
             pack.write(&mut batch,&mut buf)?;
             batch.clear();

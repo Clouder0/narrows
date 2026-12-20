@@ -124,13 +124,22 @@ impl Proxy {
     fn window(&self) -> Result<Charge, relay::Error> {
         self.inbound
             .windows
-            .take(self.config.memory_bytes / 4, SOCKET)
+            .take(self.relay.inbound_limit(), SOCKET)
+            .map_err(Into::into)
     }
     fn report(&self) -> Report {
         let mut r = self.relay.report();
         let memory = self.config.memory_bytes;
-        r.budget("bodies", self.inbound.bodies.used(), memory / 4);
-        r.budget("h2_windows", self.inbound.windows.used(), memory / 4);
+        r.budget(
+            "bodies",
+            self.inbound.bodies.used(),
+            self.relay.inbound_limit(),
+        );
+        r.budget(
+            "h2_windows",
+            self.inbound.windows.used(),
+            self.relay.inbound_limit(),
+        );
         r.gauge("memory_limit_bytes", memory);
         r.counter(
             "body_idle_timeouts_total",
@@ -249,7 +258,7 @@ impl Proxy {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         let max = size.upper().unwrap_or(limit).min(limit) as usize;
-        let ceiling = self.config.memory_bytes / 4;
+        let ceiling = self.relay.inbound_limit();
         let mut charge = self.inbound.bodies.take(ceiling, 0).unwrap();
         let idle = Duration::from_secs(self.config.body_idle_timeout_seconds.get().into());
         let mut deadline = Instant::now() + idle;

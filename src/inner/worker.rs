@@ -1,6 +1,7 @@
 //! Own the volume lock, dispatch uploads and maintain the store. The parent owns WAN sockets.
 use super::{Inner, Receiver, status::Sample};
 use crate::{
+    budget::InnerMemory,
     ensure, invalid,
     queue::MAX_IN_FLIGHT,
     store::Store,
@@ -20,6 +21,9 @@ pub(super) const IPC_VERSION: u8 = 2;
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerConfig {
+    /// Transfer and store work budget for the bridge and active worker.
+    #[serde(default = "default_memory")]
+    pub memory_bytes: usize,
     /// Existing private directory on the dedicated store volume.
     pub store: PathBuf,
     /// Exact upstream sockets. An empty list allows all targets, including DNS names.
@@ -28,6 +32,9 @@ pub struct WorkerConfig {
     /// Writer stall limit for HTTPS or public peers, in milliseconds.
     #[serde(default = "write_timeout")]
     pub upstream_write_ms: std::num::NonZeroU32,
+}
+fn default_memory() -> usize {
+    InnerMemory::DEFAULT
 }
 pub(super) fn write_timeout() -> std::num::NonZeroU32 {
     std::num::NonZeroU32::new(1000).unwrap()
@@ -47,6 +54,7 @@ impl WorkerConfig {
     pub fn new(store: PathBuf, allowlist: Vec<SocketAddr>) -> Self {
         Self {
             store,
+            memory_bytes: default_memory(),
             allowlist,
             upstream_write_ms: write_timeout(),
         }
@@ -55,10 +63,11 @@ impl WorkerConfig {
 /// Run the private worker entry point with a connected Unix socket on stdin.
 /// The parent controls volume acquisition and draining over that socket.
 pub async fn inner_worker(config: WorkerConfig) -> io::Result<()> {
+    let memory = InnerMemory::new(config.memory_bytes)?;
     let fd = rustix::io::dup(std::io::stdin())?;
     let socket = std::os::unix::net::UnixStream::from(fd);
     socket.set_nonblocking(true)?;
-    worker(UnixStream::from_std(socket)?, config).await
+    worker(UnixStream::from_std(socket)?, config, memory).await
 }
 
 async fn dispatch(
@@ -106,7 +115,11 @@ async fn dispatch(
     }
 }
 
-pub(super) async fn worker(mut socket: UnixStream, config: WorkerConfig) -> io::Result<()> {
+pub(super) async fn worker(
+    mut socket: UnixStream,
+    config: WorkerConfig,
+    memory: InnerMemory,
+) -> io::Result<()> {
     socket.write_u8(IPC_VERSION).await?;
     match socket.read_u8().await? {
         0 => return Ok(()), // handover aborted, previous worker kept the lock
@@ -114,7 +127,7 @@ pub(super) async fn worker(mut socket: UnixStream, config: WorkerConfig) -> io::
         _ => return Err(invalid("invalid worker acquisition command")),
     }
     let store = tokio::task::spawn_blocking(move || {
-        Store::discover(&config.store).inspect_err(|_| narrows_log!("store open failed"))
+        Store::discover(&config.store, memory).inspect_err(|_| narrows_log!("store open failed"))
     })
     .await??;
     socket.write_all(&store.volume).await?;

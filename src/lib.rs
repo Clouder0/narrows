@@ -3,6 +3,8 @@
 #![warn(missing_docs)]
 #[macro_use]
 pub mod logging;
+mod budget;
+use budget::held_bytes;
 mod dedup;
 mod deltas;
 mod headers;
@@ -60,26 +62,6 @@ fn invalid(context: &'static str) -> io::Error {
 }
 fn ensure(ok: bool, context: &'static str) -> io::Result<()> {
     if ok { Ok(()) } else { Err(invalid(context)) }
-}
-
-// Keep the charge until the last clone or slice releases the backing data.
-// The caller decides what to charge and when to take the permit.
-fn held_bytes<D: AsRef<[u8]> + Send + 'static, G: Send + 'static>(data: D, guard: G) -> Bytes {
-    struct Held<D, G> {
-        data: D,
-        _guard: G,
-    }
-
-    impl<D: AsRef<[u8]>, G> AsRef<[u8]> for Held<D, G> {
-        fn as_ref(&self) -> &[u8] {
-            self.data.as_ref()
-        }
-    }
-
-    Bytes::from_owner(Held {
-        data,
-        _guard: guard,
-    })
 }
 
 /// Streaming relay response. Dropping the body cancels an unfinished attempt.

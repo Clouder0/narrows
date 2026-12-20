@@ -15,14 +15,14 @@ pub(super) struct Sample {
     pub counts: [u64; 4],
 }
 impl Sample {
-    pub fn capture(inner: &Inner, queue: &Semaphore) -> Self {
+    pub fn capture(inner: &Inner, queue: &WaitingPool) -> Self {
         let store = &inner.store;
         Self {
             store: store.usage(),
-            uploads: (32 << 20) - inner.uploads.available_permits(),
+            uploads: inner.uploads.used(),
             readers: 32 - inner.readers.available_permits(),
             streams: MAX_IN_FLIGHT - inner.streams.available_permits(),
-            queued: DOWN_BYTES - queue.available_permits(),
+            queued: queue.used(),
             counts: [
                 &store.published,
                 &store.publish_errors,
@@ -83,7 +83,13 @@ pub(super) struct Live {
 }
 
 impl Live {
-    pub fn report(&self, c: &Counters, generation: u64, draining: bool) -> Report {
+    pub fn report(
+        &self,
+        c: &Counters,
+        generation: u64,
+        draining: bool,
+        memory: crate::budget::InnerMemory,
+    ) -> Report {
         let online = self.lanes.iter().any(|&v| v);
         let mut r = Report::new("inner", self.worker && online);
         let sample = self.sample;
@@ -96,13 +102,13 @@ impl Live {
         r.status["streams"] =
             json!({"active":self.streams,"limit":MAX_IN_FLIGHT,"worker":sample.streams});
         r.budget("store", usage.allocated, usage.capacity);
-        r.budget("uploads", sample.uploads, 32 << 20);
-        r.budget("downlink_queue", sample.queued, DOWN_BYTES);
-        r.budget("ipc", self.ipc, 32 << 20);
+        r.budget("uploads", sample.uploads, memory.uploads);
+        r.budget("downlink_queue", sample.queued, memory.down);
+        r.budget("ipc", self.ipc, memory.ipc);
         r.budget(
             "lane_queues",
             self.queued.iter().sum(),
-            self.lanes.iter().filter(|&&v| v).count() * bridge::LANE_BYTES,
+            self.lanes.iter().filter(|&&v| v).count() * memory.lane,
         );
         r.gauge("store_entries", usage.entries);
         r.gauge("store_segments", usage.segments);

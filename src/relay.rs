@@ -28,14 +28,13 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
-mod budget;
-use budget::Limits;
-pub use budget::{Budget, Charge, Pool};
+use crate::budget::RelayLimits as Limits;
+pub use crate::budget::{Budget, Charge, Full, Pool};
 mod status;
 mod traffic;
 pub use crate::dedup::MAX_BODY;
-use traffic::{Meter, StreamMeter};
-pub use traffic::{OnFinish, Traffic, Uplink};
+use traffic::{Meter, Reporting, StreamMeter};
+pub use traffic::{OnFinish, Traffic, Uplink, UplinkCounter};
 
 pub use crate::target::{Destination, Target, target};
 
@@ -49,6 +48,11 @@ pub enum Error {
     Full,
     /// The relay could not deliver a response, including connection and protocol errors.
     Disconnected,
+}
+impl From<Full> for Error {
+    fn from(_: Full) -> Self {
+        Self::Full
+    }
 }
 impl From<io::Error> for Error {
     fn from(_: io::Error) -> Self {
@@ -252,6 +256,11 @@ impl Relay {
         });
         Ok(relay)
     }
+    /// Standalone relay ceiling for each of incoming bodies and socket windows.
+    pub fn inbound_limit(&self) -> usize {
+        self.limits.inbound
+    }
+
     /// Reuse the live transport, counters and outstanding charges. The next handshake
     /// uses the new identity. Only standalone relays own their entire node budget.
     pub fn reconfigure(&self, memory: usize, tls: TlsConnector) -> io::Result<Self> {
@@ -294,23 +303,24 @@ impl Relay {
             .await
     }
     /// Send a POST after stripping reserved `x-narrows-` fields. The deadline informs
-    /// large-upload admission. The optional sink receives final uplink usage.
+    /// large-upload admission. Use [Uplink::new] to meter and stop this attempt
+    /// independently of the caller future or an earlier failed route.
     pub async fn send_until(
         &self,
         mut attempt: Attempt,
         hold: Arc<dyn Send + Sync>,
         deadline: Instant,
-        uplink: Option<Arc<dyn Uplink>>,
+        uplink: Option<Uplink>,
     ) -> Reply {
         attempt
             .headers
             .retain(|name, _| !name.as_str().starts_with("x-narrows-"));
-        self.send_http_until(
+        self.send_reported(
             http::Method::POST,
             attempt,
             hold,
             deadline,
-            uplink.map(|sink| Box::new(move |t: Traffic| sink.add(t.uplink_bytes())) as OnFinish),
+            uplink.map(Reporting::Live),
         )
         .await
     }
@@ -325,6 +335,24 @@ impl Relay {
         deadline: Instant,
         on_finish: Option<OnFinish>,
     ) -> Reply {
+        self.send_reported(
+            method,
+            attempt,
+            hold,
+            deadline,
+            on_finish.map(Reporting::Finish),
+        )
+        .await
+    }
+
+    async fn send_reported(
+        &self,
+        method: http::Method,
+        attempt: Attempt,
+        hold: Arc<dyn Send + Sync>,
+        deadline: Instant,
+        reporting: Option<Reporting>,
+    ) -> Reply {
         if method == http::Method::CONNECT {
             return Err(Error::Disconnected);
         }
@@ -333,7 +361,7 @@ impl Relay {
         let meter = Meter::new(
             &shared.stats,
             attempt.chunks.iter().map(Bytes::len).sum(),
-            on_finish,
+            reporting,
             self.limits,
         );
         let mut outcome = status::Completion::new(shared.stats.outcomes.clone());
@@ -354,16 +382,13 @@ impl Relay {
         tokio::spawn(async move {
             let _slot = slot;
             let mut reply = Some(tx);
-            let result = transfer::drive(
-                shared,
-                conn,
-                (method, attempt, hold),
-                meter.clone(),
-                cancel,
-                deadline,
-                &mut reply,
-            )
-            .await;
+            let result = tokio::select! {
+                biased;
+                _ = meter.stopped() => Err(Error::Disconnected),
+                result = transfer::drive(
+                    shared, conn, (method, attempt, hold), meter.clone(), cancel, deadline, &mut reply,
+                ) => result,
+            };
             if result == Err(Error::Full) {
                 meter.full();
             }

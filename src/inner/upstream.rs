@@ -1,5 +1,5 @@
 //! Deliver a gated upload over a dedicated HTTP/1 connection and encode its response. No store access.
-use super::enqueue;
+use super::{WaitingPool, enqueue};
 use crate::ensure;
 use crate::{Body, invalid, ir, stream_body, wire::*};
 use bytes::Bytes;
@@ -10,7 +10,7 @@ use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
-    sync::{Semaphore, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
@@ -111,7 +111,7 @@ pub(super) async fn send_upstream(
     id: u64,
     rx: mpsc::Receiver<Bytes>,
     output: &mpsc::Sender<Frame>,
-    queued: &Arc<Semaphore>,
+    queued: &WaitingPool,
     upstream: Upstream,
     connected: oneshot::Sender<Duration>,
 ) -> io::Result<()> {
@@ -152,7 +152,7 @@ pub(super) async fn http1(
     id: u64,
     mut rx: mpsc::Receiver<Bytes>,
     output: &mpsc::Sender<Frame>,
-    queued: &Arc<Semaphore>,
+    queued: &WaitingPool,
 ) -> io::Result<()> {
     let (mut client, conn) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(64 * 1024)
@@ -221,7 +221,7 @@ async fn forward(
     reply: http::Response<hyper::body::Incoming>,
     id: u64,
     output: &mpsc::Sender<Frame>,
-    queued: &Arc<Semaphore>,
+    queued: &WaitingPool,
 ) -> io::Result<()> {
     let (mut parts, mut body) = reply.into_parts();
     crate::headers::strip_hop_headers(&mut parts.headers);

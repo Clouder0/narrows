@@ -143,6 +143,10 @@ subtracts the interval from receipt of READY (or HEADERS if earlier) to receipt 
 the first data-bearing EVENT or terminal CLOSE, respectively. This approximates
 upstream service time without copying customer requests. It can also subtract WAN
 queuing or include early upstream work. Use paired direct replay in the benchmark
-for measured added latency. A cancelled body has no completion sample. Traffic is
-published when the last producer finishes, which can precede or follow the caller
-outcome.
+for measured added latency. A cancelled body has no completion sample. Process totals and access logs close when the last producer finishes.
+For settlement, use a fresh `Uplink::new(owner)` per attempt. Keep the counter in
+the owner and pass the single-use producer to `send_until`. The counter records
+every h2 yield, including control frames, without waiting for the producer to
+drop. On forced shutdown `counter.stop()` returns the frozen byte count and
+prevents later yields, including queued CANCEL. A normal caller cancellation
+still allows a bounded tail. Round any packet overhead once per attempt.

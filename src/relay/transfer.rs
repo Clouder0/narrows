@@ -287,8 +287,9 @@ fn reserve_body(
 ) -> Body {
     stream_body(async_stream::try_stream! {
         let id = reserve.1;
-        meter.control(reserve.len(),false);
-        yield reserve.bytes();
+        let bytes=reserve.bytes();
+        if !meter.emit(bytes.len(), false, None) {return}
+        yield bytes;
         let Ok(grant) = grant.await else { return };
         let work = stop.clone();
         let (upload,permit) = tokio::task::spawn_blocking(move || {
@@ -320,15 +321,17 @@ pub(super) fn upload_body(
         let permit=Arc::new(permit);
         let stopped = || stop.as_ref().is_some_and(CancellationToken::is_cancelled);
         if stopped() {return}
-        meter.control(upload.open.len(),upload.body.is_empty());
         if upload.body.len()==1 && upload.open.len()+upload.body[0].bytes.len()<UPLOAD_BLOCK && !token.is_cancelled(){
             // A typical hit fits in one DATA. Do not make the outer
             // wait for a second TLS record to finish that request.
-            meter.block(&upload.body[0]);
-            yield crate::held_bytes([&upload.open[..], &upload.body[0].bytes[..]].concat(),permit);
+            let bytes=crate::held_bytes([&upload.open[..], &upload.body[0].bytes[..]].concat(),permit);
+            if !meter.emit(upload.open.len(),false,Some(&upload.body[0])) {return}
+            yield bytes;
             return;
         }
-        yield crate::held_bytes(upload.open, permit.clone());
+        let open=crate::held_bytes(upload.open,permit.clone());
+        if !meter.emit(open.len(),upload.body.is_empty(),None) {return}
+        yield open;
         // Let the h2 writer flush OPEN before polling a large body.
         if upload.body.len()>1 {tokio::task::yield_now().await;}
         // Inline only here: a raw literal's header and borrowed bytes can
@@ -336,12 +339,12 @@ pub(super) fn upload_body(
         if stopped() {return}
         if token.is_cancelled() && !upload.body.is_empty(){
             let bytes=Frame::control(CANCEL,id,&[]).bytes();
-            meter.control(bytes.len(),false);
+            if !meter.emit(bytes.len(),false,None) {return}
             yield bytes;
         }
         for block in upload.body{
             if stopped() {return}
-            meter.block(&block);
+            if !meter.emit(0,false,Some(&block)) {return}
             yield crate::held_bytes(block.bytes,permit.clone())
         }
     })
@@ -556,3 +559,6 @@ pub(super) async fn drive(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

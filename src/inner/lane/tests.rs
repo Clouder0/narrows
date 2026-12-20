@@ -12,7 +12,7 @@ async fn inner_redials_silent_peer_with_bounded_backoff() {
     )
     .unwrap();
     let parent = InnerService::new(config);
-    let bridge = bridge::Bridge::new([1; 16], parent.counters.clone());
+    let bridge = bridge::Bridge::new([1; 16], parent.counters.clone(), parent.config().memory);
     let task = tokio::spawn(dial(parent, bridge, 1));
     let mut peer = listener.accept().await.unwrap();
     for ms in [100, 200, 400, 800, 1600, 2000, 2000] {

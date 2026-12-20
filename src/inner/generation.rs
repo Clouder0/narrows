@@ -5,7 +5,9 @@ use super::{
     worker::{WorkerConfig, worker},
 };
 use crate::{
-    Compression, Tls, Volume, ensure, invalid,
+    Compression, Tls, Volume,
+    budget::InnerMemory,
+    ensure, invalid,
     logging::Level,
     transport::{CONNECT, check_wan},
 };
@@ -31,6 +33,7 @@ pub struct InnerConfig {
     pub(super) outer: SocketAddr,
     pub(super) tls: Option<(TlsConnector, ServerName<'static>)>,
     worker: WorkerConfig,
+    pub(super) memory: InnerMemory,
     pub(super) compression: Compression,
     policy: bytes::Bytes,
 }
@@ -58,6 +61,7 @@ impl InnerConfig {
             !worker.store.as_os_str().is_empty(),
             "missing store directory",
         )?;
+        let memory = InnerMemory::new(worker.memory_bytes)?;
         let policy = worker.policy(level)?;
         let tls = match tls {
             Some((tls, name)) => Some((
@@ -68,6 +72,7 @@ impl InnerConfig {
         };
         Ok(Self {
             outer,
+            memory,
             policy,
             tls,
             worker,
@@ -101,6 +106,7 @@ impl Launch {
             .args(["inner", "--worker"])
             .arg(&self.config.worker.store)
             .arg(self.config.worker.upstream_write_ms.to_string())
+            .arg(self.config.worker.memory_bytes.to_string())
             .args(self.config.worker.allowlist.iter().map(ToString::to_string))
             .stdin(Stdio::from(fd))
             .spawn()?;
@@ -108,7 +114,11 @@ impl Launch {
                 let _ = child.wait();
             });
         } else {
-            tokio::spawn(worker(other, self.config.worker.clone()));
+            tokio::spawn(worker(
+                other,
+                self.config.worker.clone(),
+                self.config.memory,
+            ));
         }
         ensure(
             timeout(CONNECT, socket.read_u8()).await?? == super::worker::IPC_VERSION,
@@ -167,6 +177,10 @@ impl InnerService {
         let old = &state.config;
         let changes = [
             ("outer", old.outer != config.outer),
+            (
+                "worker.memory_bytes",
+                old.worker.memory_bytes != config.worker.memory_bytes,
+            ),
             ("worker.store", old.worker.store != config.worker.store),
             ("tunnel", old.tls.is_some() != config.tls.is_some()),
             (
@@ -206,8 +220,9 @@ impl InnerService {
             .map(Bridge::snapshot)
             .unwrap_or_default();
         let (generation, draining) = (state.generation, state.draining);
+        let memory = state.config.memory;
         drop(state);
-        live.report(&self.counters, generation, draining)
+        live.report(&self.counters, generation, draining, memory)
     }
 
     /// Drive both dialers and the worker IPC. The CLI owns signals.
@@ -226,7 +241,7 @@ impl InnerService {
             };
             let mut socket = start.start().await?;
             let volume = acquire(&mut socket).await?;
-            let bridge = Bridge::new(volume, self.counters.clone());
+            let bridge = Bridge::new(volume, self.counters.clone(), start.config.memory);
             {
                 let mut state = self.state.lock().unwrap();
                 state.bridge = Some(bridge.clone());

@@ -342,7 +342,9 @@ fn checkpoint_crc_fallback_preserves_the_post_snapshot_prefix_order() {
     drop(store);
     let path = dir.0.join("index.0");
     let mut snapshot = fs::read(&path).unwrap();
-    snapshot[31] ^= 1;
+    // Corrupt only the stored CRC. A damaged length could reject this
+    // slot even if the checksum were never verified.
+    *snapshot.last_mut().unwrap() ^= 1;
     fs::write(&path, snapshot).unwrap();
     let store = Store::open(&dir.0).unwrap();
     assert_eq!(*store.sequence.lock().unwrap(), 1);
@@ -470,7 +472,7 @@ const EPOCH: u64 = 1_800_000_000;
 pub(super) fn simulated(root: &Path, second: u64) -> Store {
     let (volume, mut log) = Log::discover_at(root, Some(EPOCH + second)).unwrap();
     log.file_bytes = 2 << 20;
-    Store::from_log(volume, log)
+    Store::from_log(volume, log, InnerMemory::default())
 }
 pub(super) fn at(store: &Store, second: u64) {
     store.log.lock().unwrap().time = Some(EPOCH + second);
@@ -501,6 +503,8 @@ fn contains_x(root: &Path, x: &[u8]) -> bool {
 
 pub(super) mod power;
 mod retention;
+mod snapshot;
+pub(super) use snapshot::Cut;
 // Keep the real filenames, allocator padding and checksums. Sort directory
 // entries only. Compare the snapshot itself verbatim.
 fn volume_vector(root: &Path, name: &str) {
@@ -573,15 +577,14 @@ fn base_releases_unused_reservation_then_holds_only_encoded_bytes() {
     let store = Store::default();
     let open = save(&store, 42, &[1; 8192]);
     let pool = &store.replies;
-    let total = pool.available_permits();
     let reply = store.best(&open).unwrap();
     assert_eq!(&reply[..32], &open.hash);
     let size = reply.len();
     let parts = reply.slice(32..);
     drop(reply);
-    assert_eq!(pool.available_permits(), total - size);
+    assert_eq!(pool.used(), size);
     drop(parts);
-    assert_eq!(pool.available_permits(), total);
+    assert_eq!(pool.used(), 0);
 }
 
 #[test]
@@ -607,7 +610,7 @@ fn warm_data_is_verified_again_and_released_with_the_log() {
     corrupt(&store, 1, o.hash);
     assert!(store.read(1, o.hash).is_none());
     store.release().unwrap();
-    assert!(store.reserve(WORK_BYTES).is_none());
+    assert!(store.reserve(store.memory.work).is_none());
     drop((cold, warm));
-    assert!(store.reserve(WORK_BYTES).is_some());
+    assert!(store.reserve(store.memory.work).is_some());
 }

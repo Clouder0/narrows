@@ -63,6 +63,16 @@ share 64 MiB and wait for space before reading. OPEN and RESERVE share
 last h2 slice share another 64 MiB. These are allocation reservations.
 RSS also includes allocator retention, task stacks and other process state.
 
+The inner sets one budget with `worker.memory_bytes` (532 MiB by default,
+minimum 37 MiB). Restart to resize it. A fixed 4 MiB is reserved for store
+maintenance. The rest scales proportionally. At the default, the worker
+reserves 320 MiB for reconstruction, response scratch and retained windows,
+16 MiB for BASE replies, 32 MiB for uploads and 64 MiB for downlink frames.
+The parent has 32 MiB for IPC and 32 MiB for each WAN lane, including
+1 MiB per lane for controls. During handover the draining worker retains
+its own outstanding credits. Allow extra memory for this overlap, the
+store index, codecs and runtime overhead.
+
 Routes, retry delay, limits, header selection, anonymous access and logging
 can change live. The outer retains per-upload cancellation policy and adjusts
 shared pacing. TLS files are read again. New handshakes and new compression

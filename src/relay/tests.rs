@@ -14,7 +14,6 @@ use http_body_util::BodyExt;
 use hyper::client::conn::http2::Builder;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use std::convert::Infallible;
 use std::sync::atomic::Ordering::Relaxed;
 use tokio::time::timeout;
 
@@ -43,7 +42,7 @@ impl Peer {
                     let mut stream = transport::upstream(req.into_body(), Default::default());
                     let mut received = vec![];
                     while let Some(frame) = stream.next().await {
-                        let frame = frame.unwrap();
+                        let frame = frame?;
                         if let Some(pause) = &pause
                             && frame.0 == OPEN
                             && frame.2[..4] != [0; 4]
@@ -61,7 +60,7 @@ impl Peer {
                         }
                     }
                     let _ = tx.send(received).await;
-                    Ok::<_, Infallible>(Response::new(Body::default()))
+                    Ok::<_, io::Error>(Response::new(Body::default()))
                 }
             });
             let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -103,6 +102,14 @@ impl Peer {
         }
     }
     fn attempt(&self, tenant: i64, hold: Arc<dyn Send + Sync>) -> tokio::task::JoinHandle<Reply> {
+        self.metered(tenant, hold, None)
+    }
+    fn metered(
+        &self,
+        tenant: i64,
+        hold: Arc<dyn Send + Sync>,
+        uplink: Option<Uplink>,
+    ) -> tokio::task::JoinHandle<Reply> {
         let relay = self.relay.clone();
         let attempt = Attempt {
             target: "127.0.0.1:1".parse().unwrap(),
@@ -112,7 +119,16 @@ impl Peer {
             session: Some(17),
             chunks: vec![self.data.slice(..121), self.data.slice(121..)],
         };
-        tokio::spawn(async move { relay.send(attempt, hold).await })
+        tokio::spawn(async move {
+            relay
+                .send_until(
+                    attempt,
+                    hold,
+                    Instant::now() + crate::MAX_UPLOAD_TIME,
+                    uplink,
+                )
+                .await
+        })
     }
     async fn next(&mut self) -> (u64, Open, Vec<Frame>) {
         let mut frames = self.open.recv().await.unwrap();
@@ -385,7 +401,8 @@ async fn cancelled_small_query_reports_cancel_on_reservation_and_releases_source
 async fn base_one_resend_and_ignores_late_frames() {
     let mut peer = Peer::new().await;
     let hold = Arc::new(());
-    let task = peer.attempt(1, hold.clone());
+    let (uplink, counter) = Uplink::new(Arc::new(()));
+    let task = peer.metered(1, hold.clone(), Some(uplink));
     let (id, open, query) = peer.next().await;
     assert_eq!(open.base, Base::Ask);
     assert!(query.is_empty());
@@ -425,6 +442,7 @@ async fn base_one_resend_and_ignores_late_frames() {
         }
     }
     assert_eq!(raw, peer.data);
+    assert_eq!(counter.bytes(), ask + controls + copy + resend);
     assert!(Arc::strong_count(&hold) > 1);
     peer.reply(MISS, third, Bytes::new());
     assert_eq!(task.await.unwrap().unwrap_err(), Error::Disconnected);
@@ -437,6 +455,7 @@ async fn base_one_resend_and_ignores_late_frames() {
         (lit, copy, resend)
     );
     assert_eq!(t.up_control_bytes, controls + resend - lit);
+    assert_eq!(counter.stop(), t.uplink_bytes());
     assert_eq!(t.down_control_bytes, 9); // two MISS and ADMIT
     assert_eq!(t.request_bytes, peer.data.len() as u64);
     assert_eq!(t.raw_lit_bytes, t.request_bytes);
@@ -447,12 +466,14 @@ async fn base_one_resend_and_ignores_late_frames() {
 async fn interleaved_full_charges_only_its_own_attempt() {
     let mut peer = Peer::new().await;
     peer.conn.next.store(16383, Relaxed);
-    let large = peer.attempt(1, Arc::new(()));
+    let (producer, large_bytes) = Uplink::new(Arc::new(()));
+    let large = peer.metered(1, Arc::new(()), Some(producer));
     let (ask, open, _) = peer.next().await;
     let first = open_bytes(ask, &open);
 
     peer.data = "x".repeat(200).into();
-    let small = peer.attempt(2, Arc::new(()));
+    let (producer, small_bytes) = Uplink::new(Arc::new(()));
+    let small = peer.metered(2, Arc::new(()), Some(producer));
     let (id, open, frames) = peer.next().await;
     assert_eq!(id, 16384);
     let lit = frames
@@ -482,6 +503,8 @@ async fn interleaved_full_charges_only_its_own_attempt() {
     let t = peer.relay.stats().traffic();
     assert_eq!(t.attempts, 2);
     assert_eq!(t.before_full_bytes, first + reserve.bytes().len() as u64);
+    assert_eq!(large_bytes.stop(), t.before_full_bytes);
+    assert_eq!(small_bytes.stop(), lit + control);
     assert_eq!(peer.relay.stats().full.load(Relaxed), 0);
     assert_eq!(t.lit_bytes, lit);
     assert_eq!(t.up_control_bytes, control + reserve.bytes().len() as u64);
@@ -491,6 +514,7 @@ async fn interleaved_full_charges_only_its_own_attempt() {
 
 #[tokio::test]
 async fn local_full_is_an_attempt_with_no_frame_bytes() {
+    let (producer, counter) = Uplink::new(Arc::new(()));
     let peer = Peer::new().await;
     let _all = peer
         .relay
@@ -500,9 +524,13 @@ async fn local_full_is_an_attempt_with_no_frame_bytes() {
         .await
         .unwrap();
     assert_eq!(
-        peer.attempt(1, Arc::new(())).await.unwrap().unwrap_err(),
+        peer.metered(1, Arc::new(()), Some(producer))
+            .await
+            .unwrap()
+            .unwrap_err(),
         Error::Full
     );
+    assert_eq!(counter.stop(), 0);
     let t = peer.relay.stats().traffic();
     assert_eq!(t.attempts, 1);
     assert_eq!(t.request_bytes, peer.data.len() as u64);
@@ -516,8 +544,10 @@ async fn local_full_is_an_attempt_with_no_frame_bytes() {
 async fn disconnect_after_ready_never_reopens_a_released_request() {
     let mut peer = Peer::new().await;
     peer.data = "released".repeat(32).into();
-    let task = peer.attempt(1, Arc::new(()));
-    let (id, _, _) = peer.next().await;
+    let (uplink, counter) = Uplink::new(Arc::new(()));
+    let task = peer.metered(1, Arc::new(()), Some(uplink));
+    let (id, open, frames) = peer.next().await;
+    let sent = open_bytes(id, &open) + frames.iter().map(|f| f.len() as u64).sum::<u64>();
     peer.reply(READY, id, Bytes::new());
     peer.reply(MISS, id, Bytes::new());
     // Drop the demux senders as on connection loss, before HEADERS.
@@ -527,6 +557,7 @@ async fn disconnect_after_ready_never_reopens_a_released_request() {
         _=peer.open.recv()=>panic!("released request was sent twice"),
     }
     assert_eq!(peer.conn.next.load(Relaxed), id + 1);
+    assert_eq!(counter.stop(), sent);
     assert_eq!(peer.relay.stats().misses.load(Relaxed), 0);
     assert_eq!(peer.relay.shared.budget.metadata.used(), 0);
     assert!(peer.relay.shared.hints.lock().unwrap().is_empty());
@@ -561,3 +592,4 @@ async fn upstream_415_and_428_are_responses_not_link_retries() {
 }
 
 mod credits;
+mod freeze;

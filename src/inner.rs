@@ -7,7 +7,13 @@ mod status;
 mod upstream;
 pub(crate) mod worker;
 use crate::{
-    dedup::Base, ensure, invalid, queue::MAX_IN_FLIGHT, store::Store, target::Target, wire::*,
+    budget::{Charge, Pool, WaitingPool},
+    dedup::Base,
+    ensure, invalid,
+    queue::MAX_IN_FLIGHT,
+    store::Store,
+    target::Target,
+    wire::*,
 };
 use bytes::Bytes;
 use rebuild::Rebuild;
@@ -22,7 +28,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{Semaphore, mpsc},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -34,7 +40,7 @@ pub struct Inner {
     pub writes: tokio_util::task::TaskTracker,
     allowed: Arc<HashSet<SocketAddr>>,
     upstream: Upstream,
-    uploads: Arc<Semaphore>,
+    uploads: Pool,
     streams: Arc<Semaphore>,
     readers: Arc<Semaphore>,
 }
@@ -47,7 +53,7 @@ impl Inner {
         inner
     }
     #[cfg(test)]
-    pub(crate) fn for_vectors(dial: SocketAddr, store: Store) -> (Arc<Self>, Arc<Semaphore>) {
+    pub(crate) fn for_vectors(dial: SocketAddr, store: Store) -> (Arc<Self>, Pool) {
         let mut inner = Self::with_store(vec!["127.0.0.1:8123".parse().unwrap()], store);
         inner.upstream.dial = Some(dial);
         inner.ready.store(true, Ordering::Release);
@@ -70,7 +76,7 @@ impl Inner {
             readers: Arc::new(Semaphore::new(32)),
             allowed: Arc::new(targets.into_iter().collect()),
             upstream: Upstream::new(write_ms),
-            uploads: Arc::new(Semaphore::new(32 << 20)),
+            uploads: Pool::default(),
             streams: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         }
     }
@@ -79,7 +85,7 @@ impl Inner {
 struct Piece {
     end: bool,
     data: Bytes,
-    _budget: OwnedSemaphorePermit,
+    _budget: Charge,
 }
 struct Upload {
     tx: mpsc::Sender<Piece>,
@@ -96,7 +102,7 @@ pub struct Receiver {
     data_tx: mpsc::Sender<Frame>,
     control_tx: mpsc::Sender<Frame>,
     shutdown: CancellationToken,
-    queued: Arc<Semaphore>,
+    queued: WaitingPool,
 }
 
 impl Drop for Receiver {
@@ -105,7 +111,6 @@ impl Drop for Receiver {
     }
 }
 
-const DOWN_BYTES: usize = 64 << 20;
 impl Receiver {
     fn allows(&self, target: &Target) -> bool {
         // A configured IP allowlist never authorizes DNS names, even if
@@ -130,9 +135,9 @@ impl Receiver {
                 tick.tick().await;
                 let readers = 32 - inner.readers.available_permits();
                 // Keep the scheduler's v1 pressure weight per reader.
-                let used = (32 << 20) - inner.uploads.available_permits() + readers * (5 << 20);
+                let used = inner.uploads.used() + readers * (5 << 20);
                 let mut payload = Vec::with_capacity(12);
-                for n in [DOWN_BYTES - queued.available_permits(), used, readers] {
+                for n in [queued.used(), used, readers] {
                     payload.extend_from_slice(&(n as u32).to_be_bytes());
                 }
                 if control_tx
@@ -154,13 +159,13 @@ impl Receiver {
         Self {
             allowed: inner.allowed.clone(),
             upstream: inner.upstream.clone(),
+            queued: WaitingPool::new(inner.store.memory.down),
             inner,
             control_tx,
             data_tx,
             uploads: HashMap::new(),
             active: Active::default(),
             shutdown: CancellationToken::new(),
-            queued: Arc::new(Semaphore::new(DOWN_BYTES)),
         }
     }
 
@@ -194,8 +199,7 @@ impl Receiver {
                 let Ok(header) = self
                     .inner
                     .uploads
-                    .clone()
-                    .try_acquire_many_owned((data.len() + 1024) as u32)
+                    .take(self.inner.store.memory.uploads, data.len() + 1024)
                 else {
                     return self.close(id, FULL).await;
                 };
@@ -241,11 +245,10 @@ impl Receiver {
                 let Some(upload) = self.uploads.get(&id) else {
                     return Ok(());
                 };
-                let charge = self
-                    .inner
-                    .uploads
-                    .clone()
-                    .try_acquire_many_owned((crate::upload::charge(&data) + 128) as u32);
+                let charge = self.inner.uploads.take(
+                    self.inner.store.memory.uploads,
+                    crate::upload::charge(&data) + 128,
+                );
                 let sent = match charge {
                     Ok(permit) => {
                         handoff(
@@ -304,17 +307,13 @@ async fn handoff<T>(tx: &mpsc::Sender<T>, bytes: T) -> Result<(), u8> {
 
 async fn enqueue(
     output: &mpsc::Sender<Frame>,
-    budget: &Arc<Semaphore>,
+    budget: &WaitingPool,
     tag: u8,
     id: u64,
     len: usize,
     encode: impl FnOnce() -> Bytes,
 ) -> io::Result<()> {
-    let charge = budget
-        .clone()
-        .acquire_many_owned(Frame::encoded_len(id, len) as u32)
-        .await
-        .map_err(|_| invalid("response byte budget closed"))?;
+    let charge = budget.wait(Frame::encoded_len(id, len)).await;
     let frame = Frame(tag, id, crate::held_bytes(encode(), charge));
     output
         .send(frame)

@@ -437,7 +437,7 @@ impl Store {
         // One 512 KiB segment. The rest of the exclusive maintenance
         // share covers 4096 preimages and <= PREFIXES shared hashes.
         let next = **sequence + 1;
-        let mut out = Vec::with_capacity(CHECKPOINT_BYTES / 8);
+        let mut out = Vec::with_capacity(self.memory.maintenance / 8);
         let (root, dir, cut, head, count) = {
             let mut log = self.log.lock().unwrap();
             log.check_clock()?;
@@ -460,6 +460,10 @@ impl Store {
             )
         };
         let _thaw = scopeguard::guard((), |_| self.log.lock().unwrap().index.thaw());
+        #[cfg(test)]
+        if let Some(cut) = &self.cut {
+            cut.frozen();
+        }
         replace_with(&root, &dir, checkpoint_name(next), |file| {
             let mut digest = CRC.digest();
             let mut size = 4;

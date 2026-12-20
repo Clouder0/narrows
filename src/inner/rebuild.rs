@@ -1,6 +1,7 @@
 //! Rebuild and verify one request before committing it. Upstream owns the HTTP connection.
 use super::upstream::{WriteBudget, reserve_upstream, send_upstream};
 use super::{Inner, Piece, enqueue};
+use crate::budget::{Charge, WaitingPool};
 use crate::{
     dedup::{Base, Op},
     ensure, invalid,
@@ -8,7 +9,7 @@ use crate::{
 };
 use bytes::Bytes;
 use std::{io, sync::Arc};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 struct Gate {
@@ -65,7 +66,7 @@ const RESPONSE: usize = 256 << 10;
 #[derive(Default)]
 struct Batch {
     bytes: Vec<u8>,
-    charge: Option<OwnedSemaphorePermit>,
+    charge: Option<Charge>,
 }
 
 impl Batch {
@@ -106,7 +107,7 @@ pub(super) struct Rebuild {
     pub(super) rx: mpsc::Receiver<Piece>,
     pub(super) control: mpsc::Sender<Frame>,
     pub(super) output: mpsc::Sender<Frame>,
-    pub(super) queued: Arc<Semaphore>,
+    pub(super) queued: WaitingPool,
 }
 
 enum ResultFrame {
@@ -118,7 +119,7 @@ enum ResultFrame {
 impl Rebuild {
     pub(super) async fn run(
         self,
-        header: OwnedSemaphorePermit,
+        header: Charge,
         writing: tokio_util::task::task_tracker::TaskTrackerToken,
     ) {
         let budget = self.queued.clone();
@@ -142,7 +143,7 @@ impl Rebuild {
         let result = match admission {
             Some((reader, mut work)) => tokio::task::spawn_blocking(move || {
                 let _reader = reader;
-                self.process(work.split(RESPONSE).unwrap())
+                self.process(work.split(RESPONSE))
             })
             .await
             .unwrap_or(ResultFrame::Close(FAILED)),
@@ -170,7 +171,7 @@ impl Rebuild {
         }
     }
 
-    fn process(mut self, response: OwnedSemaphorePermit) -> ResultFrame {
+    fn process(mut self, response: Charge) -> ResultFrame {
         let suggest = || match self.inner.store.best(&self.open) {
             Some(reply) => ResultFrame::Control(BASE, reply),
             None => ResultFrame::Close(FULL),

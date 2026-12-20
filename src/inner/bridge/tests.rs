@@ -8,16 +8,24 @@ async fn cancel_at_bridge_capacity_still_terminates_both_routes() {
     let bridge = Bridge {
         volume: [1; 16],
         routes: Default::default(),
-        budget: Arc::new(Semaphore::new(128)),
+        budget: Pool::default(),
+        memory: InnerMemory {
+            ipc: 128,
+            ..Default::default()
+        },
     };
     bridge.routes.lock().unwrap().current = Some(worker);
     let (tx, mut replies) = mpsc::channel(2);
-    let binding = bridge.lane_routes(tx.clone(), tx, 0);
+    let binding = bridge.clone().lane_routes(tx.clone(), tx, 0);
     binding.receive(Frame::control(OPEN, 3, &[])).unwrap();
+    let pending = bridge.snapshot();
+    assert_eq!((pending.streams, pending.ipc), (1, 128));
     binding.receive(Frame::control(CANCEL, 3, &[])).unwrap();
     for tag in [OPEN, CANCEL, END] {
         assert_eq!(frames.try_recv().unwrap().0.0, tag);
     }
+    let drained = bridge.snapshot();
+    assert_eq!((drained.streams, drained.ipc), (0, 0));
     let Frame(tag, id, code) = replies.try_recv().unwrap();
     assert_eq!((tag, id, code.as_ref()), (CLOSE, 3, &[FAILED][..]));
 }
@@ -38,7 +46,8 @@ async fn only_current_worker_load_reaches_both_lanes() {
     let bridge = Bridge {
         volume: [1; 16],
         routes: routes.clone(),
-        budget: Arc::new(Semaphore::new(1 << 20)),
+        budget: Pool::default(),
+        memory: InnerMemory::default(),
     };
     let (a, mut a_rx) = mpsc::channel(2);
     let (b, mut b_rx) = mpsc::channel(2);
@@ -98,11 +107,12 @@ async fn only_current_worker_load_reaches_both_lanes() {
 
 #[tokio::test(start_paused = true)]
 async fn small_event_burst_fits_the_lane_byte_budget() {
-    let (data, control, mut output) = wan_queues();
+    let (data, control, mut output) = wan_queues(InnerMemory::default());
     let bridge = Bridge {
         volume: [1; 16],
         routes: Default::default(),
-        budget: Arc::new(Semaphore::new(1 << 20)),
+        budget: Pool::default(),
+        memory: InnerMemory::default(),
     };
     let binding = bridge.lane_routes(data, control, 0);
     let lane = &binding.lane;
@@ -125,7 +135,7 @@ async fn small_event_burst_fits_the_lane_byte_budget() {
             seq
         );
     }
-    assert_eq!(lane.credit.available_permits(), LANE_BYTES);
+    assert_eq!(lane.credit.used(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -149,7 +159,8 @@ async fn slow_lane(slots: usize) {
     let bridge = Bridge {
         volume: [1; 16],
         routes: routes.clone(),
-        budget: Arc::new(Semaphore::new(1 << 20)),
+        budget: Pool::default(),
+        memory: InnerMemory::default(),
     };
     let task = tokio::spawn(pump(socket, rx, routes.clone(), notice, tx.downgrade()));
     drop(tx);
@@ -167,18 +178,17 @@ async fn slow_lane(slots: usize) {
     let second = frames.read(&mut worker).await.unwrap().unwrap().1;
     a.receive(Frame::control(END, 7, &[])).unwrap();
     assert_eq!(frames.read(&mut worker).await.unwrap().unwrap().0, END);
+    let limit = a.lane.limit;
+    let reserve = a.lane.control_reserve;
     let credit = a.lane.credit.clone();
     let cost = Frame::control(EVENT, 7, &[1]).len() + 128;
     let held = if slots > 2 {
         // Exhaust byte credit with slots to spare.
-        Some(
-            credit
-                .try_acquire_many((LANE_BYTES - CONTROL_RESERVE - 2 * cost) as u32)
-                .unwrap(),
-        )
+        Some(credit.take(limit, limit - reserve - 2 * cost).unwrap())
     } else {
         None
     };
+    let stopped = a.lane.stop.clone();
     let slow = tokio::spawn(a.run(futures_util::stream::pending().boxed()));
 
     // Fill A's data queue exactly. A control must still fit.
@@ -190,7 +200,7 @@ async fn slow_lane(slots: usize) {
     let ready = priority.recv().await.unwrap();
     assert_eq!(ready.0, READY);
     if held.is_some() {
-        assert_eq!(credit.available_permits(), CONTROL_RESERVE - cost);
+        assert_eq!(limit - credit.used(), reserve - cost);
     }
     drop(ready);
     assert_eq!(stalled.len(), 2);
@@ -208,6 +218,11 @@ async fn slow_lane(slots: usize) {
         timeout(DEAD, markers.recv()).await,
         Ok(Some(Notice::Released))
     ));
+    // The notice follows all the preceding frames on the same socket.
+    assert!(
+        stopped.is_cancelled(),
+        "lane accepted data in reserved control space or past the slot limit"
+    );
     assert!(timeout(DEAD, slow).await.unwrap().unwrap().is_err());
     assert_eq!(load.recv().await.unwrap().2.as_ref(), &[3; 12]);
     assert!(priority.try_recv().is_err());
@@ -215,7 +230,7 @@ async fn slow_lane(slots: usize) {
     assert_eq!(stalled.try_recv().unwrap().0, EVENT);
     assert!(stalled.try_recv().is_err());
     drop(held);
-    assert_eq!(credit.available_permits(), LANE_BYTES);
+    assert_eq!(credit.used(), 0);
     {
         let r = routes.lock().unwrap();
         assert_eq!(r.peers.len(), 1);

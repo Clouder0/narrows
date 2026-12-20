@@ -59,12 +59,7 @@ impl Outer {
     ) -> io::Result<()> {
         // One incomplete frame plus one h2 DATA, doubling room, one
         // extracted payload and parser overhead. Control has its own window.
-        let parser = self
-            .parsers
-            .clone()
-            .acquire_many_owned(256 << 10)
-            .await
-            .unwrap();
+        let parser = self.parsers.wait(256 << 10).await;
         let mut stream = stream
             .map(move |item| {
                 let _held = &parser;

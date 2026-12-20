@@ -370,8 +370,8 @@ fn limits_reject_invalid_settings_before_service() {
         );
     }
     assert_eq!(outer.memory.control, 2 << 20);
-    assert_eq!(outer.packed.available_permits(), 32 << 20);
-    assert_eq!(outer.parsers.available_permits(), 32 << 20);
+    assert_eq!(outer.memory.packed - outer.packed.used(), 32 << 20);
+    assert_eq!(outer.memory.parsers - outer.parsers.used(), 32 << 20);
 }
 
 #[tokio::test(start_paused = true)]
@@ -380,10 +380,7 @@ async fn parser_waits_before_poll_and_open_refusal_keeps_control_alive() {
     let _lane = ready_lane(&outer).await;
     let (relay, _rx, mut ctl) = connection(&outer);
     assert_eq!(ctl.try_recv().unwrap().0, HELLO);
-    let held = outer
-        .parsers
-        .try_acquire_many(outer.memory.parsers as u32)
-        .unwrap();
+    let held = outer.parsers.wait(outer.memory.parsers).await;
     let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = polls.clone();
     let stream = request(1, 1, 0)
@@ -409,7 +406,10 @@ async fn parser_waits_before_poll_and_open_refusal_keeps_control_alive() {
     drop(held);
     upload.await.unwrap();
     assert_eq!(ctl.try_recv().unwrap().0, REFUSED);
-    assert_eq!(outer.parsers.available_permits(), outer.memory.parsers);
+    assert_eq!(
+        outer.memory.parsers - outer.parsers.used(),
+        outer.memory.parsers
+    );
     assert!(outer.state.lock().unwrap().routes.is_empty());
     drop(open);
     outer.upload(&relay, request(1, 2, 100)).await.unwrap();
@@ -419,13 +419,16 @@ async fn parser_waits_before_poll_and_open_refusal_keeps_control_alive() {
     assert_eq!(report.status["budgets"]["wan"]["limit_bytes"], 64 << 20);
     assert_eq!(report.status["budgets"]["packed"]["used_bytes"], 0);
     assert_eq!(report.status["budgets"]["packed"]["limit_bytes"], 64 << 20);
-    assert!(outer.parsers.available_permits() < outer.memory.parsers);
+    assert!(outer.memory.parsers - outer.parsers.used() < outer.memory.parsers);
     tokio::time::advance(crate::MAX_UPLOAD_TIME).await;
     outer.report();
     assert_eq!(ctl.try_recv().unwrap().0, REFUSED);
     assert_eq!(ctl.try_recv().unwrap().0, HELLO);
     assert_eq!(outer.opens.used(), 0);
-    assert_eq!(outer.parsers.available_permits(), outer.memory.parsers);
+    assert_eq!(
+        outer.memory.parsers - outer.parsers.used(),
+        outer.memory.parsers
+    );
     assert!(!relay.stop.is_cancelled());
     relay.deliver(Frame::control(EVENT, 3, b"x"));
     assert!(relay.stop.is_cancelled());
@@ -451,5 +454,8 @@ async fn disconnect_during_admit_reclaims_parser_without_request_bytes() {
     outer.offline(&lane);
     assert!(futures_util::poll!(&mut upload).is_ready());
     assert_eq!(outer.opens.used(), 0);
-    assert_eq!(outer.parsers.available_permits(), outer.memory.parsers);
+    assert_eq!(
+        outer.memory.parsers - outer.parsers.used(),
+        outer.memory.parsers
+    );
 }

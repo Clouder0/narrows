@@ -49,9 +49,10 @@ fn main() -> Result<(), Error> {
         ("dump", []) => narrows::dump(std::io::stdin().lock(), std::io::stdout().lock())?,
         ("status", [addr]) => return admin::status(addr),
         ("check", args) => return check::run(args),
-        ("inner", [flag, store, ms, addrs @ ..]) if flag == "--worker" => {
+        ("inner", [flag, store, ms, memory, addrs @ ..]) if flag == "--worker" => {
             return worker(narrows::WorkerConfig {
                 store: store.into(),
+                memory_bytes: memory.parse()?,
                 upstream_write_ms: ms.parse()?,
                 allowlist: addrs.iter().map(|s| s.parse()).collect::<Result<_, _>>()?,
             });

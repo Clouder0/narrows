@@ -96,9 +96,9 @@ async fn continuous_ready_data_fills_one_batch_without_reading_ahead() {
 async fn compression_waits_before_pack_and_h2_tail_holds_both_credits() {
     let (tx, data) = mpsc::channel(2);
     let (_tx, control) = mpsc::channel(2);
-    let pool = crate::relay::Pool::default();
-    let packed = Arc::new(tokio::sync::Semaphore::new(1 << 20));
-    let taken = packed.try_acquire_many(1 << 20).unwrap();
+    let pool = crate::budget::Pool::default();
+    let packed = crate::budget::WaitingPool::new(1 << 20);
+    let taken = packed.wait(1 << 20).await;
     let relay = RelayOutput {
         connection: Arc::new(pool.take(1, 1).unwrap()),
         packed: packed.clone(),
@@ -123,8 +123,8 @@ async fn compression_waits_before_pack_and_h2_tail_holds_both_credits() {
         .slice(..1);
     drop(body);
     assert_eq!(pool.used(), 1);
-    assert!(packed.available_permits() < 1 << 20);
+    assert!(packed.used() > 0);
     drop(tail);
     assert_eq!(pool.used(), 0);
-    assert_eq!(packed.available_permits(), 1 << 20);
+    assert_eq!(packed.used(), 0);
 }

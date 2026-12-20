@@ -190,14 +190,20 @@ impl Hints {
 
     #[cfg(test)]
     fn save_at(cache: &Mutex<Self>, path: &Path, now: impl FnOnce() -> u64) -> io::Result<()> {
-        Self::snapshot(cache, path, now, &crate::relay::Pool::default(), usize::MAX)
+        Self::snapshot(
+            cache,
+            path,
+            now,
+            &crate::budget::Pool::default(),
+            usize::MAX,
+        )
     }
 
     pub fn snapshot(
         cache: &Mutex<Self>,
         path: &Path,
         now: impl FnOnce() -> u64,
-        work: &crate::relay::Pool,
+        work: &crate::budget::Pool,
         limit: usize,
     ) -> io::Result<()> {
         // Hold the lock only to pin immutable metadata, never during I/O.

@@ -36,6 +36,11 @@ fn relays_share_credits_and_split_hints() {
 
 #[tokio::test]
 async fn cancellation_between_literal_header_and_slice_preserves_frame() {
+    literal_tail(false).await;
+    literal_tail(true).await;
+}
+
+async fn literal_tail(force: bool) {
     let mut raw = vec![0; 8192];
     blake3::Hasher::new().finalize_xof().fill(&mut raw);
     let data = Bytes::from(raw);
@@ -67,23 +72,37 @@ async fn cancellation_between_literal_header_and_slice_preserves_frame() {
         work: pool.take(1 << 20, 1 << 16).unwrap(),
     };
     let stats = Stats::default();
+    let (uplink, counter) = Uplink::new(Arc::new(()));
     let meter = StreamMeter {
         meter: Meter::new(
             &stats,
             data.len(),
-            None,
+            Some(Reporting::Live(uplink)),
             Limits::new(usize::MAX, 1).unwrap(),
         ),
         resend: false,
     };
     let mut body = upload_body(meter, 1, upload, permit, token.clone(), None).into_data_stream();
     let mut frames = Frames::default();
+    let mut sent = 0;
     for _ in 0..2 {
-        frames.push(&body.next().await.unwrap().unwrap());
+        let chunk = body.next().await.unwrap().unwrap();
+        sent += chunk.len() as u64;
+        frames.push(&chunk);
     }
     assert_eq!(frames.next().unwrap().unwrap().0, OPEN);
     assert!(frames.next().unwrap().is_none());
     token.cancel();
+    if force {
+        // At settlement even the borrowed raw tail must not be yielded.
+        assert_eq!(counter.stop(), sent);
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(counter.bytes(), sent);
+        assert_eq!(stats.traffic().uplink_bytes(), sent);
+        assert_eq!(pool.used(), 0);
+        return;
+    }
     let mut tail = None;
     while let Some(chunk) = body.next().await {
         let bytes = chunk.unwrap();
@@ -99,6 +118,7 @@ async fn cancellation_between_literal_header_and_slice_preserves_frame() {
     assert!(payload[1..] == data[..]);
     drop(body);
     let t = stats.traffic();
+    assert_eq!(counter.stop(), t.uplink_bytes());
     assert_eq!(t.lit_bytes, Frame(BODY, 1, payload).len() as u64);
     assert_eq!(t.raw_lit_bytes, data.len() as u64);
     assert_eq!(frames.next().unwrap().unwrap().0, END);

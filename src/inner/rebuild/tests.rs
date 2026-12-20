@@ -29,9 +29,9 @@ fn only_a_verified_end_releases_the_last_byte() {
 
 #[test]
 fn coalesced_segments_stay_charged_through_the_last_http_slice() {
-    use crate::store::{Store, WORK_BYTES};
+    use crate::store::Store;
     let store = Store::default();
-    let held = store.reserve(WORK_BYTES - BATCH).unwrap();
+    let held = store.reserve(store.memory.work - BATCH).unwrap();
     let mut batch = Batch::default();
     let mut sent = Vec::new();
     let data = vec![5; BATCH / 4];
@@ -57,12 +57,11 @@ fn coalesced_segments_stay_charged_through_the_last_http_slice() {
         .unwrap();
     assert_eq!(batch.take(), "a");
     drop(held);
-    assert!(store.reserve(WORK_BYTES).is_some());
+    assert!(store.reserve(store.memory.work).is_some());
 }
 
 #[tokio::test(start_paused = true)]
 async fn exhausted_workspace_refuses_before_lookup_even_with_free_readers() {
-    use crate::store::WORK_BYTES;
     let inner = Arc::new(Inner::new(vec![]));
     let (mut receiver, _data, mut replies) = crate::test_support::receiver(inner.clone(), 4);
     let open = Open {
@@ -71,7 +70,7 @@ async fn exhausted_workspace_refuses_before_lookup_even_with_free_readers() {
     };
     let blocker = inner
         .store
-        .reserve(WORK_BYTES - REBUILD - RESPONSE + 1)
+        .reserve(inner.store.memory.work - REBUILD - RESPONSE + 1)
         .unwrap();
     receiver
         .receive(Frame(OPEN, 1, open.encode().unwrap()))
@@ -87,5 +86,5 @@ async fn exhausted_workspace_refuses_before_lookup_even_with_free_readers() {
         .unwrap();
     let Frame(tag, id, bytes) = replies.recv().await.unwrap();
     assert_eq!((tag, id, bytes.len()), (BASE, 2, 0));
-    assert!(inner.store.reserve(WORK_BYTES).is_some());
+    assert!(inner.store.reserve(inner.store.memory.work).is_some());
 }

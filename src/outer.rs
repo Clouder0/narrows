@@ -2,10 +2,11 @@
 //! payloads are interpreted here. Every relay and WAN connection has its own
 //! stream-id namespace and compression context.
 use crate::{
-    Volume, ensure, invalid,
+    Volume,
+    budget::{OuterMemory as Memory, Pool, WaitingPool},
+    ensure, invalid,
     queue::{DownlinkWindow, MAX_IN_FLIGHT, QUANTUM, Queue, Refusal},
     rate::{Estimate, MIN_RATE},
-    relay::Pool,
     wire::*,
 };
 use bytes::{Buf, Bytes};
@@ -25,7 +26,7 @@ mod admission;
 mod limits;
 pub(crate) mod server;
 mod status;
-use limits::Memory;
+
 pub use limits::OuterLimits;
 
 pub struct RelayConnection {
@@ -307,8 +308,8 @@ pub struct Outer {
     wan: Pool,
     connections: Pool,
     opens: Pool,
-    parsers: Arc<tokio::sync::Semaphore>,
-    packed: Arc<tokio::sync::Semaphore>,
+    parsers: WaitingPool,
+    packed: WaitingPool,
 }
 impl Outer {
     pub fn new(settings: OuterLimits) -> Self {
@@ -327,8 +328,8 @@ impl Outer {
             wan: Pool::default(),
             connections: Pool::default(),
             opens: Pool::default(),
-            parsers: Arc::new(tokio::sync::Semaphore::new(memory.parsers)),
-            packed: Arc::new(tokio::sync::Semaphore::new(memory.packed)),
+            parsers: WaitingPool::new(memory.parsers),
+            packed: WaitingPool::new(memory.packed),
         }
     }
     pub fn register(&self, s: &Arc<RelayConnection>) -> io::Result<()> {

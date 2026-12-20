@@ -1,30 +1,30 @@
 //! Route each WAN stream to one worker generation. Process startup belongs to generation.
 use super::status::{Counters, Live, Sample};
-use crate::{Volume, ensure, invalid, queue::MAX_IN_FLIGHT, transport::Downstream, wire::*};
+use crate::{
+    Volume,
+    budget::{Charge, InnerMemory, Pool},
+    ensure, invalid,
+    queue::MAX_IN_FLIGHT,
+    transport::Downstream,
+    wire::*,
+};
 use futures_util::{StreamExt, stream::BoxStream};
 use std::{
     collections::HashMap,
     io,
     sync::{Arc, Mutex},
 };
-use tokio::{
-    io::AsyncWriteExt,
-    net::UnixStream,
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
-};
+use tokio::{io::AsyncWriteExt, net::UnixStream, sync::mpsc};
 use tokio_util::sync::CancellationToken;
-pub(super) type Up = mpsc::UnboundedSender<(Frame, Option<OwnedSemaphorePermit>)>;
+pub(super) type Up = mpsc::UnboundedSender<(Frame, Option<Charge>)>;
 type Down = mpsc::Sender<Frame>;
 
-pub(super) const LANE_BYTES: usize = 32 << 20;
 const FRAME_OVERHEAD: usize = 128;
-// Keep room for small controls even through a burst of large BASE replies.
-const CONTROL_RESERVE: usize = 1 << 20;
 
-pub(crate) fn wan_queues() -> (Down, Down, Downstream) {
+pub(crate) fn wan_queues(memory: InnerMemory) -> (Down, Down, Downstream) {
     // Each queued frame pays at least FRAME_OVERHEAD. Even a burst of
     // tiny events must hit the byte budget before it runs out of slots.
-    let slots = LANE_BYTES / FRAME_OVERHEAD;
+    let slots = memory.lane / FRAME_OVERHEAD;
     let (data_tx, data) = mpsc::channel(slots);
     let (control_tx, control) = mpsc::channel(slots);
     (data_tx, control_tx, Downstream { control, data })
@@ -34,7 +34,9 @@ struct Lane {
     number: usize,
     data: Down,
     control: Down,
-    credit: Arc<Semaphore>,
+    credit: Pool,
+    limit: usize,
+    control_reserve: usize,
     stop: CancellationToken,
 }
 
@@ -46,10 +48,13 @@ impl Lane {
             return;
         }
         let cost = frame.len() + FRAME_OVERHEAD;
-        if let Ok(permit) = self.credit.clone().try_acquire_many_owned(cost as u32)
-            && (!matches!(frame.0, EVENT | HEADERS | BASE)
-                || self.credit.available_permits() >= CONTROL_RESERVE)
-        {
+        // Keep room for small controls even through a burst of BASE replies.
+        let limit = if matches!(frame.0, EVENT | HEADERS | BASE) {
+            self.limit - self.control_reserve
+        } else {
+            self.limit
+        };
+        if let Ok(permit) = self.credit.take(limit, cost) {
             frame.2 = crate::held_bytes(frame.2, permit);
             if tx.try_send(frame).is_ok() {
                 return;
@@ -101,18 +106,20 @@ impl Routes {
 pub(super) struct Bridge {
     pub volume: Volume,
     routes: Arc<Mutex<Routes>>,
-    budget: Arc<Semaphore>,
+    budget: Pool,
+    memory: InnerMemory,
 }
 
 impl Bridge {
-    pub(super) fn new(volume: Volume, counters: Arc<Counters>) -> Self {
+    pub(super) fn new(volume: Volume, counters: Arc<Counters>, memory: InnerMemory) -> Self {
         Self {
             volume,
             routes: Arc::new(Mutex::new(Routes {
                 counters,
                 ..Default::default()
             })),
-            budget: Arc::new(Semaphore::new(32 << 20)),
+            budget: Pool::default(),
+            memory,
         }
     }
 
@@ -151,13 +158,13 @@ impl Bridge {
                     .is_some_and(|at| at.elapsed() < crate::transport::DEAD),
             sample: routes.sample,
             streams: routes.by_local.len(),
-            ipc: (32 << 20) - self.budget.available_permits(),
+            ipc: self.budget.used(),
             ..Default::default()
         };
         for peer in routes.peers.values() {
             if !peer.stop.is_cancelled() {
                 live.lanes[peer.number] = true;
-                live.queued[peer.number] = LANE_BYTES - peer.credit.available_permits();
+                live.queued[peer.number] = peer.credit.used();
             }
         }
         live
@@ -168,8 +175,7 @@ impl Bridge {
     pub(super) fn configure(&self, bytes: bytes::Bytes) -> io::Result<()> {
         let permit = self
             .budget
-            .clone()
-            .try_acquire_many_owned((bytes.len() + FRAME_OVERHEAD) as u32)
+            .take(self.memory.ipc, bytes.len() + FRAME_OVERHEAD)
             .map_err(|_| invalid("worker IPC full"))?;
         let routes = self.routes.lock().unwrap();
         routes
@@ -203,7 +209,9 @@ impl Bridge {
             number,
             data,
             control,
-            credit: Arc::new(Semaphore::new(LANE_BYTES)),
+            credit: Pool::default(),
+            limit: self.memory.lane,
+            control_reserve: self.memory.control,
             stop: CancellationToken::new(),
         });
         let peer = {
@@ -319,8 +327,7 @@ impl LaneRoutes {
         let Ok(permit) = self
             .bridge
             .budget
-            .clone()
-            .try_acquire_many_owned((128 + size) as u32)
+            .take(self.bridge.memory.ipc, FRAME_OVERHEAD + size)
         else {
             if tag == CANCEL {
                 route.abort(id);
@@ -362,10 +369,10 @@ pub(super) enum Notice {
 
 async fn pump(
     socket: UnixStream,
-    mut rx: mpsc::UnboundedReceiver<(Frame, Option<OwnedSemaphorePermit>)>,
+    mut rx: mpsc::UnboundedReceiver<(Frame, Option<Charge>)>,
     routes: Arc<Mutex<Routes>>,
     notice: mpsc::Sender<Notice>,
-    source: mpsc::WeakUnboundedSender<(Frame, Option<OwnedSemaphorePermit>)>,
+    source: mpsc::WeakUnboundedSender<(Frame, Option<Charge>)>,
 ) -> io::Result<bool> {
     let (mut read, mut write) = socket.into_split();
     let outgoing = async {

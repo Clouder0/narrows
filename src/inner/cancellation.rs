@@ -7,20 +7,22 @@ async fn load_reports_actual_queue_and_readers_every_100ms() {
     let (control, mut replies) = mpsc::channel(1);
     let receiver = Receiver::new(inner.clone(), tx, control.clone());
     let readers = inner.readers.try_acquire_many(3).unwrap();
-    let bytes = inner.uploads.try_acquire_many(101).unwrap();
-    let backlog = receiver.queued.try_acquire_many(203).unwrap();
+    let bytes = inner.uploads.take(inner.store.memory.uploads, 101).unwrap();
+    let backlog = receiver.queued.wait(203).await;
     let mut held = Some((readers, bytes, backlog));
-    let task = tokio::spawn(receiver.load_reports(control));
+    let reports = receiver.load_reports(control);
+    tokio::pin!(reports);
     let start = tokio::time::Instant::now();
     for (ms, expected) in [(100, [203u32, (15 << 20) + 101, 3]), (200, [0, 0, 0])] {
-        let Frame(tag, id, payload) = replies.recv().await.unwrap();
+        let Frame(tag, id, payload) = tokio::select! {
+            _ = &mut reports => panic!("LOAD reporter stopped"),
+            frame = replies.recv() => frame.unwrap(),
+        };
         assert_eq!(start.elapsed(), Duration::from_millis(ms));
         assert_eq!((tag, id), (LOAD, 0));
         assert_eq!(payload, expected.map(u32::to_be_bytes).concat());
         drop(held.take());
     }
-
-    task.abort();
 }
 #[tokio::test(start_paused = true)]
 async fn upstream_failure_is_not_congestion() {
@@ -52,7 +54,7 @@ async fn aborted_tail_cannot_commit_even_if_all_literals_arrived() {
     assert!(receiver.inner.store.read(open.tenant, open.hash).is_none());
     assert!(receiver.uploads.is_empty());
     assert_eq!(receiver.inner.readers.available_permits(), 32);
-    assert_eq!(receiver.inner.uploads.available_permits(), 32 << 20);
+    assert_eq!(receiver.inner.uploads.used(), 0);
 }
 #[tokio::test]
 async fn cancel_before_release_drains_and_verifies_but_never_sends_the_last_byte() {
@@ -100,8 +102,8 @@ async fn event_credit_precedes_encoding_and_survives_slicing() {
     let record = encoder.next(&mut input, true).unwrap();
     assert_eq!(input.len(), MAX_RECORD - 2);
     let cost = Frame::encoded_len(42, record.len());
-    let budget = Arc::new(Semaphore::new(cost));
-    let held = budget.try_acquire().unwrap();
+    let budget = WaitingPool::new(cost);
+    let held = budget.wait(1).await;
     let (output, mut rx) = mpsc::channel(1);
     let called = std::cell::Cell::new(false);
     let pending = enqueue(&output, &budget, EVENT, 42, record.len(), || {
@@ -114,8 +116,8 @@ async fn event_credit_precedes_encoding_and_survives_slicing() {
     drop(held);
     pending.await.unwrap();
     let last = rx.try_recv().unwrap().2.slice(1..);
-    assert_eq!(budget.available_permits(), 0);
+    assert_eq!(budget.used(), cost);
     assert_eq!(last.as_ref(), b"\0\n\n");
     drop(last);
-    assert_eq!(budget.available_permits(), cost);
+    assert_eq!(budget.used(), 0);
 }
