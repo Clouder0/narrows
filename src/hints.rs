@@ -234,11 +234,13 @@ impl Hints {
         rows.sort_unstable_by_key(|row| row.0);
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(format!(".{}.tmp", std::process::id()));
+        // Never follow a symbolic link planted at the temporary name.
         let file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(&tmp)?;
         let mut writer = io::BufWriter::with_capacity(256 << 10, file);
         let mut checksum = crate::CRC.digest();

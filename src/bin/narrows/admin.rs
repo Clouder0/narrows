@@ -190,7 +190,7 @@ async fn serve(
     };
     let slots = Arc::new(Semaphore::new(16));
     loop {
-        let socket = crate::listener::accept(&listener).await;
+        let socket = narrows::accept(&listener).await;
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };

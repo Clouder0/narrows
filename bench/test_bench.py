@@ -85,7 +85,7 @@ class BenchTests(unittest.TestCase):
 
         case = Case("x", "s", "/", b"x", (b"data: ok\n\n",))
         digest = b"a" * 32
-        prefix = bytes(9) + b"\x01t\x04POST\x01/\x01" + digest
+        prefix = bytes(17) + b"\x01t\x04POST\x01/\x01" + digest
         suffix = b"\x07x-bench\x01x"
         upload = (
             frame(wire.OPEN, 1, prefix + b"\x02" + bytes(32) + suffix)
@@ -97,7 +97,8 @@ class BenchTests(unittest.TestCase):
         )
         up = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + h2(upload)
         reply = (
-            frame(wire.MISS, 1)
+            frame(wire.GRANT, 2, bytes(4))
+            + frame(wire.MISS, 1)
             + frame(wire.READY, 2)
             + frame(wire.STORED, 2, digest)
             + frame(wire.HEADERS, 2)
@@ -105,8 +106,10 @@ class BenchTests(unittest.TestCase):
             + frame(wire.CLOSE, 2, b"\0")
         )
 
+        hello = frame(wire.HELLO, 0, wire.FORMAT + bytes(17))
+
         def counters(payload):
-            down = h2(wire.zstd.compress(payload))
+            down = h2(hello + wire.zstd.compress(payload))
             return wire.measure([(up, down)], 0, {"x": case}, False)[0]
 
         counts = counters(reply)

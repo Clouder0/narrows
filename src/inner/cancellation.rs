@@ -344,6 +344,95 @@ fn only_the_equal_share_refuses_a_tenant_holding_more_than_its_share() {
     assert_eq!(inner.window(&large(2)).unwrap().size, wide);
 }
 
+// T-430 review B2: a large upload holds its reader from OPEN to END, for
+// its whole WAN transfer. One tenant's 32 slow large uploads take half the
+// large-upload readers; the rest are refused with inner_readers. Another
+// tenant's small request still gets a reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_tenants_slow_large_uploads_leave_readers_for_another_tenant() {
+    use crate::reason::Reason;
+    let (target, _requests, _server) = crate::test_support::upstream(64).await;
+    let inner = Arc::new(Inner::new(vec![target]));
+    let (mut receiver, _data, mut replies) = crate::test_support::receiver(inner.clone(), 256);
+    let body = vec![b'x'; 200_000];
+    for id in 1..=32 {
+        let open = Open {
+            target: target.into(),
+            ..crate::test_support::open(1, &body)
+        };
+        let frame = Frame(OPEN, id, open.encode().unwrap());
+        receiver.receive(frame).await.unwrap();
+    }
+    // Half the large-upload readers are held; the other uploads were refused.
+    let held = LARGE_READERS / 2;
+    for _ in held..32 {
+        let Frame(tag, _, code) = crate::test_support::reply(&mut replies).await;
+        assert_eq!(
+            (tag, &code[..]),
+            (CLOSE, &[Reason::InnerReaders.code()][..])
+        );
+    }
+    assert_eq!(inner.readers.available_permits(), READERS - held);
+    let small = Open {
+        target: target.into(),
+        ..crate::test_support::open(2, b"hello")
+    };
+    let frame = Frame(OPEN, 100, small.encode().unwrap());
+    receiver.receive(frame).await.unwrap();
+    // It holds a reader while it waits for its body.
+    crate::test_support::wait_while("tenant 2's small request takes a reader", || {
+        inner.readers.available_permits() == READERS - held
+    })
+    .await;
+    assert!(replies.try_recv().is_err(), "tenant 2 refused");
+}
+
+// The readers of large uploads leave room for one more tenant, so a tenant
+// that has none always finds one, and the first tenant shrinks to its share
+// as its uploads end. However tenants arrive, small requests keep readers.
+#[test]
+fn large_upload_readers_leave_room_for_a_tenant_that_has_none() {
+    let inner = Inner::new(vec![]);
+    let large = |tenant| crate::test_support::open(tenant, &vec![0; DIRECT_UPLOAD + 1]);
+    let take = |tenant| {
+        (0..READERS)
+            .map_while(|_| inner.reader(&large(tenant)))
+            .collect::<Vec<_>>()
+    };
+    let mut first = take(1);
+    assert_eq!(first.len(), LARGE_READERS / 2);
+    // Tenant 2 arrives while tenant 1 holds half.
+    let second = take(2);
+    assert_eq!(second.len(), LARGE_READERS / 3);
+    // Tenant 3 arrives before either shrinks: it gets the rest of the
+    // large-upload readers, and small requests still find readers.
+    let third = take(3);
+    assert_eq!(third.len(), LARGE_READERS - first.len() - second.len());
+    let small: Vec<_> = (0..READERS)
+        .map_while(|i| inner.reader(&crate::test_support::open(i as i64, b"small")))
+        .collect();
+    assert!(
+        !small.is_empty(),
+        "three tenants' large uploads hold every reader"
+    );
+    assert_eq!(small.len(), READERS - LARGE_READERS);
+    drop((third, small));
+    // Tenant 1 is beyond its share of two tenants plus room: a freed
+    // reader does not go back to it, while a new tenant finds one.
+    first.truncate(LARGE_READERS / 3);
+    assert!(inner.reader(&large(1)).is_none());
+    assert!(inner.reader(&large(4)).is_some());
+    // BASE queries do not count against the share.
+    let ask = Open {
+        base: Base::Ask,
+        ..large(1)
+    };
+    assert!(inner.reader(&ask).is_some());
+    drop((first, second));
+    let reading = inner.reading.lock().unwrap();
+    assert!(reading.total == 0 && reading.tenants.is_empty());
+}
+
 // One case per reason the worker decides at OPEN: the CLOSE it sends. The
 // parent's bridge counts every worker CLOSE by its reason (tests/reasons.rs).
 #[tokio::test]

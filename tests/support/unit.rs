@@ -1,4 +1,5 @@
 //! Fixtures that need access to crate-private protocol types.
+pub(crate) mod delay;
 pub(crate) mod server;
 mod temp;
 pub(crate) use temp::Temp;

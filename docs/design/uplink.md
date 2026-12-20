@@ -184,3 +184,35 @@ mean of three passes.
 
 **Cost.** None measured. The data are synthetic, and real request bodies may
 rank the levels differently.
+
+## 7 · Readers of large uploads, by tenant
+
+**What.** The inner runs each rebuild on one of 32 readers, and a large
+upload holds its reader from OPEN to END, for its whole WAN transfer. The
+readers of large uploads follow the share rule of §3 with a budget of 28
+readers, with one difference: the tenants counted are those holding such a
+reader, counting itself and one more. A tenant alone holds at most 14, two
+tenants at most 9 each, three at most 7. Small uploads and BASE queries,
+which hold a reader for about one round trip, take any free reader; the
+four readers outside the budget are always theirs. An upload refused a
+reader gets `inner_readers`, as before.
+
+**Why.** Without a share, one tenant's 32 concurrent large uploads held
+every reader, and every other tenant's requests, small ones included, got
+`inner_readers` (T-430 review B2; at 100 Mbit/s the outer admits that
+many). §3 counts tenants that wait at the initial window, so a newcomer is
+in the share before it holds anything. An upload cannot wait for a reader
+the same way: its unread relay body would hold the relay connection's h2
+window, the holders' bodies could no longer arrive, and no reader would be
+freed. So a refused upload ends at once, and the rule leaves room for one
+tenant that holds none instead. A newcomer always finds readers, and a
+tenant above its share gets none back as its uploads end.
+
+**Cost.** A tenant alone has 14 concurrent large uploads at the inner
+instead of 32; the 15th gets `inner_readers`, which the relay reports as
+full. At badjack's 30 Mbit/s the outer admits 11–19 of one tenant's large
+uploads, so the 15th to 19th can be refused where they were not. When
+tenants arrive faster than earlier ones' uploads end, those holdings exceed
+the new shares until they end; meanwhile a newcomer's large upload can find
+the 28 readers busy (14 + 9 + 5 for three tenants arriving in turn), while
+small requests keep the other four (T-434 review n2).

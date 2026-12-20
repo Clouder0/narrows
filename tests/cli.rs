@@ -128,3 +128,42 @@ async fn status_prints_the_admin_json_and_fails_on_an_error_status() {
         "{err}"
     );
 }
+
+// T-434 review n1: the outer's handshake pool is half the soft open file
+// limit, so the outer raises the soft limit to the hard one at start.
+#[test]
+fn the_outer_raises_its_open_file_limit_to_the_hard_limit() {
+    let dir = support::Temp::create();
+    let root = &dir.0;
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    std::fs::write(root.join("node.pem"), cert.cert.pem()).unwrap();
+    std::fs::write(root.join("node.key"), cert.signing_key.serialize_pem()).unwrap();
+    std::fs::write(
+        root.join("outer.toml"),
+        "listen='127.0.0.1:0'\nwan_listen='127.0.0.1:0'\ntunnel=true\n\
+         [tls]\ncert='node.pem'\nkey='node.key'\nca='node.pem'\n",
+    )
+    .unwrap();
+    let mut child = support::spawn(
+        Command::new("sh")
+            .args(["-c", "ulimit -Sn 256 && exec \"$0\" outer outer.toml", BIN])
+            .current_dir(root)
+            .stdout(std::process::Stdio::piped()),
+    );
+    let lines = support::Lines::new(child.stdout.take().unwrap(), |_| {});
+    lines.next("the outer's relay address");
+    lines.next("the outer's WAN address");
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", child.id())).unwrap();
+    let files: Vec<&str> = limits
+        .lines()
+        .find(|l| l.starts_with("Max open files"))
+        .unwrap()
+        .split_whitespace()
+        .skip(3)
+        .take(2)
+        .collect();
+    assert_eq!(
+        files[0], files[1],
+        "soft and hard open file limits: {files:?}"
+    );
+}

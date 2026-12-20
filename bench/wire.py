@@ -14,7 +14,7 @@ from corpus import TOKENS
 HELLO, OPEN, BODY, END, READY, MISS, BASE, STORED = range(1, 9)
 # HELLO starts with the format fingerprint that the golden vectors pin.
 FORMAT = bytes.fromhex((Path(__file__).parent.parent / "tests/vectors/format.hex").read_text())
-EVENT, CLOSE, HEADERS, LOAD, DELTAS, RESERVE, ADMIT, STALL = 10, 11, 13, 14, 15, 16, 17, 18
+EVENT, CLOSE, HEADERS, LOAD, DELTAS, RESERVE, ADMIT, STALL, GRANT = 10, 11, 13, 14, 15, 16, 17, 18, 19
 
 
 def require(ok, message):
@@ -155,8 +155,9 @@ def frames(data):
 
 
 def request(data):
-    # OPEN after the relay-only length/count pair (src/wire.rs).
-    pos = 9 + 8 * data[8]
+    # OPEN after the relay-only length/count pair (src/wire.rs): tenant,
+    # attempt id, then the session flag.
+    pos = 17 + 8 * data[16]
     for _ in range(3):
         n, pos = number(data, pos)
         pos += n
@@ -261,8 +262,13 @@ def measure(streams, baseline, cases, relay):
         live += len(stream)
         records = defaultdict(list)
         replies = defaultdict(dict)
+        if not relay:
+            # The WAN downlink's HELLO precedes its zstd stream.
+            tag, _, data, n = next(frames(stream))
+            require(tag == HELLO and data[:8] == FORMAT, "unexpected WAN HELLO")
+            stream = stream[n:]
         for tag, sid, data, _ in frames(zstd.ZstdDecompressor().decompress(stream)):
-            if tag in (LOAD, HELLO, STALL) or (tag != DELTAS and sid in probes):
+            if tag in (LOAD, HELLO, STALL, GRANT) or (tag != DELTAS and sid in probes):
                 continue
             if tag == DELTAS:
                 for i, value in unpack(data, sid):

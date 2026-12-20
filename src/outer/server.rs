@@ -1,6 +1,9 @@
 //! Accept relay mTLS and reverse WAN connections. Outer owns stream IDs and scheduling.
+//! A connection takes a relay or lane slot only once authenticated (handshakes.rs).
 use super::{Outer, OuterLimits, RelayConnection};
+use crate::Volume;
 use crate::{Body, ensure, invalid, queue::MAX_IN_FLIGHT, transport::*, wire::*};
+use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{Request, Response};
 use hyper::{body::Incoming, service::service_fn};
@@ -9,78 +12,124 @@ use std::{io, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Semaphore, mpsc},
-    time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
+// Read the WAN HELLO, which precedes the compressed downlink, before any
+// decoder exists. Return the volume and the bytes after HELLO.
+async fn read_hello(body: &mut h2::RecvStream, outer: &Outer) -> io::Result<(Volume, Bytes)> {
+    let len = Frame::encoded_len(0, INNER.len() + 16);
+    let mut buf = bytes::BytesMut::new();
+    while buf.len() < len {
+        let bytes = body
+            .data()
+            .await
+            .ok_or_else(|| invalid("WAN closed before HELLO"))?
+            .map_err(|_| invalid("WAN h2 DATA read failed"))?;
+        body.flow_control()
+            .release_capacity(bytes.len())
+            .map_err(|_| invalid("WAN h2 receive window update failed"))?;
+        outer.downloaded(bytes.len());
+        buf.extend_from_slice(&bytes);
+    }
+    let rest = buf.split_off(len).freeze();
+    let mut frames = Frames::uplink(outer.unknown.clone());
+    frames.push(&buf);
+    let frame = frames.next()?.ok_or_else(|| invalid("missing HELLO"))?;
+    let volume = hello_fields(&frame, INNER, true)?;
+    Ok((volume[..].try_into().unwrap(), rest))
+}
+
 async fn accept_inner(
     tcp: TcpStream,
     tls: Option<TlsAcceptor>,
     outer: Arc<Outer>,
 ) -> io::Result<()> {
+    let local = tcp.local_addr()?;
+    let addr = tcp.peer_addr()?;
+    // Unauthenticated until HELLO passes: the connection holds a place in
+    // the handshake pool and h2's default 64 KiB windows, nothing else.
+    let (mut connection, client, stream, body, lane, volume, rest) = outer
+        .handshakes
+        .enter()
+        .run(async {
+            wan_socket(&tcp)?;
+            let scheme = if tls.is_some() { "https" } else { "http" };
+            let stream: Box<dyn Transport> = if let Some(tls) = tls {
+                let stream = tls.accept(tcp).await?;
+                ensure(
+                    stream.get_ref().1.alpn_protocol() == Some(b"h2"),
+                    "WAN client did not negotiate h2",
+                )?;
+                Box::new(stream)
+            } else {
+                Box::new(tcp)
+            };
+            // h2 would buffer a 16 MiB header list from the peer by
+            // default; the WAN response carries two short fields.
+            let (mut client, mut connection) = h2::client::Builder::new()
+                .max_header_list_size(16 << 10)
+                .max_send_buffer_size(crate::outer::SEND_WINDOW)
+                .handshake(stream)
+                .await
+                .map_err(|_| invalid("WAN h2 client handshake failed"))?;
+            let request = Request::post(format!("{scheme}://{addr}{PATH}"))
+                .body(())
+                .unwrap();
+            let open = async {
+                let (response, stream) = client
+                    .send_request(request, false)
+                    .map_err(|_| invalid("WAN h2 POST failed"))?;
+                let response = response
+                    .await
+                    .map_err(|_| invalid("WAN h2 response failed"))?;
+                ensure(response.status() == 200, "WAN POST rejected")?;
+                let lane = match response.headers().get(LANE).map(|h| h.as_bytes()) {
+                    Some(b"0") => 0,
+                    Some(b"1") => 1,
+                    _ => return Err(invalid("invalid WAN lane header")),
+                };
+                let mut body = response.into_body();
+                let (volume, rest) = read_hello(&mut body, &outer).await?;
+                Ok::<_, io::Error>((stream, body, lane, volume, rest))
+            };
+            let (stream, body, lane, volume, rest) = tokio::select! {
+                r=open=>r?,
+                _=&mut connection=>return Err(invalid("WAN h2 connection ended")),
+            };
+            Ok((connection, client, stream, body, lane, volume, rest))
+        })
+        .await?;
+    // Authenticated: take a lane slot and a decoder, then open the windows.
+    let Ok(_slot) = outer.lanes.clone().try_acquire_owned() else {
+        return Err(invalid("WAN lane slots full"));
+    };
     let _decoder = outer
         .wan
         .take(outer.memory.wan, DECODER_BYTES)
         .map_err(|_| invalid("WAN connection budget exhausted"))?;
-    let local = tcp.local_addr()?;
-    let addr = tcp.peer_addr()?;
-    let (mut driver, ping, stream, mut frames, lane, client) = timeout(DEAD, async {
-        wan_socket(&tcp)?;
-        let scheme = if tls.is_some() { "https" } else { "http" };
-        let stream: Box<dyn Transport> = if let Some(tls) = tls {
-            let stream = tls.accept(tcp).await?;
-            ensure(
-                stream.get_ref().1.alpn_protocol() == Some(b"h2"),
-                "WAN client did not negotiate h2",
-            )?;
-            Box::new(stream)
-        } else {
-            Box::new(tcp)
-        };
-        let (mut client, mut driver) = h2::client::Builder::new()
-            .initial_window_size(WINDOW)
-            .initial_connection_window_size(WINDOW)
-            .max_send_buffer_size(crate::outer::SEND_WINDOW)
-            .handshake(stream)
-            .await
-            .map_err(|_| invalid("WAN h2 client handshake failed"))?;
-        let ping = driver
-            .ping_pong()
-            .ok_or_else(|| invalid("WAN h2 client ping unavailable"))?;
-        let driver = scopeguard::guard(tokio::spawn(driver), |d| d.abort());
-        let request = Request::post(format!("{scheme}://{addr}{PATH}"))
-            .body(())
-            .unwrap();
-        let (response, stream) = client
-            .send_request(request, false)
-            .map_err(|_| invalid("WAN h2 POST failed"))?;
-        let response = response
-            .await
-            .map_err(|_| invalid("WAN h2 response failed"))?;
-        ensure(response.status() == 200, "WAN POST rejected")?;
-        let lane = match response.headers().get(LANE).map(|h| h.as_bytes()) {
-            Some(b"0") => 0,
-            Some(b"1") => 1,
-            _ => return Err(invalid("invalid WAN lane header")),
-        };
-        let monitor = outer.clone();
-        let frames = decode(
-            || (),
-            outer.unknown.clone(),
-            incoming(response.into_body())
-                .inspect(move |bytes| {
-                    if let Ok(bytes) = bytes {
-                        monitor.downloaded(bytes.len());
-                    }
-                })
-                .boxed(),
-        );
-        let frames = frames.map(|r| r.map(|(frame, ..)| frame));
-        Ok::<_, io::Error>((driver, ping, stream, frames, lane, client))
-    })
-    .await??;
+    connection.set_target_window_size(WINDOW);
+    connection
+        .set_initial_window_size(WINDOW)
+        .map_err(|_| invalid("WAN h2 window update failed"))?;
+    let ping = connection
+        .ping_pong()
+        .ok_or_else(|| invalid("WAN h2 client ping unavailable"))?;
+    let mut driver = scopeguard::guard(tokio::spawn(connection), |d| d.abort());
     let _client = client;
-    let volume = timeout(DEAD, hello(&mut frames, INNER, true)).await??;
-    let active = outer.online(lane, stream, volume[..].try_into().unwrap())?;
+    let monitor = outer.clone();
+    let mut frames = decode(
+        || (),
+        outer.unknown.clone(),
+        futures_util::stream::iter((!rest.is_empty()).then_some(Ok(rest)))
+            .chain(incoming(body).inspect(move |bytes| {
+                if let Ok(bytes) = bytes {
+                    monitor.downloaded(bytes.len());
+                }
+            }))
+            .boxed(),
+    )
+    .map(|r| r.map(|(frame, ..)| frame));
+    let active = outer.online(lane, stream, volume)?;
     let _offline = scopeguard::guard((), |_| outer.offline(&active));
     let measure = async {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -109,25 +158,28 @@ async fn accept_inner(
 }
 
 async fn listen_wan(listener: TcpListener, outer: Arc<Outer>) -> io::Result<()> {
-    let mut connections = tokio::task::JoinSet::new();
     loop {
-        tokio::select! {
-            result=listener.accept()=>{
-                let (tcp,_)=result?;
-                // Two active lanes plus room for concurrent reconnects.
-                if connections.len()>=4 {continue;}
-                let outer=outer.clone();
-                let tls=outer.state.lock().unwrap().config.as_ref().and_then(|c|c.wan.clone());
-                connections.spawn(async move {
-                    if accept_inner(tcp,tls,outer).await.is_err() {
-                        narrows_log!(Warn,"WAN connection failed or closed");
-                    }
-                });
+        let tcp = crate::accept(&listener).await;
+        let outer = outer.clone();
+        let tls = outer
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .as_ref()
+            .and_then(|c| c.wan.clone());
+        tokio::spawn(async move {
+            if accept_inner(tcp, tls, outer).await.is_err() {
+                narrows_log!(Warn, "WAN connection failed or closed");
             }
-            Some(done)=connections.join_next()=>done?,
-        }
+        });
     }
 }
+
+// Authenticated relay connections. Each also takes connection credit.
+const RELAY_SLOTS: usize = 64;
+// Two active lanes plus room for concurrent reconnects.
+pub(super) const LANE_SLOTS: usize = 4;
 
 pub(crate) fn relay_server() -> hyper::server::conn::http2::Builder<TokioExecutor> {
     let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
@@ -292,31 +344,24 @@ impl OuterService {
 }
 
 async fn listen_relays(listener: TcpListener, outer: Arc<Outer>) -> io::Result<()> {
-    let slots = Arc::new(Semaphore::new(64));
+    let slots = Arc::new(Semaphore::new(RELAY_SLOTS));
     loop {
-        let (tcp, _) = listener.accept().await?;
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
-            continue;
-        };
+        let tcp = crate::accept(&listener).await;
         let outer = outer.clone();
+        let slots = slots.clone();
         let (acceptor, compression) = {
             let state = outer.state.lock().unwrap();
             let config = state.config.as_ref().unwrap();
             (config.relay.clone(), config.compression)
         };
-        let Ok(guard) = outer
-            .connections
-            .take(outer.memory.connections, compression.relay_bytes())
-        else {
-            continue;
-        };
-        let guard = Arc::new(guard);
+        // Unauthenticated until the mTLS handshake succeeds: only a place
+        // in the handshake pool, no relay slot and no connection credit.
+        let pending = outer.handshakes.enter();
         tokio::spawn(async move {
-            let _slot = slot;
             if socket(&tcp).is_err() {
                 return;
             }
-            let Ok(Ok(stream)) = timeout(CONNECT, acceptor.accept(tcp)).await else {
+            let Ok(stream) = pending.run(async { acceptor.accept(tcp).await }).await else {
                 outer
                     .handshake_errors
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -327,6 +372,18 @@ async fn listen_relays(listener: TcpListener, outer: Arc<Outer>) -> io::Result<(
             if peer.alpn_protocol() != Some(b"h2") {
                 return;
             }
+            let Ok(_slot) = slots.try_acquire_owned() else {
+                narrows_log!(Warn, "relay slots full");
+                return;
+            };
+            let Ok(guard) = outer
+                .connections
+                .take(outer.memory.connections, compression.relay_bytes())
+            else {
+                narrows_log!(Warn, "relay connection credit exhausted");
+                return;
+            };
+            let guard = Arc::new(guard);
 
             let (control_tx, control) = mpsc::channel(2 * MAX_IN_FLIGHT);
             let (data_tx, data) = mpsc::channel(8192);

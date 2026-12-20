@@ -116,29 +116,43 @@ const SSE: &str = concat!(
 
 // Drain a predetermined set of frames. No concurrent producers during a
 // flush. Capture the actual zstd stream and its packed EVENT/DELTAS bytes.
-async fn capture_down(name: &str, body: Body) -> Vec<Frame> {
+// A WAN downlink starts with its HELLO frame uncompressed.
+async fn capture_down(name: &str, body: Body, hello: bool) -> Vec<Frame> {
     tokio::time::pause();
-    let compressed = body
+    let stream = body
         .collect()
         .within("body.collect()")
         .await
         .unwrap()
         .to_bytes();
     tokio::time::resume();
-    let mut raw = vec![0; 8192];
+    let raw_hello = if hello {
+        Frame::encoded_len(0, INNER.len() + 16)
+    } else {
+        0
+    };
+    let compressed = stream.slice(raw_hello..);
+    let mut raw = stream[..raw_hello].to_vec();
+    let start = raw.len();
+    raw.resize(start + 8192, 0);
     let step = Decoder::new()
         .unwrap()
-        .run_on_buffers(&compressed, &mut raw)
+        .run_on_buffers(&compressed, &mut raw[start..])
         .unwrap();
     assert_eq!(step.bytes_read, compressed.len());
-    golden(name, &raw[..step.bytes_written]);
-    golden(&format!("{name}-zstd"), &compressed);
+    golden(name, &raw[..start + step.bytes_written]);
+    golden(&format!("{name}-zstd"), &stream);
+    let mut out = vec![];
+    if hello {
+        let mut frames = Frames::uplink(Default::default());
+        frames.push(&stream[..raw_hello]);
+        out.push(frames.next().unwrap().unwrap());
+    }
     let mut frames = decode(
         || (),
         Default::default(),
         futures_util::stream::iter([Ok(compressed)]).boxed(),
     );
-    let mut out = vec![];
     while let Some(item) = frames.next().within("frames.next()").await {
         out.push(item.unwrap().0);
     }
@@ -215,7 +229,7 @@ async fn route(capture: peer::Capture) {
     for (i, lane) in lanes.into_iter().enumerate() {
         golden(&format!("outer-inner-{i}"), &lane.bytes);
         let body = worker::run(&lane.bytes, &capture).await;
-        let mut frames = capture_down(&format!("inner-outer-{i}"), body)
+        let mut frames = capture_down(&format!("inner-outer-{i}"), body, true)
             .await
             .into_iter();
         assert_eq!(frames.next().unwrap().0, HELLO);
@@ -226,7 +240,7 @@ async fn route(capture: peer::Capture) {
     outer.disconnect(&connection);
     drop(connection);
     let body = downstream(Downstream { data, control }, Compression::for_relay(), None);
-    let frames = capture_down("outer-relay", body).await;
+    let frames = capture_down("outer-relay", body, false).await;
     assert!(frames.iter().any(|f| f.0 == ADMIT && f.1 == 2));
     let has = |tag, id, payload: &[u8]| {
         frames
@@ -300,8 +314,15 @@ fn format_vector() {
         }
         assert_eq!(at, bytes.len(), "{name}: trailing bytes");
     }
-    for name in ["inner-outer-0", "inner-outer-1", "outer-relay"] {
-        digest.update(&read_vector(&format!("{name}-zstd"))[..ZSTD_HEADER]);
+    // The WAN downlink's zstd stream follows its uncompressed HELLO.
+    let hello = Frame::encoded_len(0, INNER.len() + 16);
+    for (name, at) in [
+        ("inner-outer-0", hello),
+        ("inner-outer-1", hello),
+        ("outer-relay", 0),
+    ] {
+        digest.update(&(at as u64).to_le_bytes());
+        digest.update(&read_vector(&format!("{name}-zstd"))[at..at + ZSTD_HEADER]);
     }
     digest.update(&checkpoint_bytes());
     let digest = digest.finalize();

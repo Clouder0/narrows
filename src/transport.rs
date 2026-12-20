@@ -375,9 +375,10 @@ pub(crate) fn send_batches(
         let mut pack=crate::deltas::Pack::default();
         let mut batch=Vec::new();
         let mut buf=Vec::with_capacity(RESPONSE_BATCH*2);
+        // The WAN HELLO precedes compression, so the outer reads it
+        // before it spends a decoder on an unauthenticated peer.
         if let Some(volume)=volume{
-            Frame(HELLO,0,[INNER,&volume].concat().into()).write(&mut buf);
-            yield z.compress(&buf)?;
+            yield Frame(HELLO,0,[INNER,&volume].concat().into()).bytes();
         }
         while let Some(frame)=rx.next().await {
             buf.clear();

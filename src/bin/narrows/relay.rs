@@ -1,5 +1,5 @@
 //! Standalone HTTP entry point. One route, one relay attempt, no direct dial.
-use crate::{config::relay::Config, listener};
+use crate::config::relay::Config;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{
@@ -9,7 +9,7 @@ use http::{
 use http_body_util::BodyExt;
 use hyper::service::service_fn;
 use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto::Builder,
 };
 use narrows::{
@@ -67,9 +67,12 @@ struct Proxy {
     inbound: Arc<Inbound>,
 }
 
+// Time a client connection may wait for a request head before closing.
+const HEADER_READ: Duration = Duration::from_secs(30);
+
 async fn serve(current: &Arc<ArcSwap<Proxy>>, listener: TcpListener) {
     loop {
-        let socket = listener::accept(&listener).await;
+        let socket = narrows::accept(&listener).await;
         // Reserve even before the HTTP/1 vs h2c preface is known.
         let Ok(slot) = current.load().window() else {
             continue;
@@ -82,8 +85,17 @@ async fn serve(current: &Arc<ArcSwap<Proxy>>, listener: TcpListener) {
                 async move { Ok::<_, Infallible>(proxy.handle(request).await) }
             });
             let mut server = Builder::new(TokioExecutor::new());
+            // A client that sends no complete request head, also between
+            // keep-alive requests, loses its connection and window.
+            server
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ);
             server
                 .http2()
+                .timer(TokioTimer::new())
+                .keep_alive_interval(HEADER_READ / 2)
+                .keep_alive_timeout(HEADER_READ / 2)
                 .initial_connection_window_size(WINDOW as u32)
                 .initial_stream_window_size(WINDOW as u32)
                 .max_send_buf_size(32 << 10);
@@ -212,7 +224,8 @@ impl Proxy {
                     .send_http_until(parts.method, attempt, Arc::new(charge), deadline, None);
             return match timeout_at(deadline, send).await {
                 Ok(Ok(reply)) => reply,
-                _ => log.busy("DOWN", config.retry_after_seconds),
+                Ok(Err(e)) => log.failed(e.reason(), e.outcome(), config.retry_after_seconds),
+                Err(_) => log.busy("DOWN", config.retry_after_seconds),
             };
         }
         let log = Arc::new(Mutex::new(log));
@@ -228,10 +241,14 @@ impl Proxy {
         );
         let reply = match timeout_at(deadline, send).await {
             Ok(Ok(reply)) => reply,
-            Ok(Err(e)) if e.outcome() == relay::Outcome::Full => {
-                return log.lock().unwrap().busy("FULL", config.retry_after_seconds);
+            Ok(Err(e)) => {
+                return log.lock().unwrap().failed(
+                    e.reason(),
+                    e.outcome(),
+                    config.retry_after_seconds,
+                );
             }
-            _ => return log.lock().unwrap().busy("DOWN", config.retry_after_seconds),
+            Err(_) => return log.lock().unwrap().busy("DOWN", config.retry_after_seconds),
         };
         log.lock().unwrap().head(reply.status(), None);
         reply.map(|body| {
@@ -351,6 +368,20 @@ impl Access {
             .status(status)
             .body(Body::default())
             .unwrap()
+    }
+    // A body too big for the relay's encode pool fails the same way on
+    // every retry: 413, as for one above `max_body_bytes`.
+    fn failed(
+        &mut self,
+        reason: Option<relay::Reason>,
+        outcome: relay::Outcome,
+        retry: u32,
+    ) -> Response<Body> {
+        match (reason, outcome) {
+            (Some(relay::Reason::RelayOversize), _) => self.reject(StatusCode::PAYLOAD_TOO_LARGE),
+            (_, relay::Outcome::Full) => self.busy("FULL", retry),
+            _ => self.busy("DOWN", retry),
+        }
     }
     fn busy(&mut self, outcome: &'static str, retry: u32) -> Response<Body> {
         self.head(StatusCode::SERVICE_UNAVAILABLE, Some(outcome));

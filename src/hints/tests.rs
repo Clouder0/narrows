@@ -305,3 +305,18 @@ fn charges_exact_costs_and_resizes_down_to_the_limit() {
     assert_eq!(index.insert((1, [1; 32]), vec![1, 2].into(), parts(), 0), 0);
     assert_eq!(index.usage(), (0, cost - 1, 0));
 }
+
+// T-430 review N9: a symbolic link at the temporary name fails the save
+// instead of truncating the file it points to.
+#[test]
+fn a_snapshot_never_writes_through_a_link_at_its_temporary_name() {
+    let dir = crate::test_support::Temp::create();
+    let path = dir.0.join("hints");
+    let victim = dir.0.join("victim");
+    std::fs::write(&victim, b"keep").unwrap();
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+    assert!(Hints::save(&Mutex::new(Hints::default()), &path).is_err());
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+}

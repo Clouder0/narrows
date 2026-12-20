@@ -4,7 +4,6 @@
 mod admin;
 mod check;
 mod config;
-mod listener;
 mod relay;
 
 #[cfg(all(feature = "mimalloc", feature = "jemalloc"))]
@@ -70,6 +69,16 @@ fn main() -> Result<(), Error> {
 #[tokio::main(flavor = "current_thread")]
 async fn outer(path: &str) -> Result<(), Error> {
     use tokio::net::TcpListener;
+    // The handshake pool is half the soft open file limit: use the hard one.
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let files = getrlimit(Resource::Nofile);
+    setrlimit(
+        Resource::Nofile,
+        rustix::process::Rlimit {
+            current: files.maximum,
+            ..files
+        },
+    )?;
     let (control, config) = admin::Control::open("outer", path, config::outer::parse).await?;
     let relay = TcpListener::bind(config.listen).await?;
     let wan = TcpListener::bind(config.wan_listen).await?;

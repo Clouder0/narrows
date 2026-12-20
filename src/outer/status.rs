@@ -71,6 +71,11 @@ impl Outer {
             "relay_handshake_errors_total",
             self.handshake_errors.load(Relaxed),
         );
+        r.gauge("handshakes", self.handshakes.pending());
+        r.counter(
+            "handshakes_evicted_total",
+            self.handshakes.evicted.load(Relaxed),
+        );
         r.counter("stalls_total", stalls);
         r.counter("uplink_bytes_total", up);
         r.counter("downlink_bytes_total", down);

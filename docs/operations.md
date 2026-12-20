@@ -42,7 +42,30 @@ an empty store.
 
 Use `tunnel = true` only when the outer and inner already talk through an
 authenticated, encrypted tunnel such as WireGuard. narrows then refuses to
-use a public address for the WAN hop.
+use a public address for the WAN hop. In tunnel mode the outer accepts as
+its inner whatever host connects first while no inner is online, so only the
+inner should be able to reach `wan_listen`.
+
+The outer's two ports must be reachable by peers without credentials, which
+can open connections at will. A connection takes a relay or lane slot only
+once it has authenticated: a relay after its TLS handshake, an inner after
+its HELLO. Until then it waits in one handshake pool for at most 3 s. The
+pool holds half the outer's open file limit, at most 4096 connections; when
+it is full, each new connection evicts the oldest waiting one. A peer at
+150 ms RTT needs about 1 s in the pool, so keeping it out takes over 4000
+new connections per second, and the cost of a waiting connection is a
+socket and its TLS or h2 handshake state. `narrows_outer_handshakes` shows
+the pool and `narrows_outer_handshakes_evicted_total` the evictions. The
+outer raises its soft open file limit to the hard one at start; give it
+`LimitNOFILE` of at least 16384, so that the pool has 4096 places. If you know your relays' and
+inner's addresses, also allow only those at a firewall in front of both
+ports.
+
+Whoever holds a relay certificate can name any tenant in its requests: the
+tenant is what the relay says it is. Such a certificate can read the stored
+requests of every tenant, by sending a request whose start matches one
+(the first 4 KiB or more) to an upstream that the inner's `allowlist`
+permits. Treat relay keys like credentials to all tenants' traffic.
 
 ### Connect clients
 
@@ -373,9 +396,9 @@ request reaches the upstream.
 **Will not succeed as sent (`outcome=refused`, access log `DOWN`).**
 
 - `relay_oversize` with `detail="relay_encoded"`: the body is too big for
-  the relay's `encoded` pool, and every retry fails the same way. Raise
-  the relay's `memory_bytes`, or lower `max_body_bytes` so that such bodies
-  get 413 instead.
+  the relay's `encoded` pool, and every retry fails the same way, so the
+  client gets 413 (access log `REJECT`). Raise the relay's `memory_bytes`,
+  or lower `max_body_bytes` below the pool.
 - `inner_target`: the route's `target` is not in the inner's
   `[worker] allowlist`. Add it as `IP:port`. A target with a host name is
   refused whenever the allowlist is not empty.
@@ -470,7 +493,7 @@ expect reuse, and `narrows_relay_hits_total` stays flat.
 | 404 | No route matches the host and path. |
 | 405 | CONNECT: the client uses the relay as an HTTP proxy instead of a base URL. |
 | 408 | The client sent no body data for `body_idle_timeout_seconds`. |
-| 413 | The body is larger than `max_body_bytes`. |
+| 413 | The body is larger than `max_body_bytes`, or too big for the relay's `encoded` pool (`relay_oversize`). |
 | 426 | WebSocket upgrades are not supported. |
 
 ### A reload did nothing

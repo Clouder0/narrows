@@ -1,4 +1,5 @@
 //! Integration fixtures shared by the independent test binaries.
+pub mod delay;
 pub mod server;
 mod temp;
 mod tls;

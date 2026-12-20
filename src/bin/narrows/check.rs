@@ -1,7 +1,6 @@
 //! Probe a deployment with a synthetic conversation, independent of production routes.
 //! The upstream reports the digest and length it received. The relay checks each
 //! response and requires a COPY hit before reporting success.
-use crate::listener;
 use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::{BodyExt, Full, Limited};
@@ -49,7 +48,7 @@ async fn upstream(listen: &str) -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     println!("{}", listener.local_addr()?);
     loop {
-        let socket = listener::accept(&listener).await;
+        let socket = narrows::accept(&listener).await;
         tokio::spawn(async move {
             let answer = service_fn(|req: Request<Incoming>| async move {
                 let text = match Limited::new(req.into_body(), 256 << 20).collect().await {

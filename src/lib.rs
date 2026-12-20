@@ -107,6 +107,23 @@ pub fn require_unchanged(fields: &[(&str, bool)]) -> io::Result<()> {
     }
 }
 
+/// Accept the next connection. Retry transient errors and back off for a
+/// second on resource exhaustion (e.g. the open file limit) rather than fail.
+pub async fn accept(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    use io::ErrorKind::*;
+    loop {
+        match listener.accept().await {
+            Ok((socket, _)) => return socket,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ConnectionRefused | ConnectionAborted | ConnectionReset
+                ) => {}
+            Err(_) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+        }
+    }
+}
+
 /// Streaming relay response. Dropping the body cancels an unfinished attempt.
 pub type Body = http_body_util::combinators::BoxBody<Bytes, io::Error>;
 

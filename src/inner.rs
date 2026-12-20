@@ -41,29 +41,41 @@ pub struct Inner {
     allowed: Arc<HashSet<SocketAddr>>,
     upstream: Upstream,
     uploads: Pool,
-    widened: Arc<Mutex<Widened>>,
+    widened: Arc<Mutex<Shares>>,
     streams: Arc<Semaphore>,
     readers: Arc<Semaphore>,
+    // Readers held by large uploads, by tenant.
+    reading: Arc<Mutex<Shares>>,
 }
 
-// Widened upload windows by tenant (T-410 review N3, design uplink.md §3).
+// Blocking rebuild jobs. Store work credit bounds their scratch.
+const READERS: usize = 32;
+// Readers large uploads may hold. The rest stay for small uploads and BASE
+// queries, which hold one for about a round trip.
+const LARGE_READERS: usize = READERS - 4;
+
+// Holdings of one scarce resource by tenant, under the share rule of
+// uplink.md §3: widened upload windows (T-410 review N3) and the readers of
+// large uploads (T-430 review B2).
 #[derive(Default)]
-struct Widened {
+struct Shares {
     total: usize,
     tenants: HashMap<i64, usize>,
-    // Large uploads left at the initial window, by tenant.
+    // Holders left without the resource and still running, by tenant.
     waiting: HashMap<i64, usize>,
 }
 
-impl Widened {
-    // Widen if the widened total stays within the budget and the tenant's
-    // own widened bytes within an equal share of it among the tenants with
-    // large uploads, widened or waiting at the initial window, counting
-    // this one. Unlike the deadline rule (uplink.md §2) the budget is a
-    // hard limit: beyond it, initial windows would find no credit. A waiting
-    // tenant gets its share as windows end, and nobody beyond its share can
-    // take a freed window first.
-    fn admit(&mut self, tenant: i64, extra: usize, budget: usize) -> bool {
+impl Shares {
+    // Admit if the total stays within the budget and the tenant's own
+    // holding within an equal share of it among the tenants holding or
+    // waiting, counting this one and `room` more. The budget is a hard
+    // limit: windows beyond it would leave initial windows no credit, and
+    // readers beyond it do not exist. A waiting tenant gets its share as
+    // holdings end, and nobody beyond its share can take a freed one first.
+    // A tenant refused a reader cannot wait (its unread relay body would
+    // hold the relay connection's window), so readers leave `room` for one
+    // tenant that has none yet instead.
+    fn admit(&mut self, tenant: i64, extra: usize, budget: usize, room: usize) -> bool {
         let own = self.tenants.get(&tenant).copied().unwrap_or(0);
         let others = self
             .tenants
@@ -75,23 +87,12 @@ impl Widened {
             )
             .filter(|&&t| t != tenant)
             .count();
-        let fits = self.total + extra <= budget && own + extra <= budget / (others + 1);
+        let fits = self.total + extra <= budget && own + extra <= budget / (others + 1 + room);
         if fits {
             self.total += extra;
             *self.tenants.entry(tenant).or_default() += extra;
         }
         fits
-    }
-    fn wait(&mut self, tenant: i64) {
-        *self.waiting.entry(tenant).or_default() += 1;
-    }
-    fn done_waiting(&mut self, tenant: i64) {
-        if let Some(n) = self.waiting.get_mut(&tenant) {
-            *n -= 1;
-            if *n == 0 {
-                self.waiting.remove(&tenant);
-            }
-        }
     }
     fn release(&mut self, tenant: i64, extra: usize) {
         self.total -= extra;
@@ -104,6 +105,59 @@ impl Widened {
     }
 }
 
+// One tenant's place in a `Shares`: `extra` held, or waiting if None.
+// Dropping it releases the holding or ends the wait.
+struct Share {
+    shares: Arc<Mutex<Shares>>,
+    tenant: i64,
+    held: Option<usize>,
+}
+
+impl Share {
+    fn admit(
+        shares: &Arc<Mutex<Shares>>,
+        tenant: i64,
+        extra: usize,
+        budget: usize,
+        room: usize,
+    ) -> Option<Self> {
+        shares
+            .lock()
+            .unwrap()
+            .admit(tenant, extra, budget, room)
+            .then(|| Self {
+                shares: shares.clone(),
+                tenant,
+                held: Some(extra),
+            })
+    }
+    fn wait(shares: &Arc<Mutex<Shares>>, tenant: i64) -> Self {
+        *shares.lock().unwrap().waiting.entry(tenant).or_default() += 1;
+        Self {
+            shares: shares.clone(),
+            tenant,
+            held: None,
+        }
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut shares = self.shares.lock().unwrap();
+        match self.held {
+            Some(extra) => shares.release(self.tenant, extra),
+            None => {
+                if let Some(n) = shares.waiting.get_mut(&self.tenant) {
+                    *n -= 1;
+                    if *n == 0 {
+                        shares.waiting.remove(&self.tenant);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // An upload's whole window, reserved from the upload credit when the
 // worker accepts its OPEN. Its pieces take from the window, never from the
 // shared credit, so a granted upload is never refused mid-transfer.
@@ -111,21 +165,9 @@ pub(super) struct Window {
     pub(super) size: usize,
     credit: Pool,
     _reserved: Charge,
-    // The tenant's share this window counts in: widened bytes, or None
-    // for a large upload waiting at the initial window.
-    widened: Option<(Arc<Mutex<Widened>>, i64, Option<usize>)>,
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        if let Some((widened, tenant, held)) = &self.widened {
-            let mut widened = widened.lock().unwrap();
-            match held {
-                Some(extra) => widened.release(*tenant, *extra),
-                None => widened.done_waiting(*tenant),
-            }
-        }
-    }
+    // A large upload's share of widened windows: widened, or waiting at
+    // the initial window.
+    _share: Option<Share>,
 }
 
 impl Inner {
@@ -135,39 +177,50 @@ impl Inner {
     fn window(&self, open: &Open) -> Result<Window, crate::budget::Full> {
         let limit = self.store.memory.uploads;
         let wide = (limit / 8).max(INITIAL_WINDOW);
-        let mut waiting = None;
-        if open.size > DIRECT_UPLOAD && wide > INITIAL_WINDOW {
-            let extra = wide - INITIAL_WINDOW;
-            if self
-                .widened
-                .lock()
-                .unwrap()
-                .admit(open.tenant, extra, limit / 2)
-            {
-                match self.uploads.take(limit, wide) {
-                    Ok(reserved) => {
-                        return Ok(Window {
-                            size: wide,
-                            credit: Pool::default(),
-                            _reserved: reserved,
-                            widened: Some((self.widened.clone(), open.tenant, Some(extra))),
-                        });
-                    }
-                    Err(_) => self.widened.lock().unwrap().release(open.tenant, extra),
-                }
-            }
-            waiting = Some((self.widened.clone(), open.tenant, None));
+        let large = open.size > DIRECT_UPLOAD && wide > INITIAL_WINDOW;
+        if large
+            && let Some(share) = Share::admit(
+                &self.widened,
+                open.tenant,
+                wide - INITIAL_WINDOW,
+                limit / 2,
+                0,
+            )
+            && let Ok(reserved) = self.uploads.take(limit, wide)
+        {
+            return Ok(Window {
+                size: wide,
+                credit: Pool::default(),
+                _reserved: reserved,
+                _share: Some(share),
+            });
         }
         let reserved = self.uploads.take(limit, INITIAL_WINDOW)?;
-        if waiting.is_some() {
-            self.widened.lock().unwrap().wait(open.tenant);
-        }
         Ok(Window {
             size: INITIAL_WINDOW,
             credit: Pool::default(),
             _reserved: reserved,
-            widened: waiting,
+            _share: large.then(|| Share::wait(&self.widened, open.tenant)),
         })
+    }
+
+    // A reader for `open`. The readers of large uploads, held for their
+    // whole WAN transfer, follow the share rule within LARGE_READERS,
+    // leaving room for one more tenant: alone a tenant holds half of them.
+    fn reader(&self, open: &Open) -> Option<(tokio::sync::OwnedSemaphorePermit, Option<Share>)> {
+        let share = if open.size > DIRECT_UPLOAD && open.base != Base::Ask {
+            Some(Share::admit(
+                &self.reading,
+                open.tenant,
+                1,
+                LARGE_READERS,
+                1,
+            )?)
+        } else {
+            None
+        };
+        let reader = self.readers.clone().try_acquire_owned().ok()?;
+        Some((reader, share))
     }
 }
 
@@ -206,7 +259,8 @@ impl Inner {
             writes: tokio_util::task::TaskTracker::new(),
             // Reader slots limit blocking jobs. Store work credit bounds
             // their scratch and the segments still held by HTTP.
-            readers: Arc::new(Semaphore::new(32)),
+            readers: Arc::new(Semaphore::new(READERS)),
+            reading: Default::default(),
             allowed: Arc::new(targets.into_iter().collect()),
             upstream: Upstream::new(write_ms),
             uploads: Pool::default(),
@@ -270,7 +324,7 @@ impl Receiver {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                let readers = 32 - inner.readers.available_permits();
+                let readers = READERS - inner.readers.available_permits();
                 // Keep the scheduler's v1 pressure weight per reader.
                 let used = inner.uploads.used() + readers * (5 << 20);
                 let mut payload = Vec::with_capacity(12);

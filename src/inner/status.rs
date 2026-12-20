@@ -21,7 +21,7 @@ impl Sample {
         Self {
             store: store.usage(),
             uploads: inner.uploads.used(),
-            readers: 32 - inner.readers.available_permits(),
+            readers: super::READERS - inner.readers.available_permits(),
             streams: MAX_IN_FLIGHT - inner.streams.available_permits(),
             queued: queue.used(),
             counts: std::array::from_fn(|i| match i {

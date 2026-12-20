@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 mod admission;
 #[cfg(fuzzing)]
 pub(crate) mod fuzz;
+mod handshakes;
 mod limits;
 pub(crate) mod server;
 mod status;
@@ -340,6 +341,8 @@ pub struct Outer {
     timing: Arc<crate::queue::Timings>,
     unknown: Unknown,
     handshake_errors: std::sync::atomic::AtomicU64,
+    handshakes: Arc<handshakes::Handshakes>,
+    lanes: Arc<tokio::sync::Semaphore>,
     state: Mutex<State>,
     pub changed: Notify,
     memory: Memory,
@@ -357,6 +360,8 @@ impl Outer {
             memory,
             unknown: Default::default(),
             handshake_errors: Default::default(),
+            handshakes: Arc::new(handshakes::Handshakes::new()),
+            lanes: Arc::new(tokio::sync::Semaphore::new(server::LANE_SLOTS)),
             timing: Default::default(),
             state: Mutex::new(State {
                 settings,

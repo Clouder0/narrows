@@ -125,10 +125,15 @@ async fn link(wan: &TcpListener) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<(u8, 
         let _keep = client;
         let mut decoder = Decoder::new().unwrap();
         let mut bytes = vec![];
+        // The 28-byte HELLO precedes the zstd stream.
+        let mut raw = 28;
         while let Some(Ok(frame)) = body.frame().await {
             let Ok(mut chunk) = frame.into_data() else {
                 continue;
             };
+            let n = raw.min(chunk.len());
+            bytes.extend_from_slice(&chunk.split_to(n));
+            raw -= n;
             let mut out = vec![0; 65536];
             while !chunk.is_empty() {
                 let step = decoder.run_on_buffers(&chunk, &mut out).unwrap();

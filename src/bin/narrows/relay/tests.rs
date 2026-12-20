@@ -102,3 +102,45 @@ async fn body_buffers_charge_exactly_the_declared_length() {
     let lens: Vec<_> = chunks.iter().map(Bytes::len).collect();
     assert_eq!(lens, [65_536, 14_464]);
 }
+
+// A body within max_body_bytes but too big for the encode pool fails the
+// same way on every retry: 413, never 503 with Retry-After.
+#[test]
+fn a_body_too_big_for_the_encode_pool_gets_413() {
+    use narrows::relay::{Outcome, Reason};
+    let mut log = Access::new(&Method::POST, false);
+    let response = log.failed(Some(Reason::RelayOversize), Outcome::Refused, 5);
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(response.headers().get(RETRY_AFTER).is_none());
+    for (reason, outcome, access) in [
+        (Reason::RelaySlots, Outcome::Full, "FULL"),
+        (Reason::RelayNoOuter, Outcome::Disconnect, "DOWN"),
+    ] {
+        let response = log.failed(Some(reason), outcome, 5);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[RETRY_AFTER], "5");
+        assert_eq!(log.outcome, Some(access));
+    }
+}
+
+// T-430 review N6: an idle client connection, before its first request or
+// between keep-alive requests, is closed and returns its window.
+#[tokio::test(start_paused = true)]
+async fn an_idle_client_connection_is_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let current = Arc::new(ArcSwap::from_pointee(proxy()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = current.clone();
+    tokio::spawn(async move { serve(&server, listener).await });
+    let mut idle = tokio::net::TcpStream::connect(address).await.unwrap();
+    idle.write_all(b"GET / HTTP/1.1\r\nHost: x").await.unwrap();
+    let start = Instant::now();
+    let mut buf = vec![];
+    idle.read_to_end(&mut buf)
+        .within_for(2 * HEADER_READ, "the relay closes an idle connection")
+        .await
+        .ok();
+    assert!(start.elapsed() >= HEADER_READ);
+    assert_eq!(current.load().inbound.windows.used(), 0);
+}

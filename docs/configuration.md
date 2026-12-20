@@ -32,10 +32,10 @@ outer and sends all requests over it.
 | `listen` | IP:port | required | restart | HTTP listener for clients. It has no TLS and no client authentication: keep it on a trusted network. |
 | `outer` | host:port | required | restart | Address of the outer's `listen`. The host is also the name checked against the outer's certificate. |
 | `memory_bytes` | integer | required | live | Memory budget for the whole relay; at least 64 MiB (67108864). See [Memory budgets](#memory-budgets). |
-| `max_body_bytes` | integer | required | live | Largest request body, from 1 to 268435456 (256 MiB). A larger body gets HTTP 413. Keep it clearly below the relay's `encoded` pool (see [Memory budgets](#memory-budgets)): a body too big for that pool gets 503 on every retry instead of 413. |
+| `max_body_bytes` | integer | required | live | Largest request body, from 1 to 268435456 (256 MiB). A larger body gets HTTP 413. Keep it clearly below the relay's `encoded` pool (see [Memory budgets](#memory-budgets)): a body too big for that pool also gets 413, although it is within this limit. |
 | `hints` | path | none | restart | File where the relay saves its hints (what it knows about the inner's store) every minute and on exit. Use an absolute path in a directory the relay can write, and one file per relay process. Without it, hints are lost on restart and the first request of each conversation after a restart sends more bytes. |
 | `retry_after_seconds` | integer | 5 | live | Value of the `Retry-After` header on the relay's own 503 responses. |
-| `body_idle_timeout_seconds` | integer ≥ 1 | 30 | live | If the client sends no body data for this long, the relay answers 408. |
+| `body_idle_timeout_seconds` | integer ≥ 1 | 30 | live | If the client sends no body data for this long, the relay answers 408. (Separately, a connection that sends no complete request head for 30 s, including between keep-alive requests, is closed.) |
 | `allow_anonymous` | boolean | false | live | When false, a request without credentials gets 401. When true, all such requests share one tenant. |
 | `tenant_header` | header name | none | live | An extra header that goes into the tenant, see [Tenants](#tenants). When set, it is required: a request without it gets 401 unless `allow_anonymous` is true. |
 | `session_header` | header name | none | live | The relay sends a hash of this header's value with each request. No decision in narrows 0.1.0 depends on it. |

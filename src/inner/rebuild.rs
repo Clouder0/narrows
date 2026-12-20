@@ -137,9 +137,9 @@ impl Rebuild {
     ) {
         let budget = self.queued.clone();
         let (id, control, output) = (self.id, self.control.clone(), self.output.clone());
-        let admission = match self.inner.readers.clone().try_acquire_owned() {
-            Err(_) => Err(Reason::InnerReaders),
-            Ok(reader) => {
+        let admission = match self.inner.reader(&self.open) {
+            None => Err(Reason::InnerReaders),
+            Some(reader) => {
                 // Small literal-only bodies cannot pin a full base window.
                 let scratch = if self.open.base == Base::None && self.open.size <= DIRECT_UPLOAD {
                     REBUILD / 2

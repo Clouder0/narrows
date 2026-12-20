@@ -238,3 +238,51 @@ async fn relay_handshake_charges_one_encoder_and_releases_it_on_disconnect() {
     assert_eq!(outer.credit.used(), 0);
     accept.abort();
 }
+
+// T-430 review B1: once the handshake pool is full, a new connection evicts
+// the oldest pending one, so a relay 150 ms away still completes its
+// handshake while a peer opens idle connections faster than the pool drains
+// by timeout. Refusing new connections instead would keep it out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_handshake_pool_evicts_idle_connections_for_a_relay() {
+    use crate::relay::Relay;
+    use std::time::Duration;
+    let tls = crate::test_support::localhost_tls();
+    let config =
+        OuterConfig::new(tls(), None, Default::default(), Compression::for_relay()).unwrap();
+    let mut outer = Outer::new(config.limits);
+    // 32 places: 40 idle connections per second, each held for 12 s, fill
+    // it in under a second and keep a pending connection about 0.8 s.
+    outer.handshakes = Arc::new(super::super::handshakes::Handshakes::with_capacity(32));
+    outer.state.lock().unwrap().config = Some(config);
+    let outer = Arc::new(outer);
+    let relays = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = relays.local_addr().unwrap();
+    tokio::spawn(listen_relays(relays, outer.clone()));
+    tokio::spawn(async move {
+        loop {
+            if let Ok(s) = tokio::net::TcpStream::connect(address).await {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(12)).await;
+                    drop(s);
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+    wait_while("the flood fills the pool", || {
+        outer
+            .handshakes
+            .evicted
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+    })
+    .await;
+    let near = crate::test_support::delay::delayed(address, Duration::from_millis(150)).await;
+    let relay = Relay::start(near.to_string(), "localhost".into(), tls(), None, None).unwrap();
+    relay
+        .ready()
+        .within("a relay behind 150 ms RTT connects through a flooded pool")
+        .await
+        .unwrap();
+}
