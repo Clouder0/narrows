@@ -471,5 +471,9 @@ fn a_journal_cut_below_its_checkpoint_replays_only_whole_records() {
     store.recover().unwrap();
     assert_eq!(store.read(1, a.hash).unwrap(), b"kept entry");
     assert!(store.access((1, b.hash)).unwrap().is_none());
-    assert_eq!(store.read_errors.load(Relaxed), 0);
+    assert!(
+        store.errors[Op::Read as usize]
+            .iter()
+            .all(|n| n.load(Relaxed) == 0)
+    );
 }

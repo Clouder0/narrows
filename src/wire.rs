@@ -51,9 +51,10 @@ pub const CLOSE: u8 = 11;
 pub const CANCEL: u8 = 12;
 pub const HEADERS: u8 = 13;
 pub const DELTAS: u8 = 15;
-// CLOSE payload: OK, FAILED, or an inner reason code with outcome full.
+// CLOSE payload: OK, CANCELLED (the answer to a relay's CANCEL) or the
+// code of the deciding site's reason (crate::reason).
 pub const OK: u8 = 0;
-pub const FAILED: u8 = 2;
+pub const CANCELLED: u8 = 1;
 pub const OUTER: &[u8] = &hello_prefix(1);
 pub const INNER: &[u8] = &hello_prefix(2);
 
@@ -289,10 +290,36 @@ pub fn read_response(input: &[u8]) -> io::Result<(http::StatusCode, HeaderMap)> 
     ))
 }
 
+/// RESERVE payload on the relay hop. The tenant and attempt follow the
+/// upload bound in the same order as in OPEN's fixed prefix.
+pub struct Reserve {
+    pub bound: u32,
+    pub tenant: i64,
+    pub attempt: u64,
+    pub ms: u32,
+    pub cancelled: bool,
+}
+
+impl Reserve {
+    pub const LEN: usize = 25;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(Self::LEN);
+        buf.extend_from_slice(&self.bound.to_le_bytes());
+        buf.extend_from_slice(&self.tenant.to_le_bytes());
+        buf.extend_from_slice(&self.attempt.to_le_bytes());
+        buf.extend_from_slice(&self.ms.to_le_bytes());
+        buf.push(self.cancelled as u8);
+        buf
+    }
+}
+
 #[derive(Clone)]
 pub struct Open {
     pub method: http::Method,
     pub tenant: i64,
+    /// The relay attempt id, right after the tenant (observability.md D12).
+    pub attempt: u64,
     pub session: Option<u64>,
     pub target: Target,
     pub path: http::uri::PathAndQuery,
@@ -308,7 +335,7 @@ impl Open {
     pub fn encoded_len(&self) -> io::Result<usize> {
         let field = |len: usize| width(len as u64) + len;
         let target = self.target.authority().len() + if self.target.https() { 8 } else { 7 };
-        let mut len = 9
+        let mut len = 17
             + 8 * usize::from(self.session.is_some())
             + field(target)
             + field(self.method.as_str().len())
@@ -333,6 +360,7 @@ impl Open {
         let len = self.encoded_len()?;
         let mut buf = Vec::with_capacity(len);
         buf.extend_from_slice(&self.tenant.to_le_bytes());
+        buf.extend_from_slice(&self.attempt.to_le_bytes());
         buf.push(self.session.is_some() as u8);
         if let Some(s) = self.session {
             buf.extend_from_slice(&s.to_le_bytes());
@@ -351,8 +379,9 @@ impl Open {
         Ok(buf.into())
     }
     pub fn decode(mut input: &[u8]) -> io::Result<Self> {
-        ensure(input.len() >= 17, "truncated OPEN prefix")?;
+        ensure(input.len() >= 25, "truncated OPEN prefix")?;
         let tenant = input.get_i64_le();
+        let attempt = input.get_u64_le();
         let session = match input.get_u8() {
             0 => None,
             1 => Some(input.get_u64_le()),
@@ -398,6 +427,7 @@ impl Open {
         Ok(Self {
             method,
             tenant,
+            attempt,
             session,
             target,
             path,

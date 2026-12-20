@@ -76,8 +76,8 @@ impl Batch {
         store: &crate::store::Store,
         size: usize,
         mut data: &[u8],
-        mut send: impl FnMut(Bytes) -> Result<bool, u8>,
-    ) -> Result<(), u8> {
+        mut send: impl FnMut(Bytes) -> Result<bool, Stop>,
+    ) -> Result<(), Stop> {
         let limit = BATCH.min(size);
         while !data.is_empty() {
             let n = data.len().min(limit - self.bytes.len());
@@ -85,7 +85,7 @@ impl Batch {
                 self.charge = Some(
                     store
                         .reserve(limit)
-                        .ok_or(Reason::InnerRebuildMemory.code())?,
+                        .ok_or(Some(Reason::InnerRebuildMemory))?,
                 );
                 self.bytes.reserve_exact(limit);
             }
@@ -113,15 +113,20 @@ pub(super) struct Rebuild {
     pub(super) control: mpsc::Sender<Frame>,
     pub(super) output: mpsc::Sender<Frame>,
     pub(super) queued: WaitingPool,
-    // This upload's window. A quarter consumed returns as GRANT, so the
-    // outer, blocked only within one piece of the window, always gets one.
-    pub(super) window: usize,
+    // This upload's window, reserved until the rebuild ends. A quarter
+    // consumed returns as GRANT, so the outer, blocked only within one
+    // piece of the window, always gets one.
+    pub(super) window: Arc<super::Window>,
 }
+
+// Why delivery to the upstream stopped: a reason, or None when the
+// upstream task ended and its own result names the reason.
+type Stop = Option<Reason>;
 
 enum ResultFrame {
     Control(u8, Bytes),
-    Close(u8),
-    Upstream(tokio::task::JoinHandle<Option<io::Result<()>>>),
+    Close(Reason),
+    Upstream(tokio::task::JoinHandle<Option<Result<(), Reason>>>),
 }
 
 impl Rebuild {
@@ -152,8 +157,8 @@ impl Rebuild {
                 self.process(work.split(RESPONSE))
             })
             .await
-            .unwrap_or(ResultFrame::Close(FAILED)),
-            Err(reason) => ResultFrame::Close(reason.code()),
+            .unwrap_or(ResultFrame::Close(Reason::InnerInternal)),
+            Err(reason) => ResultFrame::Close(reason),
         };
         drop(writing);
         drop(header);
@@ -161,16 +166,19 @@ impl Rebuild {
             ResultFrame::Control(tag, data) => {
                 let _ = enqueue(&control, &budget, tag, id, data.len(), || data).await;
             }
-            ResultFrame::Close(code) => {
-                let _ = control.send(Frame(CLOSE, id, vec![code].into())).await;
+            ResultFrame::Close(reason) => {
+                let _ = control
+                    .send(Frame(CLOSE, id, vec![reason.code()].into()))
+                    .await;
             }
             ResultFrame::Upstream(task) => {
                 // The terminal frame must follow STORED even for an
                 // upstream that answers immediately.
-                let code = if matches!(task.await, Ok(Some(Ok(())))) {
-                    OK
-                } else {
-                    FAILED
+                let code = match task.await {
+                    Ok(Some(Ok(()))) => OK,
+                    Ok(None) => CANCELLED,
+                    Ok(Some(Err(reason))) => reason.code(),
+                    Err(_) => Reason::InnerInternal.code(),
                 };
                 let _ = output.send(Frame(CLOSE, id, vec![code].into())).await;
             }
@@ -180,7 +188,7 @@ impl Rebuild {
     fn process(mut self, response: Charge) -> ResultFrame {
         let suggest = || match self.inner.store.best(&self.open) {
             Some(reply) => ResultFrame::Control(BASE, reply),
-            None => ResultFrame::Close(Reason::InnerReplies.code()),
+            None => ResultFrame::Close(Reason::InnerReplies),
         };
         let miss = || ResultFrame::Control(MISS, Bytes::new());
         if self.open.base == Base::Ask {
@@ -251,7 +259,7 @@ impl Rebuild {
                         Err(mpsc::error::TrySendError::Closed(_)) if self.stop.is_cancelled() => {
                             return Ok(false);
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => return Err(FAILED),
+                        Err(mpsc::error::TrySendError::Closed(_)) => return Err(None),
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             let wait = tokio::runtime::Handle::current()
                                 .block_on(reserve_upstream(&tx, &self.stop, &mut budget))?;
@@ -282,7 +290,7 @@ impl Rebuild {
             // Return the window once a quarter of it is consumed, before
             // this piece's work, so the outer refills while we expand.
             consumed += crate::upload::piece_cost(&piece.data);
-            if consumed >= self.window / 4 {
+            if consumed >= self.window.size / 4 {
                 let grant = (consumed as u32).to_le_bytes();
                 let _ = self
                     .control
@@ -327,8 +335,8 @@ impl Rebuild {
             }
             if result.is_err() || failure.is_some() {
                 return match failure {
-                    Some(code) if code != FAILED => ResultFrame::Close(code),
-                    Some(_) => {
+                    Some(Some(reason)) => ResultFrame::Close(reason),
+                    Some(None) => {
                         let _ = scopeguard::ScopeGuard::into_inner(abort);
                         ResultFrame::Upstream(task)
                     }
@@ -345,8 +353,8 @@ impl Rebuild {
                 batch.take()
             };
             match send(bytes) {
-                Err(code) if code != FAILED => return ResultFrame::Close(code),
-                Err(_) => {
+                Err(Some(reason)) => return ResultFrame::Close(reason),
+                Err(None) => {
                     let _ = scopeguard::ScopeGuard::into_inner(abort);
                     return ResultFrame::Upstream(task);
                 }

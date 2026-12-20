@@ -17,6 +17,16 @@ use std::{
 const AT: &str = "NARROWS_CRASH_AT";
 const DIR: &str = "NARROWS_CRASH_DIR";
 const RESTORE: &str = "NARROWS_CRASH_RESTORE";
+const INVALIDATE: &str = "NARROWS_CRASH_INVALIDATE";
+
+// What a crash child runs: the write workload, recovery at a second, or
+// a clock reversal that invalidates the volume.
+#[derive(Clone, Copy)]
+enum Child {
+    Workload,
+    Restore(u64),
+    Invalidate,
+}
 const NAME: &str = "store::tests::crash::kill_inside_every_write_and_restore_step";
 
 /// What a step leaves of the `len` bytes it would write.
@@ -117,15 +127,21 @@ enum Run {
 }
 
 // Run the workload, or with `restore` only the recovery at that second.
-fn run(root: &Path, spec: &str, restore: Option<u64>) -> Run {
+fn run(root: &Path, spec: &str, child: Child) -> Run {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", NAME, "--nocapture"])
         .env(DIR, root)
         .env(AT, spec)
         .stdout(Stdio::piped());
-    if let Some(second) = restore {
-        command.env(RESTORE, second.to_string());
+    match child {
+        Child::Workload => {}
+        Child::Restore(second) => {
+            command.env(RESTORE, second.to_string());
+        }
+        Child::Invalidate => {
+            command.env(INVALIDATE, "1");
+        }
     }
     let mut child = command.spawn().unwrap();
     let lines = Lines::new(child.stdout.take().unwrap(), |_| {});
@@ -150,8 +166,8 @@ fn run(root: &Path, spec: &str, restore: Option<u64>) -> Run {
 }
 
 // Every step call of one run, numbered per step, with each keep it allows.
-fn specs(root: &Path, restore: Option<u64>) -> Vec<String> {
-    let Run::Finished(log) = run(root, "count", restore) else {
+fn specs(root: &Path, child: Child) -> Vec<String> {
+    let Run::Finished(log) = run(root, "count", child) else {
         panic!("counting run crashed")
     };
     let mut calls = std::collections::HashMap::<&str, u64>::new();
@@ -283,13 +299,15 @@ fn kill_inside_every_write_and_restore_step() {
         if let Ok(second) = std::env::var(RESTORE) {
             simulated(&root, second.parse().unwrap()).recover().unwrap();
             println!("finished");
+        } else if std::env::var_os(INVALIDATE).is_some() {
+            invalidation(&root);
         } else {
             workload(&root);
         }
         return;
     }
     let counting = Temp::create();
-    let writes = specs(&counting.0, None);
+    let writes = specs(&counting.0, Child::Workload);
     assert!(writes.len() > 40, "{writes:?}");
     for step in ["created", "unlink", "volume-renamed", "index-renamed"] {
         assert!(
@@ -299,7 +317,7 @@ fn kill_inside_every_write_and_restore_step() {
     }
     let crash = |spec: &str| {
         let scratch = Temp::create();
-        let Run::Crashed(log) = run(&scratch.0, spec, None) else {
+        let Run::Crashed(log) = run(&scratch.0, spec, Child::Workload) else {
             panic!("{spec}: counted step not reached")
         };
         (scratch, log)
@@ -313,18 +331,18 @@ fn kill_inside_every_write_and_restore_step() {
     // Kill recovery itself, from an image whose third checkpoint was torn
     // after its data files were synced, and restart once more.
     let image = Temp::create();
-    let Run::Crashed(log) = run(&image.0, "index:3:half", None) else {
+    let Run::Crashed(log) = run(&image.0, "index:3:half", Child::Workload) else {
         panic!("the third checkpoint was not reached")
     };
     let second = crash_time(&log);
     let counting = Temp::create();
     copy(&image.0, &counting.0);
-    let restores = specs(&counting.0, Some(second));
+    let restores = specs(&counting.0, Child::Restore(second));
     assert!(restores.len() > 5, "{restores:?}");
     let crash = |spec: &str| {
         let scratch = Temp::create();
         copy(&image.0, &scratch.0);
-        let Run::Crashed(_) = run(&scratch.0, spec, Some(second)) else {
+        let Run::Crashed(_) = run(&scratch.0, spec, Child::Restore(second)) else {
             panic!("{spec}: counted step not reached")
         };
         (scratch, vec![])
@@ -332,5 +350,60 @@ fn kill_inside_every_write_and_restore_step() {
     // Recovery may complete further checkpoints before the kill.
     batches(restores, crash, |spec, dir, _| {
         verify(dir, spec, &log, 2.., false)
+    });
+}
+
+// A clock reversal past the tolerance invalidates a volume with two
+// segments and a checkpoint.
+fn invalidation(root: &Path) {
+    let store = simulated(root, 100);
+    save(&store, 1, b"expired");
+    save(&store, 2, &[7; 70000]);
+    store.checkpoint().unwrap();
+    let hex: String = store.volume.iter().map(|b| format!("{b:02x}")).collect();
+    println!("volume={hex}");
+    super::at(&store, 94);
+    assert!(store.clock().is_err());
+    println!("finished");
+}
+
+// T-398 review N5: a kill anywhere inside the purge never lets a later
+// writer keep the invalidated volume or its entries.
+#[test]
+fn kill_inside_invalidation_never_revives_the_old_volume() {
+    let counting = Temp::create();
+    let steps = specs(&counting.0, Child::Invalidate);
+    for step in ["invalid-marked", "invalid-unlink", "invalid-purged"] {
+        assert!(
+            steps.iter().any(|s| s.starts_with(step)),
+            "{step} not reached: {steps:?}"
+        );
+    }
+    let steps: Vec<_> = steps
+        .into_iter()
+        .filter(|s| s.starts_with("invalid-"))
+        .collect();
+    assert!(steps.len() >= 5, "{steps:?}");
+    let crash = |spec: &str| {
+        let scratch = Temp::create();
+        let Run::Crashed(log) = run(&scratch.0, spec, Child::Invalidate) else {
+            panic!("{spec}: counted step not reached")
+        };
+        (scratch, log)
+    };
+    batches(steps, crash, |spec, dir, log| {
+        let old = log
+            .iter()
+            .find_map(|l| l.strip_prefix("volume="))
+            .unwrap_or_else(|| panic!("{spec}: {log:?}"));
+        // The wall clock has caught up: only the marker remembers.
+        let fresh = simulated(dir, 200);
+        fresh.recover().unwrap();
+        let hex: String = fresh.volume.iter().map(|b| format!("{b:02x}")).collect();
+        assert_ne!(hex, old, "{spec}: the old volume came back");
+        assert!(!dir.join("invalid").exists(), "{spec}");
+        assert!(fresh.read(1, open(1, b"expired").hash).is_none(), "{spec}");
+        let o = save(&fresh, 3, b"after");
+        assert_eq!(fresh.read(3, o.hash).unwrap(), b"after", "{spec}");
     });
 }

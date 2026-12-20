@@ -41,8 +41,141 @@ pub struct Inner {
     allowed: Arc<HashSet<SocketAddr>>,
     upstream: Upstream,
     uploads: Pool,
+    widened: Arc<Mutex<Widened>>,
     streams: Arc<Semaphore>,
     readers: Arc<Semaphore>,
+}
+
+// Widened upload windows by tenant (T-410 review N3, design uplink.md §3).
+#[derive(Default)]
+struct Widened {
+    total: usize,
+    tenants: HashMap<i64, usize>,
+    // Large uploads left at the initial window, by tenant.
+    waiting: HashMap<i64, usize>,
+}
+
+impl Widened {
+    // Widen if the widened total stays within the budget and the tenant's
+    // own widened bytes within an equal share of it among the tenants with
+    // large uploads, widened or waiting at the initial window, counting
+    // this one. Unlike the deadline rule (uplink.md §2) the budget is a
+    // hard limit: beyond it, initial windows would find no credit. A waiting
+    // tenant gets its share as windows end, and nobody beyond its share can
+    // take a freed window first.
+    fn admit(&mut self, tenant: i64, extra: usize, budget: usize) -> bool {
+        let own = self.tenants.get(&tenant).copied().unwrap_or(0);
+        let others = self
+            .tenants
+            .keys()
+            .chain(
+                self.waiting
+                    .keys()
+                    .filter(|t| !self.tenants.contains_key(t)),
+            )
+            .filter(|&&t| t != tenant)
+            .count();
+        let fits = self.total + extra <= budget && own + extra <= budget / (others + 1);
+        if fits {
+            self.total += extra;
+            *self.tenants.entry(tenant).or_default() += extra;
+        }
+        fits
+    }
+    fn wait(&mut self, tenant: i64) {
+        *self.waiting.entry(tenant).or_default() += 1;
+    }
+    fn done_waiting(&mut self, tenant: i64) {
+        if let Some(n) = self.waiting.get_mut(&tenant) {
+            *n -= 1;
+            if *n == 0 {
+                self.waiting.remove(&tenant);
+            }
+        }
+    }
+    fn release(&mut self, tenant: i64, extra: usize) {
+        self.total -= extra;
+        if let Some(own) = self.tenants.get_mut(&tenant) {
+            *own -= extra;
+            if *own == 0 {
+                self.tenants.remove(&tenant);
+            }
+        }
+    }
+}
+
+// An upload's whole window, reserved from the upload credit when the
+// worker accepts its OPEN. Its pieces take from the window, never from the
+// shared credit, so a granted upload is never refused mid-transfer.
+pub(super) struct Window {
+    pub(super) size: usize,
+    credit: Pool,
+    _reserved: Charge,
+    // The tenant's share this window counts in: widened bytes, or None
+    // for a large upload waiting at the initial window.
+    widened: Option<(Arc<Mutex<Widened>>, i64, Option<usize>)>,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        if let Some((widened, tenant, held)) = &self.widened {
+            let mut widened = widened.lock().unwrap();
+            match held {
+                Some(extra) => widened.release(*tenant, *extra),
+                None => widened.done_waiting(*tenant),
+            }
+        }
+    }
+}
+
+impl Inner {
+    // Reserve a window for `open`. A large upload is widened to an eighth
+    // of the upload credit when the share rule above allows it within half
+    // the credit; the other half keeps initial windows for every tenant.
+    fn window(&self, open: &Open) -> Result<Window, crate::budget::Full> {
+        let limit = self.store.memory.uploads;
+        let wide = (limit / 8).max(INITIAL_WINDOW);
+        let mut waiting = None;
+        if open.size > DIRECT_UPLOAD && wide > INITIAL_WINDOW {
+            let extra = wide - INITIAL_WINDOW;
+            if self
+                .widened
+                .lock()
+                .unwrap()
+                .admit(open.tenant, extra, limit / 2)
+            {
+                match self.uploads.take(limit, wide) {
+                    Ok(reserved) => {
+                        return Ok(Window {
+                            size: wide,
+                            credit: Pool::default(),
+                            _reserved: reserved,
+                            widened: Some((self.widened.clone(), open.tenant, Some(extra))),
+                        });
+                    }
+                    Err(_) => self.widened.lock().unwrap().release(open.tenant, extra),
+                }
+            }
+            waiting = Some((self.widened.clone(), open.tenant, None));
+        }
+        let reserved = self.uploads.take(limit, INITIAL_WINDOW)?;
+        if waiting.is_some() {
+            self.widened.lock().unwrap().wait(open.tenant);
+        }
+        Ok(Window {
+            size: INITIAL_WINDOW,
+            credit: Pool::default(),
+            _reserved: reserved,
+            widened: waiting,
+        })
+    }
+}
+
+impl Window {
+    // One piece's cost, taken from this upload's window.
+    fn take(&self, cost: usize) -> Result<Charge, crate::budget::Full> {
+        self.credit.take(self.size, cost)
+    }
 }
 
 impl Inner {
@@ -77,6 +210,7 @@ impl Inner {
             allowed: Arc::new(targets.into_iter().collect()),
             upstream: Upstream::new(write_ms),
             uploads: Pool::default(),
+            widened: Default::default(),
             streams: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         }
     }
@@ -88,10 +222,11 @@ struct Piece {
     _budget: Charge,
 }
 struct Upload {
-    // The outer's upload window bounds the queued pieces; each also holds
-    // upload credit. The receive loop never waits for one upload.
+    // The outer's upload window bounds the queued pieces; each holds part
+    // of the window. The receive loop never waits for one upload.
     tx: mpsc::UnboundedSender<Piece>,
     stop: CancellationToken,
+    window: Arc<Window>,
 }
 
 type Active = Arc<Mutex<HashMap<u64, CancellationToken>>>;
@@ -183,26 +318,39 @@ impl Receiver {
         match tag {
             OPEN => {
                 if !self.inner.ready.load(Ordering::Acquire) {
-                    return self.close(id, Reason::InnerRecovering.code()).await;
+                    return self.close(id, Reason::InnerRecovering).await;
                 }
                 let open = Open::decode(&data)?;
                 ensure(
                     id != 0 && !self.uploads.contains_key(&id),
                     "zero or duplicate OPEN stream id",
                 )?;
+                // The bridge writes the failure line for inner_target.
                 if !self.allows(&open.target) {
-                    narrows_log!(Warn, "refused upstream target outside allowlist");
-                    return self.close(id, FAILED).await;
+                    return self.close(id, Reason::InnerTarget).await;
                 }
                 let Ok(slot) = self.inner.streams.clone().try_acquire_owned() else {
-                    return self.close(id, Reason::InnerStreams.code()).await;
+                    return self.close(id, Reason::InnerStreams).await;
                 };
-                let Ok(header) = self
+                let header = match self
                     .inner
                     .uploads
                     .take(self.inner.store.memory.uploads, data.len() + 1024)
-                else {
-                    return self.close(id, Reason::InnerUploads.code()).await;
+                {
+                    Ok(header) => header,
+                    Err(full) => {
+                        return self
+                            .close(id, Reason::InnerUploads.or_oversize(&full))
+                            .await;
+                    }
+                };
+                let window = match self.inner.window(&open) {
+                    Ok(window) => Arc::new(window),
+                    Err(full) => {
+                        return self
+                            .close(id, Reason::InnerUploads.or_oversize(&full))
+                            .await;
+                    }
                 };
                 let stop = self.shutdown.child_token();
                 let active = self.active.clone();
@@ -218,17 +366,12 @@ impl Receiver {
                         Upload {
                             tx,
                             stop: stop.clone(),
+                            window: window.clone(),
                         },
                     );
                 }
-                // Widen a large upload's window to its share of upload credit.
-                let window = if open.size > DIRECT_UPLOAD {
-                    (self.inner.store.memory.uploads / 8).max(INITIAL_WINDOW)
-                } else {
-                    INITIAL_WINDOW
-                };
-                if window > INITIAL_WINDOW {
-                    let more = ((window - INITIAL_WINDOW) as u32).to_le_bytes();
+                if window.size > INITIAL_WINDOW {
+                    let more = ((window.size - INITIAL_WINDOW) as u32).to_le_bytes();
                     self.control_tx
                         .send(Frame(GRANT, id, more.to_vec().into()))
                         .await
@@ -260,10 +403,8 @@ impl Receiver {
                 let Some(upload) = self.uploads.get(&id) else {
                     return Ok(());
                 };
-                let charge = self.inner.uploads.take(
-                    self.inner.store.memory.uploads,
-                    crate::upload::piece_cost(&data),
-                );
+                // Only an outer sending past its window fails here.
+                let charge = upload.window.take(crate::upload::piece_cost(&data));
                 let sent = match charge {
                     Ok(permit) => upload
                         .tx
@@ -272,14 +413,13 @@ impl Receiver {
                             data,
                             _budget: permit,
                         })
-                        .map_err(|_| FAILED),
-                    Err(_) => Err(Reason::InnerUploads.code()),
+                        // The rebuild already ended and sent its CLOSE.
+                        .map_err(|_| None),
+                    Err(full) => Err(Some(Reason::InnerUploads.or_oversize(&full))),
                 };
-                if let Err(code) = sent
-                    && code != FAILED
-                {
+                if let Err(Some(reason)) = sent {
                     upload.stop.cancel();
-                    self.close(id, code).await?;
+                    self.close(id, reason).await?;
                 }
                 if tag == END || sent.is_err() {
                     self.uploads.remove(&id);
@@ -295,9 +435,9 @@ impl Receiver {
         Ok(())
     }
 
-    async fn close(&self, id: u64, code: u8) -> io::Result<()> {
+    async fn close(&self, id: u64, reason: Reason) -> io::Result<()> {
         self.control_tx
-            .send(Frame(CLOSE, id, Bytes::from(vec![code])))
+            .send(Frame(CLOSE, id, Bytes::from(vec![reason.code()])))
             .await
             .map_err(|_| invalid("CLOSE channel closed"))
     }

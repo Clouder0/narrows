@@ -1,10 +1,10 @@
 # Observability design for 0.1.0
 
-Status: design, partly implemented. Base: main 3c3c48a. T-410 implemented
-`src/reason.rs` with the outer and inner reasons, the `REFUSED` reason byte,
-the inner's capacity reasons in WAN `CLOSE` and `refusals_total{reason}` by
-registry name (see [uplink.md](uplink.md) §5). It removed `inner_handoff`
-(code 0x25 stays unused) and added `outer_first_frame`. Once this is implemented,
+Status: S1 and S2 implemented (T-424, base main e9e8b16); S3 and S4 open.
+T-410 removed `inner_handoff` (code 0x25 stays unused) and added
+`outer_first_frame`. T-424 added `relay_internal`, the CLOSE value
+`CANCELLED`, and names a pool's reason at each charge site instead of in
+the pool (D3). Once S3 and S4 are implemented,
 [metrics.md](../metrics.md) and [operations.md](../operations.md) become the
 reference. This page keeps the reasoning and the slice plan.
 
@@ -59,12 +59,20 @@ batching and outer downlink regrouping. No metric shows a per-hop duration.
   | `disconnect` | a peer or link was unavailable or was lost | retry elsewhere |
   | `error` | failure after the request may have reached the upstream, or a protocol, decode or verification failure | do not retry blindly |
   | `cancelled` | the caller dropped or stopped the attempt | — |
+  - Once the relay has yielded an upload's END, the upstream may have the
+    whole request. A disconnect-class reason from then on (a lost lane,
+    link or stream) becomes `relay_after_release`, outcome `error`, with
+    the original reason as `detail`; before END the original reason and
+    outcome stay. A BASE or MISS starts a new upload and proves the previous
+    one released nothing. The registry keeps one outcome per reason (T-424
+    ruling R1).
 
 - **D3. The reason is set where the decision is made.**
-  - A budget failure is `Full { pool, oversize }`, so a failed take on the
-    encoded pool becomes `relay_encoded` without a mapping table. `oversize`
-    (the request exceeds the pool's whole limit) becomes `<role>_oversize`,
-    with outcome `refused`.
+  - A budget failure is `Full { oversize }`. The site that takes the charge
+    names the pool's reason (`.because(Reason::RelayEncoded)` on the relay),
+    so there is no mapping table. `oversize` (the charge exceeds the pool's
+    whole limit) becomes `<role>_oversize`, with outcome `refused`, and the
+    pool's reason goes into `detail`.
   - The relay has no `From<io::Error>`. Each `?` in `transfer::drive` and
     `connection` names its reason.
   - `Connection::receive` sends the route's reason before it removes a route.
@@ -73,8 +81,9 @@ batching and outer downlink regrouping. No metric shows a per-hop duration.
     connection's end (`routes.clear()`).
 - **D4. Reasons cross hops in one byte.**
   - `REFUSED` gets the payload `[reason]`.
-  - WAN `CLOSE` changes from `[code]` to `[reason]`, where 0 means ok. The
-    separate `FULL`, `FAILED` and `RECOVERING` codes go away.
+  - WAN `CLOSE` changes from `[code]` to `[reason]`, where 0 means ok and
+    1 (`CANCELLED`) answers a relay's `CANCEL`. The separate `FULL`,
+    `FAILED` and `RECOVERING` codes go away.
   - The outer forwards the inner's reason unchanged: as REFUSED for `full`,
     as CLOSE otherwise.
   - The relay accepts a failure CLOSE before HEADERS as a terminal failure,
@@ -104,7 +113,7 @@ batching and outer downlink regrouping. No metric shows a per-hop duration.
 | `relay_responses` | full | responses or per-stream credit while a retryable reply is pending | `responses` pool. The caller reads slowly. |
 | `relay_oversize` | refused | one charge exceeds a pool's whole limit (`detail` = pool) | `memory_bytes` against body size |
 | `relay_method` | refused | CONNECT | the caller |
-| `relay_body_limit` | refused | body > `MAX_BODY` | the caller |
+| `relay_body_limit` | refused | body > `MAX_BODY`, or headers too large for one OPEN frame | the caller |
 | `relay_no_outer` | disconnect | no live outer connection | `outer_connected`, `connect_errors_total` |
 | `relay_unbound` | disconnect | the outer advertises a zero volume | outer `lane_online`, inner `worker_ready` |
 | `relay_link_lost` | disconnect | the outer connection ended mid-attempt | `outer disconnected` line |
@@ -114,6 +123,8 @@ batching and outer downlink regrouping. No metric shows a per-hop duration.
 | `relay_restore` | error | restore credit exhausted at or after HEADERS | `work` pool |
 | `relay_responses_late` | error | response credit exhausted after release | `responses` pool. The caller reads slowly. |
 | `relay_verify` | error | MISS on the whole-body resend | `detail`, inner handover lines. A correctness alarm. |
+| `relay_internal` | error | the relay's preparation or attempt task panicked, or its encoder failed | `detail`. A bug. |
+| `relay_after_release` | error | a disconnect-class reason after the relay yielded the upload's END (or after HEADERS): the upstream may have the request (`detail` = the original reason) | `detail`'s row. Never retried, so the upstream is not called twice. |
 
 **Outer (codes 0x10–0x1f)**
 
@@ -156,7 +167,8 @@ batching and outer downlink regrouping. No metric shows a per-hop duration.
 `complete` and `cancelled` carry the reason `none`. When the worker dies, the
 inner parent exits today: `pump` returns an error (bridge.rs:454), `serve`
 propagates it (generation.rs:258) and `main` exits. In-flight attempts
-therefore end `disconnect/outer_lane_lost`. For 0.1.0 the behaviour stays as
+therefore end `disconnect/outer_lane_lost`, or `error/relay_after_release`
+once their END has left. For 0.1.0 the behaviour stays as
 it is, but becomes visible. The parent keeps the worker's `Child` and writes
 `worker lost code=<exit|signal>` before it exits, where today the status is
 discarded (generation.rs:113-114). The restart rule then fires (§5). Open

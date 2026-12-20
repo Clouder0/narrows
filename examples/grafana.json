@@ -195,7 +195,7 @@
     {
       "id": 4,
       "type": "timeseries",
-      "title": "Outer refusals per minute",
+      "title": "Outer failures per minute",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -209,8 +209,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "60 * rate(narrows_outer_refusals_total[$__rate_interval])",
-          "legendFormat": "{{instance}} {{reason}}",
+          "expr": "60 * sum by (instance, outcome, reason) (rate(narrows_outer_failures_total[$__rate_interval])) > 0",
+          "legendFormat": "{{instance}} {{outcome}} {{reason}}",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"

@@ -43,6 +43,7 @@ fn upload(
     end: bool,
 ) -> Vec<u8> {
     let mut open = 1i64.to_le_bytes().to_vec();
+    open.extend_from_slice(&(id as u64).to_le_bytes());
     open.push(0);
     put(format!("http://{target}").as_bytes(), &mut open);
     put(b"POST", &mut open);
@@ -272,7 +273,9 @@ async fn run(measure: bool) {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             assert!(!line.contains("synthetic-log-canary"));
             eprintln!("{line}");
+            // Refusals during the switch are asserted by their CLOSE codes.
             if !line.contains("WAN lane=")
+                && !line.contains("reason=inner_recovering")
                 && !line.contains("start role=")
                 && !line.contains("config reload")
                 && lines.send(line).is_err()
@@ -389,13 +392,14 @@ async fn run(measure: bool) {
         .await
         .unwrap();
         let (tag, id, code) = rx.recv().within("rx.recv()").await.unwrap();
-        assert_eq!((tag, id, &code[..]), (11, 99, &[2][..]));
+        // Refused by the allowlist: inner_target.
+        assert_eq!((tag, id, &code[..]), (11, 99, &[0x2b][..]));
         assert!(
             log.recv()
                 .within("a log line")
                 .await
                 .unwrap()
-                .contains("refused upstream target")
+                .contains(" outcome=refused reason=inner_target ")
         );
         assert_eq!(
             other.into_std().unwrap().accept().unwrap_err().kind(),

@@ -114,6 +114,7 @@ fn long_image_forks_keep_their_own_tail_and_first_byte_changes_go_cold() {
         let open = Open {
             method: http::Method::POST,
             tenant,
+            attempt: 0,
             session: None,
             target: "127.0.0.1:1".parse().unwrap(),
             path: "/".parse().unwrap(),
@@ -172,7 +173,7 @@ proptest! {
         let old_parts=crate::fingerprint(&base).unwrap();
         let plan=Plan::choose(hash,&parts,Some((*blake3::hash(&base).as_bytes(),old_parts)),false);
         prop_assert!(plan.lit<body.len()-17000);
-        let open=Open{method:http::Method::POST,tenant:1,session:None,target:"127.0.0.1:1".parse().unwrap(),path:"/".parse().unwrap(),headers:Default::default(),hash,size:body.len(),points,base:plan.base};
+        let open=Open{method:http::Method::POST,tenant:1,attempt:0,session:None,target:"127.0.0.1:1".parse().unwrap(),path:"/".parse().unwrap(),headers:Default::default(),hash,size:body.len(),points,base:plan.base};
         let upload=Upload::encode(1,&open,&[body.slice(..13),body.slice(13..)],plan).unwrap();
         let mut buf=Frame(OPEN,1,open.encode().unwrap()).bytes().to_vec();
         for block in upload.body {buf.extend_from_slice(&block.bytes);}

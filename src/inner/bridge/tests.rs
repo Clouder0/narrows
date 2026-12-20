@@ -10,16 +10,16 @@ async fn cancel_at_bridge_capacity_still_terminates_both_routes() {
         routes: Default::default(),
         budget: Pool::default(),
         memory: InnerMemory {
-            ipc: 128,
+            ipc: 144,
             ..Default::default()
         },
     };
     bridge.routes.lock().unwrap().current = Some(worker);
     let (tx, mut replies) = mpsc::channel(2);
     let binding = bridge.clone().lane_routes(tx.clone(), tx, 0);
-    binding.receive(Frame::control(OPEN, 3, &[])).unwrap();
+    binding.receive(Frame::control(OPEN, 3, &[0; 16])).unwrap();
     let pending = bridge.snapshot();
-    assert_eq!((pending.streams, pending.ipc), (1, 128));
+    assert_eq!((pending.streams, pending.ipc), (1, 144));
     binding.receive(Frame::control(CANCEL, 3, &[])).unwrap();
     for tag in [OPEN, CANCEL, END] {
         assert_eq!(frames.try_recv().unwrap().0.0, tag);
@@ -27,7 +27,7 @@ async fn cancel_at_bridge_capacity_still_terminates_both_routes() {
     let drained = bridge.snapshot();
     assert_eq!((drained.streams, drained.ipc), (0, 0));
     let Frame(tag, id, code) = replies.try_recv().unwrap();
-    assert_eq!((tag, id, code.as_ref()), (CLOSE, 3, &[FAILED][..]));
+    assert_eq!((tag, id, code.as_ref()), (CLOSE, 3, &[CANCELLED][..]));
 }
 
 #[tokio::test(start_paused = true)]
@@ -55,7 +55,7 @@ async fn only_current_worker_load_reaches_both_lanes() {
     let _b = bridge.clone().lane_routes(b.clone(), b, 1);
     let task = tokio::spawn(pump(socket, rx, routes.clone(), notice, tx.downgrade()));
     let sample = Sample {
-        counts: [7, 1, 0, 0],
+        counts: [7, 1, 0, 0, 0, 0, 0, 0, 0, 0],
         readers: 2,
         ..Default::default()
     };
@@ -81,7 +81,7 @@ async fn only_current_worker_load_reaches_both_lanes() {
             ADMIT,
             0,
             Sample {
-                counts: [8, 1, 0, 0],
+                counts: [8, 1, 0, 0, 0, 0, 0, 0, 0, 0],
                 ..sample
             }
             .encode(),
@@ -150,18 +150,18 @@ async fn worker_ipc_charges_expanded_bodies_and_full_aborts_only_opened_streams(
         routes: Default::default(),
         budget: Pool::default(),
         memory: InnerMemory {
-            ipc: 2 * FRAME_OVERHEAD + charge,
+            ipc: 2 * FRAME_OVERHEAD + 16 + charge,
             ..Default::default()
         },
     };
     bridge.routes.lock().unwrap().current = Some(worker);
     let (tx, mut replies) = mpsc::channel(4);
     let binding = bridge.clone().lane_routes(tx.clone(), tx, 0);
-    binding.receive(Frame::control(OPEN, 3, &[])).unwrap();
+    binding.receive(Frame::control(OPEN, 3, &[0; 16])).unwrap();
     binding.receive(Frame(BODY, 3, body.clone())).unwrap();
-    assert_eq!(bridge.snapshot().ipc, 2 * FRAME_OVERHEAD + charge);
+    assert_eq!(bridge.snapshot().ipc, 2 * FRAME_OVERHEAD + 16 + charge);
     // Full: a new OPEN never reaches the worker; an opened stream is aborted.
-    binding.receive(Frame::control(OPEN, 5, &[])).unwrap();
+    binding.receive(Frame::control(OPEN, 5, &[0; 16])).unwrap();
     binding.receive(Frame(BODY, 3, body)).unwrap();
     let mut sent = vec![];
     while let Ok((Frame(tag, id, _), _)) = frames.try_recv() {
@@ -187,11 +187,11 @@ async fn worker_ipc_charges_expanded_bodies_and_full_aborts_only_opened_streams(
     bridge
         .configure(bytes::Bytes::from(vec![
             0;
-            2 * FRAME_OVERHEAD + charge
+            2 * FRAME_OVERHEAD + 16 + charge
                 - FRAME_OVERHEAD
         ]))
         .unwrap();
-    assert_eq!(bridge.snapshot().ipc, 2 * FRAME_OVERHEAD + charge);
+    assert_eq!(bridge.snapshot().ipc, 2 * FRAME_OVERHEAD + 16 + charge);
     assert!(bridge.configure(bytes::Bytes::new()).is_err());
     assert_eq!(frames.try_recv().unwrap().0.0, ADMIT);
 }
@@ -273,7 +273,7 @@ async fn slow_lane(slots: usize) {
     let b = bridge.lane_routes(data, control, 0);
     let mut frames = Frames::default();
     for binding in [&a, &b] {
-        binding.receive(Frame::control(OPEN, 7, &[])).unwrap();
+        binding.receive(Frame::control(OPEN, 7, &[0; 16])).unwrap();
     }
     let first = frames
         .read(&mut worker)
@@ -404,4 +404,56 @@ async fn slow_lane(slots: usize) {
     assert!(load.try_recv().is_err());
     let r = routes.lock().unwrap();
     assert!(r.by_local.is_empty() && r.by_remote.is_empty());
+}
+
+// One case per reason the bridge decides: the CLOSE the outer gets and the
+// bridge's failures_total.
+#[tokio::test]
+async fn the_bridge_names_routes_recovering_and_oversize() {
+    let count = |bridge: &Bridge, reason: Reason| {
+        bridge.routes.lock().unwrap().counters.failures.get(reason)
+    };
+    let close = |replies: &mut mpsc::Receiver<Frame>, id, reason: Reason| {
+        let Frame(tag, got, code) = replies.try_recv().unwrap();
+        assert_eq!(
+            (tag, got, code.as_ref()),
+            (CLOSE, id, &[reason.code()][..]),
+            "{}",
+            reason.as_str()
+        );
+    };
+    let bridge = Bridge::new([1; 16], Default::default(), InnerMemory::default());
+    let (tx, mut replies) = mpsc::channel(4);
+    let binding = bridge.clone().lane_routes(tx.clone(), tx, 0);
+    // No current worker.
+    binding.receive(Frame::control(OPEN, 1, &[0; 16])).unwrap();
+    close(&mut replies, 1, Reason::InnerRecovering);
+    assert_eq!(count(&bridge, Reason::InnerRecovering), 1);
+    // Every route in use.
+    let (worker, _frames) = mpsc::unbounded_channel();
+    bridge.routes.lock().unwrap().current = Some(worker);
+    for id in 0..MAX_IN_FLIGHT as u64 {
+        binding
+            .receive(Frame::control(OPEN, 100 + id, &[0; 16]))
+            .unwrap();
+    }
+    binding.receive(Frame::control(OPEN, 2, &[0; 16])).unwrap();
+    close(&mut replies, 2, Reason::InnerRoutes);
+    assert_eq!(count(&bridge, Reason::InnerRoutes), 1);
+    // One frame above the whole IPC credit.
+    let small = Bridge::new(
+        [1; 16],
+        Default::default(),
+        InnerMemory {
+            ipc: 144,
+            ..Default::default()
+        },
+    );
+    let (worker, _frames) = mpsc::unbounded_channel();
+    small.routes.lock().unwrap().current = Some(worker);
+    let (tx, mut replies) = mpsc::channel(4);
+    let binding = small.clone().lane_routes(tx.clone(), tx, 0);
+    binding.receive(Frame::control(OPEN, 3, &[0; 17])).unwrap();
+    close(&mut replies, 3, Reason::InnerOversize);
+    assert_eq!(count(&small, Reason::InnerOversize), 1);
 }

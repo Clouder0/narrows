@@ -19,6 +19,8 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::sync::atomic::Ordering::Relaxed;
 
+const RESET: i64 = -99;
+
 // Run the real relay upload and downlink demux against a scripted
 // peer. Explicit frame barriers let cancellation race BASE and READY.
 struct Peer {
@@ -45,6 +47,10 @@ impl Peer {
                     let mut received = vec![];
                     while let Some(frame) = stream.next().await {
                         let frame = frame?;
+                        // Tenant RESET makes the server reset the upload POST.
+                        if frame.0 == OPEN && frame.2[8..16] == RESET.to_le_bytes() {
+                            return Err(io::Error::other("reset"));
+                        }
                         if let Some(pause) = &pause
                             && frame.0 == OPEN
                             && frame.2[..4] != [0; 4]
@@ -327,9 +333,10 @@ async fn full_before_compression_does_not_take_encoded_credit_or_send_content() 
     let Frame(RESERVE, id, mut data) = frames.remove(0) else {
         panic!()
     };
-    assert_eq!(data.len(), 17);
+    assert_eq!(data.len(), 25);
     assert!(data.get_u32_le() > 100000);
     assert_eq!(data.get_i64_le(), 12);
+    assert_eq!(data.get_u64_le() >> 32, AttemptId::next().get() >> 32);
     assert_eq!(data.get_u32_le(), 79000);
     peer.reply(
         REFUSED,
@@ -340,15 +347,16 @@ async fn full_before_compression_does_not_take_encoded_credit_or_send_content() 
         task.within("the refused attempt")
             .await
             .unwrap()
-            .unwrap_err(),
-        Error::Full
+            .unwrap_err()
+            .reason(),
+        Some(Reason::OuterSmallBacklog)
     );
-    assert_eq!(peer.relay.stats().full.load(Relaxed), 1);
+    assert_eq!(failures(&peer.relay, Reason::OuterSmallBacklog), 1);
     let t = peer.relay.stats().traffic();
     assert_eq!((t.attempts, t.ask_bytes, t.base_bytes), (1, ask, 3));
     assert_eq!((t.lit_bytes, t.copy_bytes, t.resend_bytes), (0, 0, 0));
-    assert_eq!((t.up_control_bytes, t.down_control_bytes), (20, 4));
-    assert_eq!(t.before_full_bytes, ask + 20);
+    assert_eq!((t.up_control_bytes, t.down_control_bytes), (28, 4));
+    assert_eq!(t.before_full_bytes, ask + 28);
     assert_eq!(Arc::strong_count(&hold), 1);
 }
 
@@ -384,7 +392,7 @@ async fn cancellation_under_h2_backpressure_returns_encoded_and_source_credit() 
         peer.control.recv().within("CANCEL").await.unwrap().0,
         Frame::control(CANCEL, id, &[]).bytes()
     );
-    peer.reply(CLOSE, id, vec![FAILED]);
+    peer.reply(CLOSE, id, vec![CANCELLED]);
     pause.1.notify_one();
     let _slots = shared
         .slots
@@ -427,8 +435,8 @@ async fn cancelled_small_query_reports_cancel_on_reservation_and_releases_source
     let Frame(RESERVE, id, data) = &frames[0] else {
         panic!()
     };
-    assert_eq!(data[16], 1);
-    peer.reply(CLOSE, *id, vec![FAILED]);
+    assert_eq!(data[24], 1);
+    peer.reply(CLOSE, *id, vec![CANCELLED]);
     let _all = peer
         .relay
         .shared
@@ -465,7 +473,7 @@ async fn base_one_resend_and_ignores_late_frames() {
     assert_eq!(upload[0].2[0], 1);
     let copy = upload[0].bytes().len() as u64;
     let controls = open_bytes(second, &open) + upload.last().unwrap().bytes().len() as u64;
-    peer.reply(CLOSE, id, vec![FAILED]);
+    peer.reply(CLOSE, id, vec![CANCELLED]);
     peer.reply(MISS, second, Bytes::new());
     let (third, open, frames) = peer.next().await;
     assert!(third > second);
@@ -475,7 +483,7 @@ async fn base_one_resend_and_ignores_late_frames() {
         .filter(|f| f.0 == BODY)
         .map(|f| f.bytes().len() as u64)
         .sum::<u64>();
-    let resend = 20 + open_bytes(third, &open) + lit + frames.last().unwrap().bytes().len() as u64;
+    let resend = 28 + open_bytes(third, &open) + lit + frames.last().unwrap().bytes().len() as u64;
     let mut raw = vec![];
     for frame in frames {
         if frame.0 == BODY {
@@ -493,8 +501,9 @@ async fn base_one_resend_and_ignores_late_frames() {
         task.within("the attempt after two MISS")
             .await
             .unwrap()
-            .unwrap_err(),
-        Error::Disconnected
+            .unwrap_err()
+            .reason(),
+        Some(Reason::RelayVerify)
     );
     assert_eq!(Arc::strong_count(&hold), 1);
     assert_eq!(peer.conn.next.load(Relaxed), 4);
@@ -554,8 +563,9 @@ async fn interleaved_full_charges_only_its_own_attempt() {
             .within("the large attempt")
             .await
             .unwrap()
-            .unwrap_err(),
-        Error::Full
+            .unwrap_err()
+            .reason(),
+        Some(Reason::RelayEncoded)
     );
     peer.headers(id);
     peer.reply(CLOSE, id, vec![OK]);
@@ -566,7 +576,7 @@ async fn interleaved_full_charges_only_its_own_attempt() {
     assert_eq!(t.before_full_bytes, first + reserve.bytes().len() as u64);
     assert_eq!(large_bytes.stop(), t.before_full_bytes);
     assert_eq!(small_bytes.stop(), lit + control);
-    assert_eq!(peer.relay.stats().full.load(Relaxed), 0);
+    assert_eq!(failures(&peer.relay, Reason::RelayEncoded), 1);
     assert_eq!(t.lit_bytes, lit);
     assert_eq!(t.up_control_bytes, control + reserve.bytes().len() as u64);
     assert_eq!(t.ask_bytes, first);
@@ -590,8 +600,9 @@ async fn local_full_is_an_attempt_with_no_frame_bytes() {
             .within("the local FULL")
             .await
             .unwrap()
-            .unwrap_err(),
-        Error::Full
+            .unwrap_err()
+            .reason(),
+        Some(Reason::RelaySlots)
     );
     assert_eq!(counter.stop(), 0);
     let t = peer.relay.stats().traffic();
@@ -617,7 +628,14 @@ async fn disconnect_after_ready_never_reopens_a_released_request() {
     peer.conn.routes.lock().unwrap().clear();
     async {
         tokio::select! {
-            result=task=>assert_eq!(result.unwrap().unwrap_err(), Error::Disconnected),
+            result=task=>{
+                // Released: the loss must not invite a retry elsewhere.
+                let error = result.unwrap().unwrap_err();
+                assert_eq!(
+                    (error.reason(), error.outcome(), error.detail()),
+                    (Some(Reason::RelayAfterRelease), Outcome::Error, "relay_link_lost")
+                );
+            }
             _=peer.open.recv()=>panic!("released request was sent twice"),
         }
     }
@@ -660,39 +678,56 @@ async fn upstream_415_and_428_are_responses_not_link_retries() {
 
 mod credits;
 mod freeze;
+mod reasons;
+
+fn failures(relay: &Relay, reason: Reason) -> u64 {
+    relay.shared.stats.outcomes.failures.get(reason)
+}
 
 #[tokio::test]
 async fn refused_carries_exactly_one_capacity_reason() {
     use crate::reason::Reason;
     let mut peer = Peer::new().await;
     peer.data = "small".repeat(100).into();
-    let mut full = 0;
-    for (payload, expected) in [
-        (vec![], Error::Disconnected),
-        (vec![0x01], Error::Disconnected),
-        (vec![Reason::OuterNoLane.code()], Error::Disconnected),
+    // REFUSED carries only full reasons; anything else is a protocol error.
+    for (i, (payload, expected)) in [
+        (vec![], Reason::RelayProtocol),
+        (vec![CANCELLED], Reason::RelayProtocol),
+        (vec![0x45], Reason::RelayProtocol),
+        (vec![Reason::OuterNoLane.code()], Reason::RelayProtocol),
+        (vec![Reason::OuterOversize.code()], Reason::RelayProtocol),
         (
             vec![Reason::OuterLargeBacklog.code(); 2],
-            Error::Disconnected,
+            Reason::RelayProtocol,
         ),
-        (vec![Reason::OuterLargeBacklog.code()], Error::Full),
-        (vec![Reason::InnerIpc.code()], Error::Full),
-        (vec![Reason::OuterOversize.code()], Error::Full),
-    ] {
-        full += u64::from(expected == Error::Full);
+        (
+            vec![Reason::OuterLargeBacklog.code()],
+            Reason::OuterLargeBacklog,
+        ),
+        (vec![Reason::InnerIpc.code()], Reason::InnerIpc),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let task = peer.attempt(1, Arc::new(()));
         let (id, ..) = peer.next().await;
         peer.reply(REFUSED, id, payload);
-        assert_eq!(
-            task.within("the REFUSED attempt")
-                .await
-                .unwrap()
-                .unwrap_err(),
-            expected
-        );
-
-        assert_eq!(peer.relay.stats().full.load(Relaxed), full);
+        let error = task
+            .within("the REFUSED attempt")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.reason(), Some(expected), "{i}");
+        assert_eq!(error.outcome(), expected.outcome());
+        let protocol = if expected == Reason::RelayProtocol {
+            i as u64 + 1
+        } else {
+            6
+        };
+        assert_eq!(failures(&peer.relay, Reason::RelayProtocol), protocol);
     }
+    assert_eq!(failures(&peer.relay, Reason::OuterLargeBacklog), 1);
+    assert_eq!(failures(&peer.relay, Reason::InnerIpc), 1);
 }
 
 #[tokio::test]
@@ -732,14 +767,17 @@ fn a_restored_batch_holds_one_record_past_the_flush_and_charges_its_capacity() {
     };
     let decoder = ir::Decoder::default();
     let error = restored.reserve(&decoder, max + 1).unwrap_err();
-    assert_eq!(error.to_string(), "oversized restored record");
+    assert_eq!(
+        (error.reason, error.detail),
+        (Reason::RelayDecode, "oversized restored record")
+    );
     assert_eq!(work.used(), 0);
     restored.reserve(&decoder, max).unwrap();
     assert_eq!((restored.bytes.capacity(), work.used()), (max, max));
 }
 
 #[tokio::test]
-async fn report_counts_held_attempt_slots_and_refusal_seconds() {
+async fn report_counts_held_attempt_slots_and_attempts_by_reason() {
     let tls = crate::test_support::localhost_tls();
     let relay = Relay::start("127.0.0.1:9".into(), "localhost".into(), tls(), None, None).unwrap();
     let _held = relay
@@ -748,13 +786,30 @@ async fn report_counts_held_attempt_slots_and_refusal_seconds() {
         .clone()
         .try_acquire_many_owned(2)
         .unwrap();
-    relay.shared.stats.max_full_us.store(2_500_000, Relaxed);
+    relay
+        .shared
+        .stats
+        .outcomes
+        .failures
+        .add(Reason::InnerTarget);
     let report = relay.report();
     assert_eq!(report.status["attempts"]["active"], 2);
+    let attempts: Vec<_> = report
+        .text
+        .lines()
+        .filter(|l| l.starts_with("narrows_relay_attempts_total{"))
+        .collect();
+    assert_eq!(attempts.len(), Reason::COUNT + 2);
     assert!(
-        report.text.contains("refusal_max_seconds 2.5\n"),
+        attempts.contains(
+            &"narrows_relay_attempts_total{outcome=\"refused\",reason=\"inner_target\"} 1"
+        ),
         "{}",
         report.text
+    );
+    assert_eq!(
+        attempts[0],
+        "narrows_relay_attempts_total{outcome=\"complete\",reason=\"none\"} 0"
     );
 }
 
@@ -771,6 +826,20 @@ async fn a_base_answers_only_the_first_ask() {
     assert!(matches!(open.base, Base::Named { .. }));
     peer.suggest(second);
     let reply = task.within("the attempt to fail").await.unwrap();
-    assert!(matches!(reply, Err(Error::Disconnected)));
+    assert_eq!(reply.unwrap_err().reason(), Some(Reason::RelayProtocol));
     assert!(peer.open.try_recv().is_err());
+}
+
+#[test]
+fn a_close_payload_names_the_deciding_reason() {
+    let reason = |data: &[u8]| closed(data).map_err(|c| c.reason);
+    assert_eq!(reason(&[OK]), Ok(()));
+    assert_eq!(reason(&[CANCELLED]), Err(Reason::RelayStreamReset));
+    assert_eq!(
+        reason(&[Reason::InnerUpstreamWrite.code()]),
+        Err(Reason::InnerUpstreamWrite)
+    );
+    for bad in [&[][..], &[0x45], &[0x2b, 0], &[0xff]] {
+        assert_eq!(reason(bad), Err(Reason::RelayProtocol), "{bad:?}");
+    }
 }

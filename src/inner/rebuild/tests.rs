@@ -49,7 +49,7 @@ fn coalesced_segments_stay_charged_through_the_last_http_slice() {
     let last = sent.pop().unwrap().slice(BATCH - 1..);
     assert_eq!(
         batch.push(&store, 2 * BATCH, b"a", |_| unreachable!()),
-        Err(crate::reason::Reason::InnerRebuildMemory.code())
+        Err(Some(crate::reason::Reason::InnerRebuildMemory))
     );
     assert_eq!(batch.bytes.capacity(), 0);
     drop(last);

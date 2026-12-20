@@ -12,7 +12,8 @@ pub(super) struct Sample {
     pub streams: usize,
     pub readers: usize,
     pub queued: usize,
-    pub counts: [u64; 4],
+    // Published, then store errors by op and kind.
+    pub counts: [u64; 10],
 }
 impl Sample {
     pub fn capture(inner: &Inner, queue: &WaitingPool) -> Self {
@@ -23,13 +24,10 @@ impl Sample {
             readers: 32 - inner.readers.available_permits(),
             streams: MAX_IN_FLIGHT - inner.streams.available_permits(),
             queued: queue.used(),
-            counts: [
-                &store.published,
-                &store.publish_errors,
-                &store.read_errors,
-                &store.checkpoint_errors,
-            ]
-            .map(|n| n.load(Relaxed)),
+            counts: std::array::from_fn(|i| match i {
+                0 => store.published.load(Relaxed),
+                i => store.errors[(i - 1) / 3][(i - 1) % 3].load(Relaxed),
+            }),
         }
     }
 
@@ -45,15 +43,19 @@ impl Sample {
 
 #[derive(Default)]
 pub(super) struct Counters {
-    pub store: [AtomicU64; 4],
+    pub store: [AtomicU64; 10],
     pub unknown: Unknown,
     pub received: AtomicU64,
     pub sent: AtomicU64,
-    pub failures: AtomicU64,
-    pub replies: [AtomicU64; 5],
+    // WAN lane dials that failed, by step: tcp, tls, version, protocol.
+    pub connect_errors: [AtomicU64; 4],
+    // Established WAN lanes that went offline.
+    pub disconnects: AtomicU64,
+    pub replies: [AtomicU64; 3],
+    pub failures: crate::reason::Counts,
 }
 impl Counters {
-    pub fn merge(&self, previous: &mut [u64; 4], next: Sample) {
+    pub fn merge(&self, previous: &mut [u64; 10], next: Sample) {
         for ((total, prev), value) in self.store.iter().zip(previous).zip(next.counts) {
             total.fetch_add(value.saturating_sub(*prev), Relaxed);
             *prev = value;
@@ -64,8 +66,6 @@ impl Counters {
             (BASE, _) => 0,
             (MISS, _) => 1,
             (CLOSE, [OK]) => 2,
-            (CLOSE, [code]) if *code != FAILED => 3,
-            (CLOSE, _) => 4,
             _ => return,
         };
         self.replies[i].fetch_add(1, Relaxed);
@@ -126,22 +126,41 @@ impl Live {
             self.lanes.map(|v| v as u64),
         );
         r.counter("stored_total", c.store[0].load(Relaxed));
-        r.series(
+        r.pairs(
             "store_errors_total",
-            "counter",
-            "reason",
-            ["publish", "read", "checkpoint"],
-            [1, 2, 3].map(|i| c.store[i].load(Relaxed)),
+            ["op", "kind"],
+            crate::store::ERROR_OPS
+                .iter()
+                .enumerate()
+                .flat_map(|(o, op)| {
+                    crate::store::ERROR_KINDS
+                        .iter()
+                        .enumerate()
+                        .map(move |(k, kind)| ([*op, *kind], c.store[1 + 3 * o + k].load(Relaxed)))
+                }),
         );
         r.counter("unknown_frames_total", c.unknown.load(Relaxed));
         r.counter("uplink_bytes_total", c.received.load(Relaxed));
         r.counter("downlink_bytes_total", c.sent.load(Relaxed));
-        r.counter("lane_errors_total", c.failures.load(Relaxed));
+        r.series(
+            "connect_errors_total",
+            "counter",
+            "step",
+            ["tcp", "tls", "version", "protocol"],
+            c.connect_errors.each_ref().map(|n| n.load(Relaxed)),
+        );
+        r.counter("disconnects_total", c.disconnects.load(Relaxed));
+        r.reasons(
+            "failures_total",
+            c.failures
+                .of(&[crate::reason::Hop::Inner])
+                .map(|(r, n)| (r.outcome(), r.as_str(), n)),
+        );
         r.series(
             "worker_replies_total",
             "counter",
             "outcome",
-            ["base", "miss", "complete", "full", "failed"],
+            ["base", "miss", "complete"],
             c.replies.each_ref().map(|n| n.load(Relaxed)),
         );
         r

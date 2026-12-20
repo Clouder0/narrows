@@ -179,32 +179,25 @@ async fn roundtrip(mtls: bool) {
             .await
             .unwrap();
         assert_eq!(bytes(r).await, data);
-        assert_eq!(
-            client
-                .stats()
-                .bases
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        assert_eq!(
-            client
-                .stats()
-                .hits
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
+        let snapshot = client.snapshot();
+        assert_eq!((snapshot.bases, snapshot.hits), (1, 1));
         // A 1% floor admits the earlier 400 KB but cannot finish 5 MB.
         // This would shrink to a few KB if zstd ran before admission.
         let refused = send(17, "rejected", vec![b'x'; 5_000_000].into())
             .within("send(17, 'rejected', vec![b'x'; 5_000_000].into())")
-            .await;
-        assert_eq!(refused.unwrap_err(), relay::Error::Full);
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.reason(),
+            Some(relay::Reason::OuterDeadlineAdmit),
+            "{refused}"
+        );
         assert!(
             client
-                .stats()
-                .full
-                .load(std::sync::atomic::Ordering::Relaxed)
-                > 0
+                .snapshot()
+                .attempts
+                .iter()
+                .any(|a| a.reason == "outer_deadline_admit" && a.outcome == "full" && a.count == 1)
         );
         // Consume the successful hit, then prove no rejected body reached the upstream.
         assert_eq!(

@@ -228,7 +228,7 @@ impl Reader {
                     || store.log.lock().unwrap().file(span.addr),
                     (span.raw as usize >= WINDOW / 8).then_some((store, self.version.key.0)),
                 )
-                .inspect_err(|_| store.read_error())?;
+                .inspect_err(|e| store.read_error(e))?;
             emit(span, bytes)?;
             pos += span.len;
             i += 1;
@@ -256,7 +256,7 @@ impl Reader {
             hash.finalize().as_bytes() == &self.version.key.1,
             "stored body digest mismatch",
         )
-        .inspect_err(|_| store.read_error())?;
+        .inspect_err(|e| store.read_error(e))?;
         Ok(parts.finish())
     }
 }

@@ -233,6 +233,26 @@ pub(crate) fn decode_with<T: Copy + Send + 'static, U: Send + 'static>(
     .boxed()
 }
 
+/// The handshake step a failed connection reached, for `connect_errors_total{step}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Tcp,
+    Tls,
+    Version,
+    Protocol,
+}
+
+impl Step {
+    pub(crate) fn as_str(self) -> &'static str {
+        ["tcp", "tls", "version", "protocol"][self as usize]
+    }
+}
+
+/// The HELLO refusal of a peer with another wire format.
+pub(crate) fn is_mismatch(e: &io::Error) -> bool {
+    crate::context(e, "") == MISMATCH
+}
+
 pub async fn hello(
     mut stream: impl futures_util::Stream<Item = io::Result<Frame>> + Unpin,
     role: &[u8],
@@ -253,8 +273,21 @@ const MISMATCH: &str =
 pub(crate) fn hello_fields(frame: &Frame, role: &[u8], volume: bool) -> io::Result<Bytes> {
     ensure(frame.0 == HELLO && frame.1 == 0, "expected HELLO first")?;
     if !frame.2.starts_with(&FORMAT) {
-        // Every hop logs this refusal; the caller only sees a failed link.
-        narrows_log!(Error, "HELLO refused: {MISMATCH}");
+        // Every hop logs this refusal with both fingerprints; the caller
+        // only sees a failed link.
+        let hex = |b: &[u8]| {
+            b.iter()
+                .take(4)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        narrows_log!(
+            Error,
+            "connect failed peer={} step=version local={} remote={}: {MISMATCH}",
+            peer_name(role),
+            hex(&FORMAT),
+            hex(&frame.2)
+        );
         return Err(invalid(MISMATCH));
     }
     // The fingerprint is checked once, above; the rest is role and volume.
@@ -265,6 +298,14 @@ pub(crate) fn hello_fields(frame: &Frame, role: &[u8], volume: bool) -> io::Resu
         "invalid HELLO role or length",
     )?;
     Ok(fields.slice(role.len()..))
+}
+
+fn peer_name(role: &[u8]) -> &'static str {
+    match role {
+        r if r == OUTER => "outer",
+        r if r == INNER => "inner",
+        _ => "relay",
+    }
 }
 
 pub(crate) struct Downstream {

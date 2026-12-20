@@ -95,6 +95,35 @@ impl Report {
             writeln!(self.text, "{name}{{{label}=\"{key}\"}} {v}").unwrap();
         }
     }
+    /// Record a counter family over `(outcome, reason)` pairs, zeros included.
+    pub(crate) fn reasons(
+        &mut self,
+        name: &str,
+        pairs: impl IntoIterator<Item = (crate::reason::Outcome, &'static str, u64)>,
+    ) {
+        self.pairs(
+            name,
+            ["outcome", "reason"],
+            pairs.into_iter().map(|(o, r, v)| ([o.as_str(), r], v)),
+        );
+    }
+    /// Record a counter family over the complete set of two-label values.
+    pub(crate) fn pairs(
+        &mut self,
+        name: &str,
+        labels: [&str; 2],
+        values: impl IntoIterator<Item = ([&'static str; 2], u64)>,
+    ) {
+        let name = self.declare(name, "counter");
+        for ([a, b], v) in values {
+            writeln!(
+                self.text,
+                "{name}{{{}=\"{a}\",{}=\"{b}\"}} {v}",
+                labels[0], labels[1]
+            )
+            .unwrap();
+        }
+    }
     /// Publish a pool in both representations.
     pub fn budget(&mut self, pool: &str, used: usize, limit: usize) {
         self.status["budgets"][pool] = json!({"used_bytes":used,"limit_bytes":limit});

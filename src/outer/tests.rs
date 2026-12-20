@@ -58,11 +58,13 @@ fn request(tenant: i64, id: u64, n: u32) -> BoxStream<'static, io::Result<Frame>
     let mut bytes = n.to_le_bytes().to_vec();
     bytes.extend_from_slice(&(if n == 0 { 100u32 } else { 2 }).to_le_bytes());
     bytes.extend_from_slice(&tenant.to_le_bytes());
+    bytes.extend_from_slice(&id.to_le_bytes());
     let mut frames = vec![];
     if n as usize > DIRECT_UPLOAD {
         let reserve = [
             &(n + 32).to_le_bytes()[..],
             &tenant.to_le_bytes(),
+            &id.to_le_bytes(),
             &120000u32.to_le_bytes(),
             &[0],
         ]
@@ -281,7 +283,7 @@ async fn recovery_wakes_pacing_sleep_and_finishes_admitted_body_before_deadline(
             let Frame(tag, id, bytes) = r.unwrap();
             let mut data = bytes.to_vec();
             if tag == RESERVE {
-                data[12..16].copy_from_slice(&1280u32.to_le_bytes());
+                data[20..24].copy_from_slice(&1280u32.to_le_bytes());
             } else {
                 data[4..8].copy_from_slice(&9u32.to_le_bytes());
             }
@@ -371,14 +373,12 @@ async fn one_stall_notification_per_inactive_period_across_both_lane_ticks() {
         assert_eq!(state.stalls, 1);
         assert!(!relay.stop.is_cancelled() && !other.stop.is_cancelled());
         assert_eq!(stall.paced, RATE * 9 / 10);
-        assert_eq!(stall.pending, [111, 200011]);
-        let downlink = Reason::OuterDownlink.refusal().unwrap();
+        assert_eq!(stall.pending, [119, 200019]);
         assert!(
-            stall
-                .full
-                .iter()
-                .enumerate()
-                .all(|(i, &n)| n == u64::from(i == downlink))
+            state
+                .failures
+                .of(&[crate::reason::Hop::Outer, crate::reason::Hop::Inner])
+                .all(|(r, n)| n == u64::from(r == Reason::OuterDownlink))
         );
     }
     for _ in 0..3 {
@@ -404,10 +404,10 @@ async fn one_stall_notification_per_inactive_period_across_both_lane_ticks() {
     assert_eq!(ctl.try_recv().unwrap().0, STALL);
     assert!(ctl.try_recv().is_err());
     outer
-        .receive(&active, Frame::control(CLOSE, 1, &[FAILED]))
+        .receive(&active, Frame::control(CLOSE, 1, &[CANCELLED]))
         .unwrap();
     outer
-        .receive(&active, Frame::control(CLOSE, 2, &[FAILED]))
+        .receive(&active, Frame::control(CLOSE, 2, &[CANCELLED]))
         .unwrap();
     outer.disconnect(&other);
     outer.state.lock().unwrap().sent(1024, RATE);
@@ -460,7 +460,7 @@ async fn pacing_limited_tcp_cannot_expire_a_busy_link_back_to_the_cap() {
         );
     }
     outer
-        .receive(&active, Frame::control(CLOSE, 1, &[FAILED]))
+        .receive(&active, Frame::control(CLOSE, 1, &[CANCELLED]))
         .unwrap();
     // A stream of short uploads can also leave both classes empty
     // at every sample. Writes between ticks still count as activity.
@@ -479,6 +479,7 @@ async fn pacing_limited_tcp_cannot_expire_a_busy_link_back_to_the_cap() {
 }
 
 mod admission;
+mod reasons;
 
 #[tokio::test(start_paused = true)]
 async fn advertise_only_a_live_writer_and_withdraw_the_last_lane() {
@@ -669,10 +670,10 @@ async fn only_uploads_up_to_the_small_limit_are_timed() {
     let outer = Outer::new(Default::default());
     let (_lane, mut rx) = receiving_lane(&outer).await;
     let (relay, _data, _ctl) = connection(&outer);
-    // Admission size: the relay bytes plus the 11-byte forwarded OPEN. An
+    // Admission size: the relay bytes plus the 19-byte forwarded OPEN. An
     // upload of exactly SMALL_UPLOAD is timed (anything larger needs RESERVE
     // while SMALL_UPLOAD equals DIRECT_UPLOAD).
-    let small = crate::queue::SMALL_UPLOAD - 11;
+    let small = crate::queue::SMALL_UPLOAD - 19;
     for (id, n, timed) in [(1, small, 1)] {
         // BODY frames of 4 bytes framing each, then a 3-byte END.
         let mut frames = vec![];
@@ -689,6 +690,7 @@ async fn only_uploads_up_to_the_small_limit_are_timed() {
             &(n as u32).to_le_bytes()[..],
             &count.to_le_bytes(),
             &1i64.to_le_bytes(),
+            &0u64.to_le_bytes(),
         ]
         .concat();
         let upload = stream::iter(
@@ -722,15 +724,6 @@ async fn only_uploads_up_to_the_small_limit_are_timed() {
     assert!(text.contains("small_upload_max_seconds 1.5\n"), "{text}");
 }
 
-#[test]
-fn refusal_counts_list_only_nonzero_reasons() {
-    let mut full = [0; REFUSALS.len()];
-    full[Reason::OuterLargeBacklog.refusal().unwrap()] = 2;
-    full[Reason::InnerIpc.refusal().unwrap()] = 1;
-    assert_eq!(counts(&full), " outer_large_backlog=2 inner_ipc=1");
-    assert_eq!(counts(&[0; REFUSALS.len()]), "");
-}
-
 #[tokio::test(start_paused = true)]
 async fn small_uploads_take_lane_0_and_large_ones_lane_1_or_the_other_when_down() {
     let outer = Outer::new(OuterLimits::default());
@@ -748,8 +741,8 @@ async fn small_uploads_take_lane_0_and_large_ones_lane_1_or_the_other_when_down(
         state.routes[&id].lane
     };
     // An OPEN of exactly SMALL_UPLOAD bytes is small; a RESERVE is large.
-    // The outer forwards the OPEN with only its tenant field.
-    let open = Frame::encoded_len(1, 8);
+    // The outer forwards the OPEN with only its tenant and attempt fields.
+    let open = Frame::encoded_len(1, 16);
     for (local, n, lane) in [(1, crate::queue::SMALL_UPLOAD - open, 0), (2, 100_000, 1)] {
         outer
             .upload(&relay, request(1, local, n as u32))

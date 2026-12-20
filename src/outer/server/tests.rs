@@ -5,7 +5,7 @@ use crate::{InnerConfig, Volume, WorkerConfig, WorkerMode, serve_inner, stream_b
 use bytes::Bytes;
 #[tokio::test]
 async fn stall_reaches_relay_stats_outside_request_accounting() {
-    use crate::relay::{Attempt, Error, Relay};
+    use crate::relay::{Attempt, Relay};
     let tls = crate::test_support::localhost_tls();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -72,17 +72,13 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
             .send(attempt, Arc::new(()))
             .within("relay.send(attempt, Arc::new(()))")
             .await
-            .unwrap_err(),
-        Error::Full
+            .unwrap_err()
+            .reason(),
+        Some(crate::reason::Reason::OuterSmallBacklog)
     );
-    assert_eq!(
-        relay
-            .stats()
-            .outer_stalls
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
-    assert_eq!(relay.stats().traffic().down_control_bytes, 4);
+    let snapshot = relay.snapshot();
+    assert_eq!(snapshot.outer_stalls, 1);
+    assert_eq!(snapshot.traffic.down_control_bytes, 4);
     // A refusal in the POST body is capacity too, not a lost link.
     let attempt = Attempt {
         target: addr.into(),
@@ -97,16 +93,18 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
             .send(attempt, Arc::new(()))
             .within("the attempt refused in the POST body")
             .await
-            .unwrap_err(),
-        Error::Full
+            .unwrap_err()
+            .reason(),
+        Some(crate::reason::Reason::OuterFirstFrame)
     );
-    assert_eq!(
-        relay
-            .stats()
-            .full
-            .load(std::sync::atomic::Ordering::Relaxed),
-        2
-    );
+    let full: u64 = relay
+        .snapshot()
+        .attempts
+        .iter()
+        .filter(|a| a.outcome == "full")
+        .map(|a| a.count)
+        .sum();
+    assert_eq!(full, 2);
     server.abort();
 }
 

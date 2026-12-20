@@ -166,6 +166,8 @@ fn invalidate(root: &Path, dir: &File) -> io::Result<()> {
         create(&marker)?.sync_all()?;
         dir.sync_all()?;
     }
+    #[cfg(test)]
+    super::tests::crash::at("invalid-marked", 0, |_| Ok(()));
     for item in fs::read_dir(root)? {
         let item = item?;
         if item.file_name().to_str().is_some_and(|name| {
@@ -176,9 +178,13 @@ fn invalidate(root: &Path, dir: &File) -> io::Result<()> {
                 )
         }) {
             fs::remove_file(item.path())?;
+            #[cfg(test)]
+            super::tests::crash::at("invalid-unlink", 0, |_| Ok(()));
         }
     }
     dir.sync_all()?;
+    #[cfg(test)]
+    super::tests::crash::at("invalid-purged", 0, |_| Ok(()));
     fs::remove_file(marker)?;
     dir.sync_all()
 }

@@ -59,6 +59,7 @@ fn turn(cache: &mut Hints, store: &Store, body: Vec<u8>) -> (usize, usize, Base)
     let mut open = Open {
         method: http::Method::POST,
         tenant: 42,
+        attempt: 0,
         session: Some(1),
         target: "127.0.0.1:1".parse().unwrap(),
         path: "/".parse().unwrap(),

@@ -52,7 +52,7 @@ async fn freeze_includes_upload_but_not_queued_cancel_or_later_attempts() {
     .await;
     // An ACK racing with cancellation can cause a second CANCEL.
     // End the route and count exactly what the control body yields.
-    peer.reply(CLOSE, next_id, vec![FAILED]);
+    peer.reply(CLOSE, next_id, vec![CANCELLED]);
     let _slots = peer
         .relay
         .shared
@@ -107,9 +107,10 @@ async fn stop_with_reserve_outstanding_closes_without_grant_or_more_bytes() {
     let sent = open_bytes(ask, &open) + reserve.len() as u64;
     assert_eq!(count.bytes(), sent);
     assert_eq!(count.stop(), sent);
+    let stopped = task.within("task to finish").await.unwrap().unwrap_err();
     assert_eq!(
-        task.within("task to finish").await.unwrap().unwrap_err(),
-        Error::Disconnected
+        (stopped.reason(), stopped.outcome()),
+        (None, Outcome::Cancelled)
     );
     // Dropping the h2 response future can reset the POST instead of
     // sending EOF. Wait for producer release, not another request.

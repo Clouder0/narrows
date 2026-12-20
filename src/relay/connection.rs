@@ -1,5 +1,6 @@
 //! Maintain one mTLS connection and route replies. Per-attempt retries belong to transfer.
-use super::{Connection, Delivery, Route, Shared, StreamMeter};
+use super::{Because, Cause, Connection, Delivery, Route, Shared, StreamMeter};
+use crate::reason::Reason;
 use crate::{
     Body, ensure, invalid,
     queue::MAX_IN_FLIGHT,
@@ -50,7 +51,7 @@ impl Connection {
         id: u64,
         stream: StreamMeter,
     ) -> io::Result<
-        impl std::ops::DerefMut<Target = mpsc::UnboundedReceiver<Result<Delivery, super::Error>>> + '_,
+        impl std::ops::DerefMut<Target = mpsc::UnboundedReceiver<Result<Delivery, Cause>>> + '_,
     > {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut routes = self.routes.lock().unwrap();
@@ -70,33 +71,38 @@ impl Connection {
 
     // The outer answers an upload it refuses before its first frame (it
     // cannot address the stream yet) with one REFUSED in the POST body.
-    pub(super) fn post(
-        &self,
-        body: Body,
-    ) -> io::Result<impl Future<Output = Result<(), super::Error>>> {
+    pub(super) fn post(&self, body: Body) -> io::Result<impl Future<Output = Result<(), Cause>>> {
         let req = Request::post(&self.url)
             .body(body)
             .map_err(|_| invalid("invalid upload POST"))?;
         let ack = self.client.clone().send_request(req);
         Ok(async move {
-            let response = ack.await.map_err(|_| invalid("upload POST failed"))?;
-            ensure(response.status() == 200, "upload POST rejected")?;
+            let response = ack
+                .await
+                .map_err(|_| invalid("upload POST failed"))
+                .because(Reason::RelayStreamReset)?;
+            ensure(response.status() == 200, "upload POST rejected")
+                .because(Reason::RelayProtocol)?;
             let body = http_body_util::Limited::new(response.into_body(), 16)
                 .collect()
                 .await
-                .map_err(|_| invalid("upload POST response failed"))?
+                .map_err(|_| invalid("upload POST response failed"))
+                .because(Reason::RelayStreamReset)?
                 .to_bytes();
             if body.is_empty() {
                 return Ok(());
             }
             let mut frames = Frames::default();
             frames.push(&body);
-            match (frames.next()?, frames.next()?) {
-                (Some(Frame(REFUSED, 0, data)), None) => {
-                    super::transfer::refusal(&data)?;
-                    Err(super::Error::Full)
+            let frames = (frames.next(), frames.next());
+            match frames {
+                (Ok(Some(Frame(REFUSED, 0, data))), Ok(None)) => {
+                    Err(super::transfer::refusal(&data)?)
                 }
-                _ => Err(invalid("invalid upload POST response").into()),
+                _ => Err(Cause {
+                    reason: Reason::RelayProtocol,
+                    detail: "invalid upload POST response",
+                }),
             }
         })
     }
@@ -146,10 +152,15 @@ impl Connection {
                 }))
                 .ok()
         };
+        // Name the reason before the route goes, so the attempt does not
+        // look like link loss. Before release it is retryable.
         if send().is_none() {
-            if retryable {
-                let _ = route.tx.send(Err(super::Error::Full));
-            }
+            let reason = if retryable {
+                Reason::RelayResponses
+            } else {
+                Reason::RelayResponsesLate
+            };
+            let _ = route.tx.send(Err(Cause::new(reason)));
             self.cancel(id, &route.stream);
             routes.remove(&id);
         }
@@ -169,17 +180,17 @@ impl Shared {
             .links
             .take(self.budget.limits.links, self.budget.limits.link)
             .map_err(|_| invalid("relay connection budget exhausted"))?;
-        let mut stage = 0;
+        let mut step = transport::Step::Tcp;
         let (conn, mut frames, mut driver) = timeout(transport::CONNECT, async {
             let tcp = TcpStream::connect(addr).await?;
             transport::socket(&tcp)?;
-            stage = 1;
+            step = transport::Step::Tls;
             let stream = tls.connect(name, tcp).await?;
             ensure(
                 stream.get_ref().1.alpn_protocol() == Some(b"h2"),
                 "outer did not negotiate h2",
             )?;
-            stage = 2;
+            step = transport::Step::Protocol;
             let (mut client, driver) = Builder::new(TokioExecutor::new())
                 .timer(TokioTimer::new())
                 .initial_stream_window_size(transport::WINDOW)
@@ -216,7 +227,12 @@ impl Shared {
                 OUTER,
                 true,
             )
-            .await?;
+            .await
+            .inspect_err(|e| {
+                if transport::is_mismatch(e) {
+                    step = transport::Step::Version;
+                }
+            })?;
             self.advertised(&volume);
             let conn = Arc::new(Connection {
                 client,
@@ -232,7 +248,8 @@ impl Shared {
         .map_err(io::Error::from)
         .and_then(|v| v)
         .inspect_err(|_| {
-            self.stats.connect_errors[stage].fetch_add(1, Relaxed);
+            self.stats.connect_errors[step as usize].fetch_add(1, Relaxed);
+            narrows_log!(Warn, "connect failed peer=outer step={}", step.as_str());
         })?;
         backoff.reset();
         narrows_log!(Error, "outer connected");
@@ -280,7 +297,7 @@ impl Shared {
 
 const EVENT_OVERHEAD: usize = 128;
 const DELIVERY_OVERHEAD: usize = 192;
-const _: () = assert!(size_of::<Result<Delivery, super::Error>>() <= DELIVERY_OVERHEAD);
+const _: () = assert!(size_of::<Result<Delivery, Cause>>() <= DELIVERY_OVERHEAD);
 
 // Keep already packed same-stream deltas together through both relay queues.
 // Limit each delivery by the original credit for the expanded events.

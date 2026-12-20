@@ -10,6 +10,7 @@ fn job(id: u64, lane: usize, n: usize) -> Job {
     }
     frames.push(Frame::control(END, id, &[]));
     Job {
+        wake: Default::default(),
         lane,
         id,
         open: Some(Frame::control(OPEN, id, b"a")),
@@ -485,4 +486,41 @@ fn large_uploads_are_owed_a_turn_only_after_their_share_of_a_quantum() {
     assert!(batch(&mut q, [true; 2]).iter().all(|f| f.1 == 2));
     assert!(batch(&mut q, [true; 2]).iter().all(|f| f.1 == 3));
     assert_eq!(batch(&mut q, [true; 2])[0].1, 1);
+}
+
+// T-410 review N4: uploads waiting for their relay body cost no poll on
+// another upload's turn until their body wakes them.
+#[test]
+fn a_turn_polls_only_uploads_that_were_woken() {
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<io::Result<Frame>>();
+    let mut q = Queue::default();
+    // 100 uploads whose bodies never arrive, ahead of one that streams.
+    for id in 1..=100 {
+        let mut waiting = job(id, 0, 1);
+        let polls = polls.clone();
+        waiting.stream = stream::poll_fn(move |_| {
+            polls.fetch_add(1, Relaxed);
+            Poll::Pending
+        })
+        .boxed();
+        waiting.open = None;
+        q.submit(1, waiting);
+    }
+    let mut frames: Vec<_> = (0..40)
+        .map(|_| Frame(BODY, 101, Bytes::from(vec![1; QUANTUM])))
+        .collect();
+    frames.push(Frame::control(END, 101, &[]));
+    let mut busy = job(101, 0, 0);
+    busy.open = None;
+    busy.remaining = frames.iter().map(Frame::len).sum();
+    busy.stream = stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed();
+    q.submit(1, busy);
+    for frame in frames {
+        tx.send(Ok(frame)).unwrap();
+        let sent = batch(&mut q, [true; 2]);
+        assert!(sent.iter().any(|f| f.1 == 101), "{sent:?}");
+    }
+    // Each waiting upload was polled once, when it first had a turn.
+    assert_eq!(polls.load(Relaxed), 100);
 }

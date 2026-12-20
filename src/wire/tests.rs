@@ -5,6 +5,7 @@ fn empty_body_requires_its_digest_and_no_base() {
     let mut open = Open {
         method: http::Method::POST,
         tenant: 1,
+        attempt: 0,
         session: None,
         target: "127.0.0.1:1".parse().unwrap(),
         path: "/".parse().unwrap(),
@@ -54,7 +55,7 @@ fn fragmented_future_and_truncated() {
 
 #[test]
 fn errors_identify_the_field_without_echoing_input() {
-    let mut payload = vec![0; 9];
+    let mut payload = vec![0; 17];
     put(b"127.0.0.1:1", &mut payload);
     put(b"bad method synthetic-log-canary", &mut payload);
     let error = Open::decode(&payload).err().unwrap();
@@ -100,6 +101,7 @@ fn admission_size_matches_named_open_with_repeated_headers_at_frame_limit() {
     let mut open = Open {
         method: http::Method::POST,
         tenant: 3,
+        attempt: 0,
         session: Some(4),
         target: "https://example.org:443".parse().unwrap(),
         path: "/chat?q=1".parse().unwrap(),

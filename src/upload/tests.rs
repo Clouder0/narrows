@@ -34,6 +34,7 @@ fn threshold_uses_last_16k_across_empty_and_short_chunks() {
     let open = Open {
         method: http::Method::POST,
         tenant: 1,
+        attempt: 0,
         session: None,
         target: "127.0.0.1:1".parse().unwrap(),
         path: "/".parse().unwrap(),
@@ -82,6 +83,7 @@ fn scattered_digest_checkpoint_and_literal_slices() {
     let open = Open {
         method: http::Method::POST,
         tenant: 1,
+        attempt: 0,
         target: "127.0.0.1:1".parse().unwrap(),
         path: "/".parse().unwrap(),
         session: None,

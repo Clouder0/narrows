@@ -105,7 +105,7 @@ pub(super) async fn run(input: &[u8], capture: &peer::Capture) -> Body {
             let tag = frame.0;
             if tag == CLOSE {
                 let expected = match id {
-                    1 => 2, // Target outside the allowlist.
+                    1 => crate::reason::Reason::InnerTarget.code(),
                     8 => crate::reason::Reason::InnerRecovering.code(),
                     9 => crate::reason::Reason::InnerUploads.code(),
                     _ => 0,

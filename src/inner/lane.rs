@@ -13,12 +13,24 @@ pub(super) async fn dial(parent: InnerService, inner: bridge::Bridge, lane: usiz
     let mut backoff = Backoff::new();
     loop {
         narrows_log!(Debug, "WAN lane={lane} dialing");
-        if connect(&parent, inner.clone(), lane, &mut backoff)
+        let mut step = Some(Step::Tcp);
+        if connect(&parent, inner.clone(), lane, &mut backoff, &mut step)
             .await
             .is_err()
         {
-            parent.counters.failures.fetch_add(1, Relaxed);
-            narrows_log!(Warn, "WAN lane={lane} connection failed");
+            match step {
+                Some(step) => {
+                    parent.counters.connect_errors[step as usize].fetch_add(1, Relaxed);
+                    narrows_log!(
+                        Warn,
+                        "connect failed peer=outer lane={lane} step={}",
+                        step.as_str()
+                    );
+                }
+                None => {
+                    parent.counters.disconnects.fetch_add(1, Relaxed);
+                }
+            }
         }
         backoff.wait().await;
     }
@@ -31,12 +43,14 @@ async fn connect(
     inner: bridge::Bridge,
     lane: usize,
     backoff: &mut Backoff,
+    step: &mut Option<Step>,
 ) -> io::Result<()> {
     let config = parent.config();
     let addr = config.outer;
     let (mut driver, mut input, mut output) = timeout(DEAD, async {
         let tcp = TcpStream::connect(addr).await?;
         wan_socket(&tcp)?;
+        *step = Some(Step::Tls);
         let stream: Box<dyn Transport> = if let Some((tls, name)) = config.tls.clone() {
             let stream = tls.connect(name, tcp).await?;
             ensure(
@@ -47,6 +61,7 @@ async fn connect(
         } else {
             Box::new(tcp)
         };
+        *step = Some(Step::Protocol);
         let mut driver = h2::server::Builder::new()
             .initial_window_size(WINDOW)
             .initial_connection_window_size(WINDOW)
@@ -91,7 +106,14 @@ async fn connect(
     let (data_tx, control_tx, queues) = bridge::wan_queues(config.memory);
     let mut body = downstream(queues, config.compression, Some(inner.volume)).into_data_stream();
     let receive = async {
-        timeout(DEAD, hello(&mut input, OUTER, false)).await??;
+        timeout(DEAD, hello(&mut input, OUTER, false))
+            .await?
+            .inspect_err(|e| {
+                if is_mismatch(e) {
+                    *step = Some(Step::Version);
+                }
+            })?;
+        *step = None;
         backoff.reset();
         narrows_log!(Error[lane; 2], "WAN lane={lane} online");
         let _offline = scopeguard::guard((), |_| {

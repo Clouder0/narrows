@@ -8,9 +8,13 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
-/// The requested bytes do not fit the current ceiling.
+/// The requested bytes do not fit the current ceiling. The site that
+/// takes the charge names the pool's reason (crate::reason).
 #[derive(Debug)]
-pub struct Full;
+pub struct Full {
+    /// The charge alone exceeds the pool's whole limit, so waiting cannot help.
+    pub oversize: bool,
+}
 
 /// Shared byte credit, including charges held by older configuration snapshots.
 #[derive(Clone, Default)]
@@ -41,11 +45,14 @@ impl Charge {
     /// Reserve before allocating, even for a body of unknown length.
     pub fn grow(&mut self, limit: usize, bytes: usize) -> Result<(), Full> {
         if bytes != 0 {
-            let max = limit.checked_sub(bytes).ok_or(Full)?;
+            let max = limit
+                .checked_sub(self.bytes.saturating_add(bytes))
+                .ok_or(Full { oversize: true })?
+                + self.bytes;
             self.pool
                 .0
                 .try_update(Relaxed, Relaxed, |used| (used <= max).then(|| used + bytes))
-                .map_err(|_| Full)?;
+                .map_err(|_| Full { oversize: false })?;
             self.bytes += bytes;
         }
         Ok(())

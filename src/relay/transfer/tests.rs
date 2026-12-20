@@ -15,6 +15,7 @@ async fn frozen_queued_yields_are_suppressed() {
                 3,
                 Some(Reporting::Live(uplink)),
                 Memory::new(usize::MAX, 1).unwrap(),
+                crate::reason::AttemptId(0),
             ),
             resend: false,
         };
@@ -22,7 +23,7 @@ async fn frozen_queued_yields_are_suppressed() {
         let mut body = if stage == "RESERVE" {
             reserve_body(
                 meter,
-                Frame::control(RESERVE, 1, &[0; 17]),
+                Frame::control(RESERVE, 1, &[0; 25]),
                 oneshot::channel().1,
                 cancel,
                 CancellationToken::new(),
@@ -82,7 +83,16 @@ async fn an_upload_bounded_at_the_direct_limit_is_sent_without_reserve() {
             session: None,
             chunks: vec![Bytes::copy_from_slice(&raw[..n])],
         };
-        prepare(http::Method::POST, attempt, n, Arc::new(()), shared, limits).unwrap()
+        prepare(
+            http::Method::POST,
+            attempt,
+            0,
+            n,
+            Arc::new(()),
+            shared,
+            limits,
+        )
+        .unwrap()
     };
     let bound = |n| upload::bound(&pending(n).open, 1, &Plan::literal(n)).unwrap() as usize;
     let n = (DIRECT_UPLOAD - 200..DIRECT_UPLOAD)

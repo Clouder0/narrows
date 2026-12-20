@@ -33,7 +33,39 @@ pub struct Timings {
     pub max_us: AtomicU64,
 }
 
+// Set when an upload may have a frame: its relay body woke it, a GRANT
+// widened its window, or ADMIT gave it its OPEN. Only flagged uploads
+// are polled, so a turn costs one poll per ready upload, not one per
+// waiting upload (T-410 review N4).
+pub struct Wake {
+    flag: std::sync::atomic::AtomicBool,
+    scheduler: futures_util::task::AtomicWaker,
+}
+
+impl Default for Wake {
+    fn default() -> Self {
+        Self {
+            flag: true.into(),
+            scheduler: Default::default(),
+        }
+    }
+}
+
+impl futures_util::task::ArcWake for Wake {
+    fn wake_by_ref(arc: &Arc<Self>) {
+        arc.flag.store(true, Relaxed);
+        arc.scheduler.wake();
+    }
+}
+
+impl Wake {
+    fn set(&self) {
+        self.flag.store(true, Relaxed);
+    }
+}
+
 pub struct Job {
+    pub wake: Arc<Wake>,
     pub lane: usize,
     pub id: u64,
     pub open: Option<Frame>,
@@ -179,11 +211,17 @@ impl Class {
             let offset = buf.len();
             let served = a.jobs.iter_mut().enumerate().find_map(|(i, job)| {
                 let before = job.pending();
-                if !ready[job.lane] {
+                if !ready[job.lane] || !job.wake.flag.swap(false, Relaxed) {
                     return None;
                 }
-                match job.poll(cx, buf) {
-                    Poll::Ready(done) => Some((i, before, done)),
+                job.wake.scheduler.register(cx.waker());
+                let waker = futures_util::task::waker(job.wake.clone());
+                match job.poll(&mut Context::from_waker(&waker), buf) {
+                    Poll::Ready(done) => {
+                        // It may have another frame on its next turn.
+                        job.wake.set();
+                        Some((i, before, done))
+                    }
                     Poll::Pending => None,
                 }
             });
@@ -270,6 +308,13 @@ impl Queue {
         [self.small.pending, self.large.pending]
     }
 
+    // Hold `n` independent controls, as a burst of cancellations would.
+    #[cfg(test)]
+    pub fn fill_control(&mut self, n: usize) {
+        for id in 0..n as u64 {
+            self.control.push_back((0, Frame::control(CANCEL, id, &[])));
+        }
+    }
     pub fn full(
         &self,
         tenant_id: i64,
@@ -365,6 +410,7 @@ impl Queue {
         job.open = Some(open);
         job.remaining = remaining;
         job.stream = stream;
+        job.wake.set();
         Ok(())
     }
     pub fn grant(&mut self, tenant_id: i64, id: u64, cost: usize) {
@@ -375,6 +421,7 @@ impl Queue {
                 .and_then(|a| a.jobs.iter_mut().find(|j| j.id == id))
             {
                 job.credit = job.credit.saturating_add(cost);
+                job.wake.set();
                 return;
             }
         }
@@ -390,6 +437,7 @@ impl Queue {
                 }
                 if job.open.is_some() {
                     job.cancelled = true;
+                    job.wake.set();
                     return true;
                 }
                 break;

@@ -54,17 +54,18 @@ async fn only_a_post_to_the_lane_path_opens_a_lane() {
             std::future::pending::<()>().await
         };
         let mut backoff = Backoff::new();
+        let mut step = Some(Step::Tcp);
         let error = async {
             tokio::select! {
-                result = connect(&parent, bridge, 0, &mut backoff) => result.unwrap_err(),
+                result = connect(&parent, bridge, 0, &mut backoff, &mut step) => result.unwrap_err(),
                 _ = outer => unreachable!(),
             }
         }
         .within("the lane to refuse the request")
         .await;
         assert_eq!(
-            error.to_string(),
-            "unexpected WAN method or path",
+            (error.to_string().as_str(), step),
+            ("unexpected WAN method or path", Some(Step::Protocol)),
             "{method} {path}"
         );
     }

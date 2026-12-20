@@ -23,6 +23,7 @@ pub(crate) fn open(tenant: i64, body: &[u8]) -> Open {
     Open {
         method: http::Method::POST,
         tenant,
+        attempt: 0,
         session: None,
         target: "127.0.0.1:1".parse().unwrap(),
         path: "/".parse().unwrap(),

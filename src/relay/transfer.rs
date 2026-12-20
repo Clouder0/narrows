@@ -1,6 +1,6 @@
 //! Plan and drive one upload, including BASE, MISS and STORED. Connection owns h2 and demultiplexing.
 use super::{
-    Attempt, Charge, Connection, Delivery, Error, Head, Memory, Meter, Shared, StreamMeter,
+    Attempt, Because, Cause, Charge, Connection, Delivery, Head, Memory, Meter, Shared, StreamMeter,
 };
 use crate::{
     Body, Volume,
@@ -115,12 +115,14 @@ fn scan_bytes(size: usize) -> usize {
 fn prepare(
     method: http::Method,
     mut a: Attempt,
+    attempt: u64,
     size: usize,
     hold: Arc<dyn Send + Sync>,
     shared: &Shared,
     limits: Memory,
-) -> Result<Pending, Error> {
-    ensure(size <= crate::dedup::MAX_BODY, "upload exceeds body limit")?;
+) -> Result<Pending, Cause> {
+    ensure(size <= crate::dedup::MAX_BODY, "upload exceeds body limit")
+        .because(Reason::RelayBodyLimit)?;
     a.headers.retain(|name, _| {
         !matches!(
             name.as_str(),
@@ -136,6 +138,7 @@ fn prepare(
     let mut open = Open {
         method,
         tenant: a.tenant,
+        attempt,
         session: a.session,
         target: a.target,
         path: a.path,
@@ -146,19 +149,25 @@ fn prepare(
         points: Points::default(),
     };
     let cost = 1024
-        + open.encoded_len()?
+        + open.encoded_len().because(Reason::RelayBodyLimit)?
         + 8 * point_count(size)
         + 128 * a.chunks.len().max(1)
         + 192 * open.headers.capacity();
-    let mut metadata = shared.budget.metadata.take(limits.metadata, cost)?;
+    let mut metadata = shared
+        .budget
+        .metadata
+        .take(limits.metadata, cost)
+        .because(Reason::RelayMetadata)?;
     let parts;
     if size == 0 {
         a.chunks = vec![Bytes::new()];
         open.hash = *blake3::hash(b"").as_bytes();
         parts = Parts::default();
     } else {
-        (open.hash, open.points, parts) = upload::scan(&a.chunks)?;
-        metadata.grow(limits.metadata, size_of_val(&*parts))?;
+        (open.hash, open.points, parts) = upload::scan(&a.chunks).because(Reason::RelayInternal)?;
+        metadata
+            .grow(limits.metadata, size_of_val(&*parts))
+            .because(Reason::RelayMetadata)?;
     }
     let metadata = Arc::new(metadata);
     Ok(Pending {
@@ -197,13 +206,17 @@ fn prepare_upload(
     id: u64,
     shared: &Shared,
     limits: Memory,
-) -> Result<(Pending, Prepared), Error> {
+) -> Result<(Pending, Prepared), Cause> {
     let open = &mut pending.open;
     let mut work = shared
         .budget
         .work
-        .take(limits.work, 4096 + 32 * pending.parts.len())?;
-    let mut reserve_base = |count| work.grow(limits.work, 160 * count);
+        .take(limits.work, 4096 + 32 * pending.parts.len())
+        .because(Reason::RelayWork)?;
+    let mut reserve_base = |count| {
+        work.grow(limits.work, 160 * count)
+            .because(Reason::RelayWork)
+    };
     let plan = match choice {
         Choice::Local => {
             let candidate = {
@@ -222,9 +235,13 @@ fn prepare_upload(
             } else {
                 let name = *data
                     .first_chunk()
-                    .ok_or_else(|| invalid("truncated BASE name"))?;
+                    .ok_or_else(|| invalid("truncated BASE name"))
+                    .because(Reason::RelayProtocol)?;
                 reserve_base((data.len() - 32) / 12)?;
-                Some((name, read_parts(&data[32..])?))
+                Some((
+                    name,
+                    read_parts(&data[32..]).because(Reason::RelayProtocol)?,
+                ))
             };
             Plan::choose(open.hash, &pending.parts, candidate, true)
         }
@@ -232,13 +249,13 @@ fn prepare_upload(
     };
     open.base = plan.base;
     let source = &pending.source;
-    let bound = upload::bound(open, source.len(), &plan)?;
+    let bound = upload::bound(open, source.len(), &plan).because(Reason::RelayBodyLimit)?;
     work.shrink(2048 + plan.ops.capacity() * size_of::<crate::dedup::Op>());
     if plan.base != Base::Ask && bound as usize > DIRECT_UPLOAD {
         return Ok((pending, Prepared::Large(plan, bound, work)));
     }
     let permit = encoding_credit(shared, limits, &pending, &plan, bound, work)?;
-    let upload = Upload::encode(id, &pending.open, source, plan)?;
+    let upload = Upload::encode(id, &pending.open, source, plan).because(Reason::RelayInternal)?;
     Ok((pending, Prepared::Small(upload, permit)))
 }
 
@@ -254,18 +271,18 @@ fn encoding_credit(
     plan: &Plan,
     bound: u32,
     mut work: Charge,
-) -> Result<Encoding, Error> {
+) -> Result<Encoding, Cause> {
     let wire = shared
         .budget
         .encoded
-        .take(limits.encoded, bound as usize + 64)?;
+        .take(limits.encoded, bound as usize + 64)
+        .because(Reason::RelayEncoded)?;
     // One borrowed and one scatter-prefix CCtx, compressed literal, OPEN
     // staging and one growing block. Finished blocks have exact-sized backing.
     let scratch = if plan.lit >= 256 { 2 << 20 } else { 128 << 10 };
-    work.grow(
-        limits.work,
-        scratch + 4 * pending.open.encoded_len()? + bound as usize / 8,
-    )?;
+    let open = pending.open.encoded_len().because(Reason::RelayBodyLimit)?;
+    work.grow(limits.work, scratch + 4 * open + bound as usize / 8)
+        .because(Reason::RelayWork)?;
     Ok(Encoding { wire, work })
 }
 
@@ -351,21 +368,61 @@ pub(super) fn upload_body(
     })
 }
 
-// One reason the outer or inner decided before release. Until the relay
-// error carries its reason, both full and refused end the attempt as Full.
-pub(super) fn refusal(data: &[u8]) -> io::Result<Reason> {
+// The outer's capacity refusal before release, its own or the inner's.
+pub(super) fn refusal(data: &[u8]) -> Result<Cause, Cause> {
     let &[code] = data else {
-        return Err(invalid("invalid REFUSED payload"));
+        return Err(Cause {
+            reason: Reason::RelayProtocol,
+            detail: "invalid REFUSED payload",
+        });
     };
-    let reason = Reason::from_code(code)?;
+    let reason = Reason::from_code(code).because(Reason::RelayProtocol)?;
     ensure(
-        matches!(reason.outcome(), Outcome::Full | Outcome::Refused),
+        reason.outcome() == Outcome::Full,
         "REFUSED with a non-capacity reason",
-    )?;
-    Ok(reason)
+    )
+    .because(Reason::RelayProtocol)?;
+    Ok(Cause::new(reason))
 }
 
+fn protocol(detail: &'static str) -> Cause {
+    Cause {
+        reason: Reason::RelayProtocol,
+        detail,
+    }
+}
+
+// A failure after HEADERS also reaches the response body, which reports
+// it to the caller; before HEADERS the caller gets it from the reply.
 pub(super) async fn drive(
+    shared: Arc<Shared>,
+    conn: Arc<Connection>,
+    input: (http::Method, Attempt, Arc<dyn Send + Sync>),
+    meter: Arc<Meter>,
+    cancel: CancellationToken,
+    deadline: Instant,
+    reply: &mut Option<oneshot::Sender<Head>>,
+) -> Result<(), Cause> {
+    let mut events = None;
+    let result = uploads(
+        shared,
+        conn,
+        input,
+        meter,
+        cancel,
+        deadline,
+        reply,
+        &mut events,
+    )
+    .await;
+    if let (Err(cause), Some(tx)) = (result, events) {
+        let _ = tx.send(Err(cause));
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn uploads(
     shared: Arc<Shared>,
     conn: Arc<Connection>,
     (method, attempt, hold): (http::Method, Attempt, Arc<dyn Send + Sync>),
@@ -373,10 +430,16 @@ pub(super) async fn drive(
     cancel: CancellationToken,
     deadline: Instant,
     reply: &mut Option<oneshot::Sender<Head>>,
-) -> Result<(), Error> {
+    events: &mut Option<mpsc::UnboundedSender<Result<Delivery, Cause>>>,
+) -> Result<(), Cause> {
     let size = meter.size;
     let limits = meter.limits;
-    let scan = shared.budget.work.take(limits.work, scan_bytes(size))?;
+    let scan = shared
+        .budget
+        .work
+        .take(limits.work, scan_bytes(size))
+        .because(Reason::RelayWork)?;
+    let attempt_id = meter.id.get();
     let mut input = Input::Initial(method, attempt, hold, scan);
     let volume = shared.hints.lock().unwrap().volume;
     loop {
@@ -387,11 +450,12 @@ pub(super) async fn drive(
             resend: whole,
         };
         let id = conn.next_id();
+        meter.at(id);
         let state = shared.clone();
         let (next, prepared) = tokio::task::spawn_blocking(move || {
             let (pending, choice) = match input {
                 Input::Initial(method, attempt, hold, _scan) => (
-                    prepare(method, attempt, size, hold, &state, limits)?,
+                    prepare(method, attempt, attempt_id, size, hold, &state, limits)?,
                     Choice::Local,
                 ),
                 Input::Replay(pending, choice) => (pending, choice),
@@ -399,10 +463,15 @@ pub(super) async fn drive(
             prepare_upload(pending, choice, id, &state, limits)
         })
         .await
-        .map_err(|_| invalid("upload preparation task failed"))??;
+        .map_err(|_| Cause {
+            reason: Reason::RelayInternal,
+            detail: "upload preparation task failed",
+        })??;
         let pending = next;
         let mut hit = matches!(pending.open.base, Base::Named { .. });
-        let mut rx = conn.register(id, stream.clone())?;
+        let mut rx = conn
+            .register(id, stream.clone())
+            .because(Reason::RelayLinkLost)?;
         let mut grant = None;
         let mut encoding = None;
         let body = match prepared {
@@ -414,13 +483,14 @@ pub(super) async fn drive(
                     .saturating_duration_since(Instant::now())
                     .as_millis()
                     .min(crate::MAX_UPLOAD_TIME.as_millis()) as u32;
-                let data = [
-                    &bound.to_le_bytes()[..],
-                    &pending.open.tenant.to_le_bytes(),
-                    &ms.to_le_bytes(),
-                    &[cancel.is_cancelled() as u8],
-                ]
-                .concat();
+                let data = Reserve {
+                    bound,
+                    tenant: pending.open.tenant,
+                    attempt: meter.id.get(),
+                    ms,
+                    cancelled: cancel.is_cancelled(),
+                }
+                .encode();
                 let (tx, rx) = oneshot::channel();
                 grant = Some((tx, plan, bound, work));
                 let stop = CancellationToken::new();
@@ -435,12 +505,10 @@ pub(super) async fn drive(
             }
         };
         let _encoding = encoding;
-        let started = Instant::now();
-        let ack = conn.post(body)?;
+        let ack = conn.post(body).because(Reason::RelayInternal)?;
         tokio::pin!(ack);
         let mut acked = false;
         let mut cancelled = false;
-        let mut events = None;
         let mut ready = None;
         let mut state = UploadState::Resend(pending);
         loop {
@@ -451,12 +519,7 @@ pub(super) async fn drive(
                     continue
                 }
                 ack=&mut ack,if !acked=>{
-                    if let Err(error) = ack {
-                        if error == Error::Full {
-                            shared.stats.full.fetch_add(1, Relaxed);
-                        }
-                        return Err(error);
-                    }
+                    ack?;
                     // A control on another stream may have overtaken OPEN.
                     // After this ACK the outer has installed the route.
                     if cancelled{conn.cancel(id,&stream);}
@@ -465,8 +528,18 @@ pub(super) async fn drive(
                 }
                 item=rx.recv()=>match item {
                     Some(Ok(delivery))=>delivery,
-                    Some(Err(Error::Full)) if state.resend().is_some()=>return Err(Error::Full),
-                    _=>return Err(Error::Disconnected),
+                    // Response credit ran out on a reply that proves
+                    // nothing was released; after release it is late.
+                    Some(Err(cause)) if cause.reason == Reason::RelayResponses
+                        && state.resend().is_none() => return Err(Cause {
+                            reason: Reason::RelayResponsesLate,
+                            ..cause
+                        }),
+                    Some(Err(cause))=>return Err(cause),
+                    None=>return Err(Cause {
+                        reason: Reason::RelayLinkLost,
+                        detail: "outer connection ended",
+                    }),
                 }
             };
             let Frame(tag, _, ref data) = delivery.first;
@@ -475,10 +548,10 @@ pub(super) async fn drive(
                 ADMIT => {
                     let pending = state
                         .resend()
-                        .ok_or_else(|| invalid("ADMIT after release"))?;
+                        .ok_or_else(|| protocol("ADMIT after release"))?;
                     let (tx, plan, bound, work) = grant
                         .take()
-                        .ok_or_else(|| invalid("ADMIT without RESERVE"))?;
+                        .ok_or_else(|| protocol("ADMIT without RESERVE"))?;
                     if cancel.is_cancelled() {
                         conn.cancel(id, &stream);
                     }
@@ -489,17 +562,16 @@ pub(super) async fn drive(
                         plan,
                         permit,
                     })
-                    .map_err(|_| invalid("ADMIT channel closed"))?;
+                    .map_err(|_| Cause {
+                        reason: Reason::RelayStreamReset,
+                        detail: "upload stream ended before ADMIT",
+                    })?;
                 }
                 REFUSED => {
-                    refusal(data)?;
-                    ensure(state.resend().is_some(), "REFUSED after release")?;
-                    shared.stats.full.fetch_add(1, Relaxed);
-                    shared
-                        .stats
-                        .max_full_us
-                        .fetch_max(started.elapsed().as_micros() as u64, Relaxed);
-                    return Err(Error::Full);
+                    let cause = refusal(data)?;
+                    ensure(state.resend().is_some(), "REFUSED after release")
+                        .because(Reason::RelayProtocol)?;
+                    return Err(cause);
                 }
                 MISS | BASE => {
                     let pending = match state {
@@ -510,7 +582,8 @@ pub(super) async fn drive(
                         ensure(
                             may_ask && matches!(pending.open.base, Base::Ask | Base::Named { .. }),
                             "unexpected BASE",
-                        )?;
+                        )
+                        .because(Reason::RelayProtocol)?;
                         shared.stats.bases.fetch_add(1, Relaxed);
                         let Delivery {
                             first,
@@ -522,13 +595,13 @@ pub(super) async fn drive(
                     } else {
                         shared.stats.misses.fetch_add(1, Relaxed);
                         if whole {
-                            shared.stats.verify_failed.fetch_add(1, Relaxed);
-                            narrows_log!(Warn, "repeated whole-body verification failure");
+                            return Err(Cause {
+                                reason: Reason::RelayVerify,
+                                detail: "MISS on the whole-body resend",
+                            });
                         }
-                        ensure(
-                            !whole && !cancel.is_cancelled(),
-                            "MISS after resend or cancellation",
-                        )?;
+                        ensure(!cancel.is_cancelled(), "MISS after cancellation")
+                            .because(Reason::RelayProtocol)?;
                         Choice::Whole
                     };
                     input = Input::Replay(pending, choice);
@@ -541,10 +614,14 @@ pub(super) async fn drive(
                         shared.stats.hits.fetch_add(1, Relaxed);
                     }
                 }
-                STORED => state = state.stored(data, &shared, volume)?,
+                STORED => {
+                    state = state
+                        .stored(data, &shared, volume)
+                        .because(Reason::RelayProtocol)?
+                }
                 HEADERS => {
                     state = state.release();
-                    let (status, headers) = read_response(data)?;
+                    let (status, headers) = read_response(data).because(Reason::RelayProtocol)?;
                     let (tx, body) = mpsc::unbounded_channel();
                     let restore = shared
                         .budget
@@ -552,27 +629,34 @@ pub(super) async fn drive(
                         .take(limits.work, 64 << 10)
                         .map_err(|_| {
                             conn.cancel(id, &stream);
-                            Error::Disconnected
+                            Cause::new(Reason::RelayRestore)
                         })?;
-                    events = Some(tx);
                     let mut response = http::Response::new((body, restore));
                     *response.status_mut() = status;
                     *response.headers_mut() = headers;
                     let _ = reply
                         .take()
-                        .ok_or_else(|| invalid("duplicate HEADERS"))?
+                        .ok_or_else(|| protocol("duplicate HEADERS"))?
                         .send(Ok((response, ready.unwrap_or(arrival))));
+                    *events = Some(tx);
+                }
+                // A failure CLOSE before HEADERS ends the attempt with the
+                // deciding hop's reason; it may be past release.
+                CLOSE if events.is_none() => {
+                    super::closed(data)?;
+                    return Err(protocol("successful CLOSE before HEADERS"));
                 }
                 CLOSE | EVENT => {
                     let tx = events
                         .as_ref()
-                        .ok_or_else(|| invalid("EVENT or CLOSE before HEADERS"))?;
-                    let _ = tx.send(delivery);
+                        .ok_or_else(|| protocol("EVENT before HEADERS"))?;
+                    let _ = tx.send(Ok(delivery));
                     if tag == CLOSE {
+                        *events = None;
                         return Ok(());
                     }
                 }
-                _ => return Err(Error::Disconnected),
+                _ => return Err(protocol("unexpected frame on an upload stream")),
             }
         }
     }

@@ -91,6 +91,7 @@ pub enum WorkerMode {
 struct Launch {
     config: Arc<InnerConfig>,
     process: bool,
+    lost: Arc<tokio::sync::Notify>,
 }
 
 impl Launch {
@@ -110,8 +111,26 @@ impl Launch {
             .args(self.config.worker.allowlist.iter().map(ToString::to_string))
             .stdin(Stdio::from(fd))
             .spawn()?;
+            let lost = self.lost.clone();
             std::thread::spawn(move || {
-                let _ = child.wait();
+                // A drained worker exits 0. Anything else is a lost worker,
+                // and the parent waits for this line before it exits.
+                use std::os::unix::process::ExitStatusExt;
+                match child.wait() {
+                    Ok(status) if status.success() => return,
+                    Ok(status) => match status.signal() {
+                        Some(signal) => {
+                            narrows_log!(Event, "worker lost code=signal signal={signal}")
+                        }
+                        None => narrows_log!(
+                            Event,
+                            "worker lost code=exit status={}",
+                            status.code().unwrap_or(-1)
+                        ),
+                    },
+                    Err(_) => narrows_log!(Event, "worker lost code=unknown"),
+                }
+                lost.notify_one();
             });
         } else {
             tokio::spawn(worker(
@@ -152,6 +171,8 @@ struct Parent {
 pub struct InnerService {
     state: Arc<Mutex<Parent>>,
     switch: Arc<tokio::sync::Notify>,
+    // Signalled after a worker process ended other than by draining.
+    lost: Arc<tokio::sync::Notify>,
     pub(super) counters: Arc<super::status::Counters>,
 }
 
@@ -167,6 +188,7 @@ impl InnerService {
                 draining: false,
             })),
             switch: Default::default(),
+            lost: Default::default(),
             counters: Default::default(),
         }
     }
@@ -233,6 +255,7 @@ impl InnerService {
             let start = Launch {
                 config: self.config(),
                 process,
+                lost: self.lost.clone(),
             };
             let mut socket = start.start().await?;
             let volume = acquire(&mut socket).await?;
@@ -259,10 +282,21 @@ impl InnerService {
             loop {
                 tokio::select! {
                     _=lanes.join_next()=>return Err(invalid("WAN lane task stopped")),
-                    Some(done)=tasks.join_next()=>{if done?? {break;}self.state.lock().unwrap().draining=false;narrows_log!(Event, "drained");}
+                    Some(done)=tasks.join_next()=>{
+                        let done = match done? {
+                            Ok(done) => done,
+                            Err(e) => {
+                                // Name the worker's exit before the parent goes.
+                                if process {
+                                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.lost.notified()).await;
+                                }
+                                return Err(e);
+                            }
+                        };
+                        if done {break;}self.state.lock().unwrap().draining=false;narrows_log!(Event, "drained");}
                     _=self.switch.notified(),if process && waiting.is_none() && pending.is_none() && tasks.len()==1=>{
                         self.state.lock().unwrap().switching=true;
-                        let next=Launch{config:self.config(),process};
+                        let next=Launch{config:self.config(),process,lost:self.lost.clone()};
                         let socket=match next.start().await {
                             Ok(s)=>s,
                             Err(_)=>{self.state.lock().unwrap().switching=false;narrows_log!(Error, "replacement failed to start");continue;}

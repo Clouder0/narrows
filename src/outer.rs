@@ -7,7 +7,7 @@ use crate::{
     ensure, invalid,
     queue::{DownlinkWindow, MAX_IN_FLIGHT, QUANTUM, Queue},
     rate::{Estimate, MIN_RATE},
-    reason::{REFUSAL_NAMES, REFUSALS, Reason},
+    reason::{Counts, Failure, Outcome, Reason, log_failure},
     wire::*,
 };
 use bytes::{Buf, Bytes};
@@ -74,6 +74,7 @@ impl RelayConnection {
 }
 struct Route {
     tenant: i64,
+    attempt: u64,
     lane: usize,
     connection: Arc<RelayConnection>,
     local: u64,
@@ -122,12 +123,10 @@ struct State {
     volume: Option<Volume>,
     advertised: Option<Volume>,
     download: DownlinkWindow,
-    refusals: [u64; REFUSALS.len()],
-    total_refusals: [u64; REFUSALS.len()],
+    failures: Counts,
     last_progress: Option<Instant>,
     idle_since: Option<Instant>,
     pacing: Option<Pacing>,
-    last_report: Option<Instant>,
 }
 
 struct Pacing {
@@ -138,19 +137,9 @@ struct Pacing {
 struct Stall {
     paced: usize,
     pending: [usize; 2],
-    full: [u64; REFUSALS.len()],
 }
 
 // " reason=count" for each nonzero refusal count.
-fn counts(full: &[u64; REFUSALS.len()]) -> String {
-    REFUSAL_NAMES
-        .iter()
-        .zip(full)
-        .filter(|(_, n)| **n != 0)
-        .map(|(name, n)| format!(" {name}={n}"))
-        .collect()
-}
-
 impl State {
     fn usable(&self, lane: usize, now: Instant) -> bool {
         self.lanes[lane].as_ref().is_some_and(|l| l.fresh(now))
@@ -202,7 +191,6 @@ impl State {
         Some(Stall {
             paced: self.paced(cap),
             pending,
-            full: self.total_refusals,
         })
     }
 
@@ -292,14 +280,31 @@ impl State {
                 / 1000) as usize,
         )
     }
-    fn count(&mut self, reason: Reason) {
-        let slot = reason.refusal().expect("a capacity reason");
-        self.refusals[slot] += 1;
-        self.total_refusals[slot] += 1;
+    // Count and log an upload this outer ends without success, its own
+    // reason or the inner's, and tell the relay: REFUSED for full, CLOSE
+    // with the reason otherwise (observability.md D4).
+    fn fail(&mut self, connection: &RelayConnection, local: u64, at: At, reason: Reason) {
+        self.record(at, reason);
+        let tag = if reason.outcome() == Outcome::Full {
+            REFUSED
+        } else {
+            CLOSE
+        };
+        connection.deliver(Frame(tag, local, vec![reason.code()].into()));
     }
-    fn refuse(&mut self, connection: &RelayConnection, local: u64, reason: Reason) {
-        self.count(reason);
-        connection.deliver(Frame(REFUSED, local, vec![reason.code()].into()));
+    fn record(&mut self, at: At, reason: Reason) {
+        self.failures.add(reason);
+        log_failure(&Failure {
+            attempt: crate::reason::AttemptId(at.attempt),
+            stream: at.stream,
+            lane: at.lane,
+            tenant: at.tenant,
+            reason,
+            detail: reason.as_str(),
+        });
+    }
+    fn fail_route(&mut self, route: &Route, id: u64, reason: Reason) {
+        self.fail(&route.connection, route.local, route.at(id), reason);
     }
     fn remove(&mut self, id: u64, disconnected: bool) -> Option<Route> {
         let r = self.routes.remove(&id)?;
@@ -312,6 +317,23 @@ impl Route {
     fn connection_id(&self) -> u64 {
         Arc::as_ptr(&self.connection) as u64
     }
+    fn at(&self, id: u64) -> At {
+        At {
+            attempt: self.attempt,
+            stream: id,
+            lane: Some(self.lane),
+            tenant: self.tenant,
+        }
+    }
+}
+
+// Where a failure line puts an upload: the WAN stream id once assigned.
+#[derive(Clone, Copy)]
+struct At {
+    attempt: u64,
+    stream: u64,
+    lane: Option<usize>,
+    tenant: i64,
 }
 
 pub struct Outer {
@@ -433,8 +455,7 @@ impl Outer {
         narrows_log!(Error[lane; 2], "WAN lane={lane} offline streams={}", ids.len());
         for id in ids {
             let r = state.remove(id, false).unwrap();
-            r.connection
-                .deliver(Frame::control(CLOSE, r.local, &[FAILED]));
+            state.fail_route(&r, id, Reason::OuterLaneLost);
         }
     }
     pub fn sample(&self, active: &Active, sample: crate::rate::Sample) {
@@ -457,7 +478,7 @@ impl Outer {
         // capacity. The lane timer runs independently of scheduler polls.
         for id in state.queue.expired(Instant::now()) {
             if let Some(route) = state.remove(id, true) {
-                state.refuse(&route.connection, route.local, Reason::OuterDeadlineExpired);
+                state.fail_route(&route, id, Reason::OuterDeadlineExpired);
                 self.changed.notify_one();
             }
         }
@@ -465,31 +486,16 @@ impl Outer {
         state.advertise();
         let cap = state.settings.rate_bytes_per_second;
         let stall = state.stall(cap);
-        let full = if state.refusals != [0; REFUSALS.len()]
-            && state
-                .last_report
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-        {
-            state.last_report = Some(Instant::now());
-            Some(std::mem::take(&mut state.refusals))
-        } else {
-            None
-        };
         drop(state);
         if let Some(Stall {
             paced,
             pending: [small, large],
-            full,
         }) = stall
         {
             narrows_log!(
                 Warn,
-                "STALL paced_bytes_per_second={paced} small_bytes={small} large_bytes={large} total_refusals{}",
-                counts(&full)
+                "STALL paced_bytes_per_second={paced} small_bytes={small} large_bytes={large}"
             );
-        }
-        if let Some(full) = full {
-            narrows_log!(Warn, "FULL{}", counts(&full));
         }
     }
     pub fn downloaded(&self, n: usize) {
@@ -544,18 +550,25 @@ impl Outer {
         )?;
         frame.1 = r.local;
         let terminal = matches!(frame.0, BASE | MISS | CLOSE);
-        // The inner names its capacity refusals. Forward them unchanged.
+        // The inner names its failures. Count them here too and forward
+        // the reason unchanged.
         let inner = match (frame.0, frame.2.as_ref()) {
-            (CLOSE, &[code]) if code != OK && code != FAILED => Some(Reason::from_code(code)?),
+            (CLOSE, &[code]) if code != OK && code != CANCELLED => Some(Reason::from_code(code)?),
+            (CLOSE, [_]) => None,
+            (CLOSE, _) => return Err(invalid("invalid CLOSE payload")),
             _ => None,
         };
         if let Some(reason) = inner {
-            ensure(reason.refusal().is_some(), "invalid inner CLOSE reason")?;
-            let connection = r.connection.clone();
-            state.refuse(&connection, frame.1, reason);
-        } else {
-            r.connection.deliver(frame);
+            ensure(
+                reason.hop() == crate::reason::Hop::Inner,
+                "CLOSE with a reason the inner does not decide",
+            )?;
+            let r = state.remove(id, false).unwrap();
+            state.fail_route(&r, id, reason);
+            self.changed.notify_one();
+            return Ok(());
         }
+        r.connection.deliver(frame);
         if terminal {
             state.remove(id, false);
             self.changed.notify_one();

@@ -65,7 +65,26 @@ fn now() -> u64 {
 
 // Never interpolate peer input into errors that may reach stderr.
 fn invalid(context: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, context)
+    io::Error::new(io::ErrorKind::InvalidData, Context(context))
+}
+
+// The literal of a failure site, recoverable as `&'static str` for the
+// failure line's `detail` (docs/design/observability.md D5).
+#[derive(Debug)]
+struct Context(&'static str);
+impl std::fmt::Display for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Context {}
+
+// The context literal of an `invalid` error, or `fallback` for any other
+// I/O error. Never the error's text, which may carry peer input.
+fn context(e: &io::Error, fallback: &'static str) -> &'static str {
+    e.get_ref()
+        .and_then(|e| e.downcast_ref::<Context>())
+        .map_or(fallback, |c| c.0)
 }
 fn ensure(ok: bool, context: &'static str) -> io::Result<()> {
     if ok { Ok(()) } else { Err(invalid(context)) }

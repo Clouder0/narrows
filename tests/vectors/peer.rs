@@ -172,11 +172,11 @@ pub(super) async fn capture() -> Capture {
         let mut body = req.into_body();
         let mut buf = vec![];
         if id == 2 {
-            read(&mut body, &mut buf, 20)
-                .within("read(&mut body, &mut buf, 20)")
+            read(&mut body, &mut buf, 28)
+                .within("read(&mut body, &mut buf, 28)")
                 .await;
-            assert_eq!(buf[..3], [16, 2, 17]);
-            assert_eq!(buf[15..], [192, 212, 1, 0, 0]);
+            assert_eq!(buf[..3], [16, 2, 25]);
+            assert_eq!(buf[23..], [192, 212, 1, 0, 0]);
             send(&[17, 2, 0]); // ADMIT
         }
         buf.extend_from_slice(

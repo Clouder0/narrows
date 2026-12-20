@@ -233,9 +233,9 @@ async fn route(capture: peer::Capture) {
             .iter()
             .any(|f| f.0 == tag && f.1 == id && f.2 == payload)
     };
-    assert!(has(7, 1, &[]) && has(7, 3, &peer::base(&capture.first)));
-    assert!(has(18, 0, &[]) && has(6, 7, &[]) && has(11, 6, &[2]));
     use crate::reason::Reason;
+    assert!(has(7, 1, &[]) && has(7, 3, &peer::base(&capture.first)));
+    assert!(has(18, 0, &[]) && has(6, 7, &[]) && has(11, 6, &[Reason::InnerTarget.code()]));
     for (id, reason) in [
         (8, Reason::InnerRecovering),
         (9, Reason::InnerUploads),

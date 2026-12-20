@@ -236,7 +236,14 @@ async fn wrong_name_or_untrusted_ca_fails_before_http() {
                 .is_err()
         );
         let Frame(tag, id, code) = data.recv().within("data.recv()").await.unwrap();
-        assert_eq!((tag, id, code.as_ref()), (CLOSE, 1, &[FAILED][..]));
+        assert_eq!(
+            (tag, id, code.as_ref()),
+            (
+                CLOSE,
+                1,
+                &[crate::reason::Reason::InnerUpstreamConnect.code()][..]
+            )
+        );
     }
 }
 
@@ -398,11 +405,10 @@ async fn exercise(case: Case, https: bool) {
         ),
     }
     assert_eq!(
-        receiver
-            .inner
-            .store
-            .read_errors
-            .load(std::sync::atomic::Ordering::Relaxed),
+        receiver.inner.store.errors[crate::store::Op::Read as usize]
+            .iter()
+            .map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+            .sum::<u64>(),
         u64::from(case == Case::Corrupt),
         "{case:?}"
     );
@@ -552,7 +558,7 @@ async fn full_copy_queue_waits_for_connect_then_bounds_writer_stalls() {
     let start = tokio::time::Instant::now();
     assert!(matches!(
         pending.within("pending to finish").await,
-        Err(code) if code == crate::reason::Reason::InnerUpstreamStall.code()
+        Err(Some(crate::reason::Reason::InnerUpstreamStall))
     ));
     assert_eq!(start.elapsed(), Duration::from_millis(10));
 }
@@ -579,7 +585,7 @@ async fn writer_stalls_use_the_connected_address_or_tls_and_the_configured_limit
         let start = tokio::time::Instant::now();
         assert!(matches!(
             reserve_upstream(&tx, &cancel, &mut budget).await,
-            Err(code) if code == crate::reason::Reason::InnerUpstreamStall.code()
+            Err(Some(crate::reason::Reason::InnerUpstreamStall))
         ));
         assert_eq!(start.elapsed(), Duration::from_millis(ms));
     }
@@ -661,6 +667,7 @@ async fn json_and_http_errors_are_literal_even_with_template_fields() {
         let open = Open {
             method: http::Method::POST,
             tenant: 1,
+            attempt: 0,
             session: None,
             target: "127.0.0.1:1".parse().unwrap(),
             path: "/".parse().unwrap(),

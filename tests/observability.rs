@@ -289,7 +289,8 @@ async fn live_configuration_and_metrics() {
     assert_eq!(http(addr, "/", Some("abc")).await.0, 200);
     let delivered = relay.get("/metrics").await.1;
     assert!(
-        delivered.contains("narrows_relay_attempts_total{outcome=\"complete\"} 6\n"),
+        delivered
+            .contains("narrows_relay_attempts_total{outcome=\"complete\",reason=\"none\"} 6\n"),
         "{delivered}"
     );
     assert!(

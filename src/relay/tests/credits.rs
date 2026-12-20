@@ -48,6 +48,7 @@ async fn literal_tail(force: bool) {
     let open = Open {
         method: http::Method::POST,
         tenant: 1,
+        attempt: 0,
         session: None,
         target: "127.0.0.1:1".parse().unwrap(),
         path: "/".parse().unwrap(),
@@ -79,6 +80,7 @@ async fn literal_tail(force: bool) {
             data.len(),
             Some(Reporting::Live(uplink)),
             Memory::new(usize::MAX, 1).unwrap(),
+            AttemptId(0),
         ),
         resend: false,
     };
@@ -191,8 +193,12 @@ async fn ready_releases_source_and_only_stored_adds_a_tenant_scoped_hint() {
             vec![crate::reason::Reason::OuterSmallBacklog.code()],
         );
         assert_eq!(
-            task.within("task to finish").await.unwrap().unwrap_err(),
-            Error::Full
+            task.within("task to finish")
+                .await
+                .unwrap()
+                .unwrap_err()
+                .reason(),
+            Some(Reason::OuterSmallBacklog)
         );
     }
 }
@@ -245,8 +251,12 @@ async fn stored_releases_metadata_before_close() {
                     vec![crate::reason::Reason::OuterSmallBacklog.code()],
                 );
                 assert_eq!(
-                    next.within("next to finish").await.unwrap().unwrap_err(),
-                    Error::Full
+                    next.within("next to finish")
+                        .await
+                        .unwrap()
+                        .unwrap_err()
+                        .reason(),
+                    Some(Reason::OuterSmallBacklog)
                 );
             }
             peer.reply(CLOSE, id, vec![OK]);
@@ -310,12 +320,8 @@ async fn stalled_reader_loses_only_its_own_stream_and_sequence_gaps_fail() {
     peer.reply(CLOSE, second, vec![OK]);
     assert!(fast.frame().within("fast.frame()").await.unwrap().is_err());
     assert!(slow.collect().within("slow.collect()").await.is_err());
-    assert!(
-        peer.relay
-            .report()
-            .text
-            .contains("attempts_total{outcome=\"error\"} 2")
-    );
+    assert_eq!(failures(&peer.relay, Reason::RelayResponsesLate), 1);
+    assert_eq!(failures(&peer.relay, Reason::RelayDecode), 1);
 }
 
 #[tokio::test]
@@ -356,7 +362,7 @@ async fn dropping_an_unread_response_releases_both_credits() {
         peer.relay
             .report()
             .text
-            .contains("attempts_total{outcome=\"cancelled\"} 1")
+            .contains("attempts_total{outcome=\"cancelled\",reason=\"none\"} 1\n")
     );
     assert_eq!(local.used(), 0);
     assert_eq!(global.used(), 0);
@@ -377,7 +383,7 @@ async fn no_work_credit_before_scan_or_no_delivery_credit_before_base_is_full() 
         .unwrap();
     let task = peer.attempt(1, Arc::new(()));
     tokio::select! {
-        result=task=>assert_eq!(result.unwrap().unwrap_err(),Error::Full),
+        result=task=>assert_eq!(result.unwrap().unwrap_err().reason(),Some(Reason::RelayWork)),
         _=peer.open.recv()=>panic!("sent OPEN without scan credit"),
     }
     assert_eq!(peer.conn.next.load(Relaxed), 1);
@@ -395,8 +401,12 @@ async fn no_work_credit_before_scan_or_no_delivery_credit_before_base_is_full() 
         .unwrap();
     peer.suggest(id);
     assert_eq!(
-        task.within("task to finish").await.unwrap().unwrap_err(),
-        Error::Full
+        task.within("task to finish")
+            .await
+            .unwrap()
+            .unwrap_err()
+            .reason(),
+        Some(Reason::RelayResponses)
     );
     assert_eq!(
         peer.control
@@ -475,8 +485,12 @@ async fn reply_pressure_cannot_authorize_a_second_upstream_call() {
                     .unwrap();
                 peer.reply(READY, id, Bytes::new());
                 assert_eq!(
-                    task.within("task to finish").await.unwrap().unwrap_err(),
-                    Error::Disconnected
+                    task.within("task to finish")
+                        .await
+                        .unwrap()
+                        .unwrap_err()
+                        .reason(),
+                    Some(Reason::RelayResponsesLate)
                 );
             }
             HEADERS => {
@@ -484,8 +498,12 @@ async fn reply_pressure_cannot_authorize_a_second_upstream_call() {
                 let _held = budget.work.take(limits.work, limits.work).unwrap();
                 peer.headers(id);
                 assert_eq!(
-                    task.within("task to finish").await.unwrap().unwrap_err(),
-                    Error::Disconnected
+                    task.within("task to finish")
+                        .await
+                        .unwrap()
+                        .unwrap_err()
+                        .reason(),
+                    Some(Reason::RelayRestore)
                 );
             }
             _ => {
@@ -496,13 +514,18 @@ async fn reply_pressure_cannot_authorize_a_second_upstream_call() {
                     .take(limits.responses, limits.responses)
                     .unwrap();
                 peer.reply(EVENT, id, vec![0, 0, b'x']);
-                assert!(
-                    reply
-                        .into_body()
-                        .collect()
-                        .within("collect()")
-                        .await
-                        .is_err()
+                let error = reply
+                    .into_body()
+                    .collect()
+                    .within("collect()")
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<Error>())
+                        .map(Error::reason),
+                    Some(Some(Reason::RelayResponsesLate))
                 );
             }
         }

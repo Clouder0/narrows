@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use crate::budget::RelayMemory as Memory;
 pub use crate::budget::{Budget, Charge, Full, Pool};
 mod status;
+pub use status::{Attempts, Snapshot};
 mod traffic;
 pub use crate::dedup::MAX_BODY;
 /// Deadline used by [`Relay::send`], from attempt start to response headers.
@@ -45,22 +46,108 @@ mod connection;
 pub(crate) mod fuzz;
 mod transfer;
 pub use crate::headers::strip_hop_headers;
-/// Reason an attempt ended before response headers arrived.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Error {
-    /// Capacity unavailable locally or on the path through the outer and inner.
-    Full,
-    /// The relay could not deliver a response, including connection and protocol errors.
-    Disconnected,
+pub use crate::reason::{AttemptId, Outcome, Reason};
+
+/// Why an attempt failed, before or after response headers. After HEADERS
+/// the response body yields `io::Error` wrapping this value; downcast
+/// `e.get_ref()` to read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Error {
+    attempt: AttemptId,
+    reason: Option<Reason>,
+    detail: &'static str,
+    stream: u64,
 }
-impl From<Full> for Error {
-    fn from(_: Full) -> Self {
-        Self::Full
+
+impl Error {
+    /// The id that every hop's failure line carries for this attempt.
+    pub fn attempt(&self) -> AttemptId {
+        self.attempt
+    }
+    /// The deciding site's reason. `None` when the caller stopped the
+    /// attempt with [`UplinkCounter::stop`].
+    pub fn reason(&self) -> Option<Reason> {
+        self.reason
+    }
+    /// What the caller may do: retry `Full` later or elsewhere,
+    /// `Disconnect` elsewhere; never retry `Refused`.
+    pub fn outcome(&self) -> Outcome {
+        self.reason.map_or(Outcome::Cancelled, Reason::outcome)
+    }
+    /// The failure site's context literal. Never contains request data.
+    pub fn detail(&self) -> &'static str {
+        self.detail
+    }
+    fn into_io(self) -> io::Error {
+        let kind = match self.outcome() {
+            Outcome::Disconnect => io::ErrorKind::ConnectionAborted,
+            _ => io::ErrorKind::InvalidData,
+        };
+        io::Error::new(kind, self)
     }
 }
-impl From<io::Error> for Error {
-    fn from(_: io::Error) -> Self {
-        Self::Disconnected
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "narrows attempt {} {}/{}: {}",
+            self.attempt,
+            self.outcome().as_str(),
+            self.reason.map_or("none", Reason::as_str),
+            self.detail
+        )
+    }
+}
+impl std::error::Error for Error {}
+
+// A failure inside the relay before it becomes the caller's Error.
+// Every `?` names its reason; there is no conversion from io::Error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cause {
+    reason: Reason,
+    detail: &'static str,
+}
+
+impl Cause {
+    fn new(reason: Reason) -> Self {
+        Self {
+            reason,
+            detail: reason.as_str(),
+        }
+    }
+    // Once END has left, a lost peer or link may have lost a request the
+    // upstream already took: never retry it (observability.md D2).
+    fn after_release(self) -> Self {
+        if self.reason.outcome() == Outcome::Disconnect {
+            Self {
+                reason: Reason::RelayAfterRelease,
+                detail: self.reason.as_str(),
+            }
+        } else {
+            self
+        }
+    }
+}
+
+trait Because<T> {
+    fn because(self, reason: Reason) -> Result<T, Cause>;
+}
+impl<T> Because<T> for io::Result<T> {
+    fn because(self, reason: Reason) -> Result<T, Cause> {
+        self.map_err(|e| Cause {
+            reason,
+            detail: crate::context(&e, reason.as_str()),
+        })
+    }
+}
+// A pool's own reason, or relay_oversize with the pool as detail.
+impl<T> Because<T> for Result<T, Full> {
+    fn because(self, reason: Reason) -> Result<T, Cause> {
+        self.map_err(|f| Cause {
+            reason: reason.or_oversize(&f),
+            detail: reason.as_str(),
+        })
     }
 }
 
@@ -81,8 +168,8 @@ pub struct Attempt {
 }
 
 type Reply = Result<http::Response<Body>, Error>;
-type Inbox = (mpsc::UnboundedReceiver<Delivery>, Charge);
-type Head = Result<(http::Response<Inbox>, Instant), Error>;
+type Inbox = (mpsc::UnboundedReceiver<Result<Delivery, Cause>>, Charge);
+type Head = Result<(http::Response<Inbox>, Instant), Option<Cause>>;
 struct Delivery {
     first: Frame,
     following: crate::deltas::Tail,
@@ -92,7 +179,7 @@ struct Delivery {
 }
 struct Route {
     stream: StreamMeter,
-    tx: mpsc::UnboundedSender<Result<Delivery, Error>>,
+    tx: mpsc::UnboundedSender<Result<Delivery, Cause>>,
     credit: Pool,
 }
 struct Connection {
@@ -103,30 +190,25 @@ struct Connection {
     stop: CancellationToken,
     next: AtomicU64,
 }
-/// Live relay counters. A request can cause several protocol exchanges.
+// Live relay counters. A request can cause several protocol exchanges.
 #[derive(Default)]
-pub struct Stats {
-    /// Outer-wide stall notifications observed by this relay.
+pub(crate) struct Stats {
+    // Outer-wide stall notifications observed by this relay.
     pub outer_stalls: AtomicU64,
-    /// Live hints evicted for space by STORED frames on this relay.
+    // Live hints evicted for space by STORED frames on this relay.
     pub hint_evictions: AtomicU64,
     traffic: Arc<traffic::Counters>,
     snapshots_failed: AtomicU64,
-    verify_failed: AtomicU64,
-    connect_errors: [AtomicU64; 3],
+    connect_errors: [AtomicU64; 4],
     disconnects: AtomicU64,
     unknown: Unknown,
     outcomes: Arc<status::Outcomes>,
-    /// BASE replies that caused replanning.
+    // BASE replies that caused replanning.
     pub bases: AtomicU64,
-    /// MISS replies, including a failed full-body resend.
+    // MISS replies, including a failed full-body resend.
     pub misses: AtomicU64,
-    /// READY replies for uploads using a named base, independent of response completion.
+    // READY replies for uploads using a named base, independent of response completion.
     pub hits: AtomicU64,
-    /// REFUSED frames received from the outer. Local capacity failures are excluded.
-    pub full: AtomicU64,
-    /// Maximum microseconds from starting an upload POST to receiving REFUSED.
-    pub max_full_us: AtomicU64,
 }
 struct Shared {
     hints: Arc<Mutex<Hints>>,
@@ -245,12 +327,9 @@ impl Relay {
                 let mut backoff = Backoff::new();
                 loop {
                     let tls = shared.connector.load_full().unwrap();
-                    let result = shared
+                    let _ = shared
                         .connect(&address, name.clone(), &tls, &mut backoff)
                         .await;
-                    if result.is_err() {
-                        narrows_log!(Warn, "outer connection failed or closed");
-                    }
                     backoff.wait().await;
                 }
             };
@@ -296,8 +375,8 @@ impl Relay {
             .map_err(|_| invalid("relay readiness channel closed"))?;
         Ok(())
     }
-    /// Borrow this relay’s counters, including prior connections.
-    pub fn stats(&self) -> &Stats {
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> &Stats {
         &self.shared.stats
     }
     /// Persist hints when a snapshot path is configured. Failures are logged.
@@ -361,65 +440,85 @@ impl Relay {
         deadline: Instant,
         reporting: Option<Reporting>,
     ) -> Reply {
-        if method == http::Method::CONNECT {
-            return Err(Error::Disconnected);
-        }
         let head = method == http::Method::HEAD;
         let shared = self.shared.clone();
+        let tenant = attempt.tenant;
+        let mut outcome =
+            status::Completion::new(shared.stats.outcomes.clone(), AttemptId::next(), tenant);
         let meter = Meter::new(
             &shared.stats,
             attempt.chunks.iter().map(Bytes::len).sum(),
             reporting,
             self.limits,
+            outcome.attempt,
         );
-        let mut outcome = status::Completion::new(shared.stats.outcomes.clone());
+        if method == http::Method::CONNECT {
+            return outcome.fail(Cause::new(Reason::RelayMethod), 0);
+        }
         let Some(conn) = shared.live.borrow().clone() else {
-            return outcome.fail(Error::Disconnected);
+            return outcome.fail(Cause::new(Reason::RelayNoOuter), 0);
         };
         // An all-zero HELLO withdraws the route. Do not learn hints against
         // an unbound volume while the worker is recovering.
         if !shared.available.load(Relaxed) {
-            return outcome.fail(Error::Disconnected);
+            return outcome.fail(Cause::new(Reason::RelayUnbound), 0);
         }
         let Ok(slot) = shared.slots.clone().try_acquire_owned() else {
-            return outcome.fail(Error::Full);
+            return outcome.fail(Cause::new(Reason::RelaySlots), 0);
         };
         let cancel = CancellationToken::new();
         let guard = cancel.clone().drop_guard();
         let (tx, rx) = oneshot::channel();
+        let stream = meter.clone();
         tokio::spawn(async move {
             let _slot = slot;
             let mut reply = Some(tx);
             let result = tokio::select! {
                 biased;
-                _ = meter.stopped() => Err(Error::Disconnected),
+                _ = meter.stopped() => Err(None),
                 result = transfer::drive(
                     shared, conn, (method, attempt, hold), meter.clone(), cancel, deadline, &mut reply,
-                ) => result,
+                ) => result.map_err(Some),
             };
-            if result == Err(Error::Full) {
+            if let Err(Some(cause)) = result
+                && cause.reason.outcome() == Outcome::Full
+            {
                 meter.full();
             }
             drop(meter);
             if let Some(tx) = reply {
-                let _ = tx.send(Err(result.err().unwrap_or(Error::Disconnected)));
+                let _ = tx.send(Err(result.err().flatten()));
             }
         });
-        match rx.await.unwrap_or(Err(Error::Disconnected)) {
-            Ok((response, ready)) => {
+        match rx.await {
+            Ok(Ok((response, ready))) => {
                 outcome.ready = ready;
                 outcome.head(head, &response);
+                let stream = stream.stream();
                 Ok(response.map(|rx| {
                     restore(
                         rx,
                         guard,
                         outcome,
+                        stream,
                         self.shared.budget.work.clone(),
                         self.limits.work,
                     )
                 }))
             }
-            Err(e) => outcome.fail(e),
+            Ok(Err(Some(cause))) => {
+                outcome.released |= stream.ended();
+                outcome.fail(cause, stream.stream())
+            }
+            Ok(Err(None)) => outcome.cancel(),
+            // The task ends only by sending or by a panic in drive.
+            Err(_) => outcome.fail(
+                Cause {
+                    reason: Reason::RelayInternal,
+                    detail: "relay attempt task failed",
+                },
+                stream.stream(),
+            ),
         }
     }
 }
@@ -434,21 +533,24 @@ struct Restored {
 }
 
 impl Restored {
-    fn reserve(&mut self, decoder: &ir::Decoder, input: usize) -> io::Result<()> {
+    fn reserve(&mut self, decoder: &ir::Decoder, input: usize) -> Result<(), Cause> {
         let needed = self.bytes.len() + decoder.envelope_len() + input;
         if needed <= self.bytes.capacity() {
             return Ok(());
         }
         // One complete record may cross the flush threshold.
         let max = RESPONSE_BATCH + 2 * MAX_RECORD + 32;
-        ensure(needed <= max, "oversized restored record")?;
+        ensure(needed <= max, "oversized restored record").because(Reason::RelayDecode)?;
         let capacity = needed.max(1024).next_power_of_two().min(max);
         let charge = self
             .credit
             .get_or_insert_with(|| self.work.take(self.limit, 0).unwrap());
         charge
             .grow(self.limit, capacity - self.bytes.capacity())
-            .map_err(|_| invalid("relay restore budget exhausted"))?;
+            .map_err(|_| Cause {
+                reason: Reason::RelayRestore,
+                detail: "relay restore budget exhausted",
+            })?;
         self.bytes.reserve_exact(capacity - self.bytes.len());
         Ok(())
     }
@@ -458,10 +560,31 @@ impl Restored {
     }
 }
 
+// A CLOSE payload is one reason code, 0 for success (wire.rs). CANCELLED
+// answers this relay's CANCEL, or tells it that its upload stream ended
+// before the outer had its OPEN; either way the upload stream is gone.
+fn closed(data: &[u8]) -> Result<(), Cause> {
+    match data {
+        [OK] => Ok(()),
+        [CANCELLED] => Err(Cause {
+            reason: Reason::RelayStreamReset,
+            detail: "upload ended as cancelled",
+        }),
+        &[code] => Err(Cause::new(
+            Reason::from_code(code).because(Reason::RelayProtocol)?,
+        )),
+        _ => Err(Cause {
+            reason: Reason::RelayProtocol,
+            detail: "invalid CLOSE payload",
+        }),
+    }
+}
+
 fn restore(
     (mut rx, template): Inbox,
     guard: tokio_util::sync::DropGuard,
     mut outcome: status::Completion,
+    stream: u64,
     work: Pool,
     limit: usize,
 ) -> Body {
@@ -471,33 +594,38 @@ fn restore(
         let mut decoder=ir::Decoder::default();
         let mut buf=Restored{work,limit,bytes:vec![],credit:None};
         loop {
-            let Some(delivery)=rx.recv().await else {
-                outcome.error();
-                if !buf.bytes.is_empty(){yield buf.take();}
-                Err(invalid("missing response CLOSE"))?;
-                break
+            let delivery = match rx.recv().await {
+                Some(Ok(delivery)) => delivery,
+                end => {
+                    let cause = end.and_then(Result::err).unwrap_or(Cause {
+                        reason: Reason::RelayLinkLost,
+                        detail: "missing response CLOSE",
+                    });
+                    if !buf.bytes.is_empty(){yield buf.take();}
+                    Err(outcome.error(cause, stream).into_io())?;
+                    break
+                }
             };
             let Delivery { first, following, arrival, _local, _global } = delivery;
             if first.0==CLOSE {
-                let ok=first.2.as_ref()==[OK];
-                if !ok {outcome.error();}
+                let result=closed(&first.2);
                 if !buf.bytes.is_empty(){
-                    outcome.data(arrival,buf.bytes.len());
+                    if result.is_ok() {outcome.data(arrival,buf.bytes.len());}
                     yield buf.take();
                 }
-                ensure(ok, "unsuccessful response CLOSE")?;
+                result.map_err(|c| outcome.error(c, stream).into_io())?;
                 outcome.finish(arrival);
                 break
             }
-            buf.reserve(&decoder,first.2.len()).inspect_err(|_|outcome.error())?;
-            decoder.decode(&first.2,&mut buf.bytes).inspect_err(|_|outcome.error())?;
+            buf.reserve(&decoder,first.2.len()).map_err(|c| outcome.error(c, stream).into_io())?;
+            decoder.decode(&first.2,&mut buf.bytes).because(Reason::RelayDecode).map_err(|c| outcome.error(c, stream).into_io())?;
             for value in following.iter() {
                 if buf.bytes.len()>=RESPONSE_BATCH {
                     outcome.data(arrival,buf.bytes.len());
                     yield buf.take();
                 }
-                buf.reserve(&decoder,value.len()).inspect_err(|_|outcome.error())?;
-                decoder.delta(value,&mut buf.bytes).inspect_err(|_|outcome.error())?;
+                buf.reserve(&decoder,value.len()).map_err(|c| outcome.error(c, stream).into_io())?;
+                decoder.delta(value,&mut buf.bytes).because(Reason::RelayDecode).map_err(|c| outcome.error(c, stream).into_io())?;
             }
             if buf.bytes.len()>=RESPONSE_BATCH || rx.is_empty(){
                 outcome.data(arrival,buf.bytes.len());

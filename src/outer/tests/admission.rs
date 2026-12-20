@@ -93,11 +93,10 @@ async fn full_is_counted_once_per_cause_including_worker_refusals() {
         .unwrap();
     assert_eq!(refused(&mut control, 99), Reason::OuterDownlink);
     let counted = |state: &State| {
-        REFUSALS
-            .iter()
-            .zip(state.refusals)
+        state
+            .failures
+            .of(&[crate::reason::Hop::Outer, crate::reason::Hop::Inner])
             .filter(|(_, n)| *n != 0)
-            .map(|(r, n)| (*r, n))
             .collect::<Vec<_>>()
     };
     let causes = [
@@ -108,10 +107,18 @@ async fn full_is_counted_once_per_cause_including_worker_refusals() {
         Reason::InnerReaders,
     ];
     let mut expected: Vec<_> = causes.iter().map(|&r| (r, 1)).collect();
-    expected.sort_by_key(|(r, _)| r.refusal());
+    expected.sort_by_key(|(r, _)| *r as u8);
     assert_eq!(counted(&outer.state.lock().unwrap()), expected);
+    // Totals since start: a report does not reset them.
     outer.report();
-    assert_eq!(counted(&outer.state.lock().unwrap()), []);
+    assert_eq!(counted(&outer.state.lock().unwrap()), expected);
+    let text = outer.report_status().text;
+    assert!(
+        text.contains(
+            "narrows_outer_failures_total{outcome=\"full\",reason=\"inner_readers\"} 1\n"
+        ),
+        "{text}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -123,6 +130,7 @@ async fn cancelled_base_query_drops_large_source_without_waiting_for_inner() {
         &0u32.to_le_bytes()[..],
         &50_000_000u32.to_le_bytes(),
         &1i64.to_le_bytes(),
+        &0u64.to_le_bytes(),
     ]
     .concat();
     outer
@@ -304,7 +312,7 @@ async fn cancel_aborts_long_upload_and_finishes_only_a_bounded_tail() {
         assert_eq!(next().unwrap().0, CANCEL);
         assert!(outer.state.lock().unwrap().routes.contains_key(&id));
         outer
-            .receive(&lane, Frame::control(CLOSE, id, &[FAILED]))
+            .receive(&lane, Frame::control(CLOSE, id, &[CANCELLED]))
             .unwrap();
     }
 }
@@ -567,7 +575,7 @@ async fn parser_waits_before_poll_and_open_refusal_keeps_control_alive() {
         .within("outer.upload(&relay, request(1, 2, 100))")
         .await
         .unwrap();
-    assert_eq!(outer.opens.used(), 272);
+    assert_eq!(outer.opens.used(), 280);
     let report = outer.report_status();
     assert_eq!(report.status["budgets"]["parsers"]["used_bytes"], 256 << 10);
     assert_eq!(report.status["budgets"]["wan"]["limit_bytes"], 64 << 20);
@@ -624,6 +632,7 @@ fn open(remaining: u32, count: u32) -> Vec<u8> {
         &remaining.to_le_bytes()[..],
         &count.to_le_bytes(),
         &1i64.to_le_bytes(),
+        &0u64.to_le_bytes(),
     ]
     .concat()
 }
@@ -632,6 +641,7 @@ fn reserve(remaining: usize, cancelled: u8) -> Vec<u8> {
     [
         &remaining.to_le_bytes()[..],
         &1i64.to_le_bytes(),
+        &0u64.to_le_bytes(),
         &120000u32.to_le_bytes(),
         &[cancelled],
     ]
@@ -660,8 +670,9 @@ async fn the_first_upload_frame_is_checked_before_admission() {
         state.tail(state.settings)
     };
     assert!(tail > DIRECT_UPLOAD);
-    // The OPEN frame the outer forwards: tag, one-byte id and length, tenant.
-    let forwarded = 1 + 1 + 1 + 8;
+    // The OPEN frame the outer forwards: tag, one-byte id and length,
+    // tenant and attempt.
+    let forwarded = 1 + 1 + 1 + 8 + 8;
     let prefix = "invalid OPEN or RESERVE prefix";
     let size = "invalid RESERVE size or length";
     let large = "large OPEN without RESERVE";
@@ -669,7 +680,7 @@ async fn the_first_upload_frame_is_checked_before_admission() {
     let cases: Vec<Case> = vec![
         (OPEN, 1, open(100, 2), Ok(())),
         (OPEN, 0, open(100, 2), Err(prefix)),
-        (OPEN, 1, open(100, 2)[..15].to_vec(), Err(prefix)),
+        (OPEN, 1, open(100, 2)[..23].to_vec(), Err(prefix)),
         (BODY, 1, open(100, 2), Err(prefix)),
         (RESERVE, 1, reserve(DIRECT_UPLOAD + 1, 0), Ok(())),
         (RESERVE, 1, reserve(DIRECT_UPLOAD, 0), Err(size)),
@@ -787,7 +798,6 @@ async fn an_upload_post_without_its_first_frame_is_refused_in_its_body() {
     let _lane = ready_lane(&outer).await;
     let (relay, _rx, mut control) = connection(&outer);
     assert_eq!(control.try_recv().unwrap().0, HELLO);
-    let slot = Reason::OuterFirstFrame.refusal().unwrap();
     // The relay sends nothing within CONNECT.
     let start = Instant::now();
     let refused = outer
@@ -806,5 +816,13 @@ async fn an_upload_post_without_its_first_frame_is_refused_in_its_body() {
         .unwrap();
     assert_eq!(refused, Some(Reason::OuterFirstFrame));
     assert!(control.try_recv().is_err(), "nothing on control");
-    assert_eq!(outer.state.lock().unwrap().refusals[slot], 2);
+    assert_eq!(
+        outer
+            .state
+            .lock()
+            .unwrap()
+            .failures
+            .get(Reason::OuterFirstFrame),
+        2
+    );
 }

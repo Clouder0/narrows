@@ -8,7 +8,6 @@ use crate::{
     transport::{Downstream, RESPONSE_BATCH},
     wire::*,
 };
-use std::sync::atomic::Ordering::Relaxed;
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -199,14 +198,15 @@ pub(super) async fn worker(
                 result=updates=>return result,
             }
             let writer = inner.clone();
-            if tokio::task::spawn_blocking(move || writer.store.release())
-                .await?
-                .is_ok()
-            {
-                report().await?;
-                break;
+            match tokio::task::spawn_blocking(move || writer.store.release()).await? {
+                Ok(_) => {
+                    report().await?;
+                    break;
+                }
+                Err(e) => {
+                    inner.store.error(crate::store::Op::Checkpoint, &e);
+                }
             }
-            inner.store.checkpoint_errors.fetch_add(1, Relaxed);
             // Failed to make a durable checkpoint. Keep serving from
             // the same writer and lock. Never undo clock invalidation.
             inner.store.clock()?;
@@ -260,12 +260,14 @@ async fn maintain(inner: &Arc<Inner>, draining: &mut mpsc::Receiver<()>) -> io::
         }
         tokio::task::spawn_blocking(move || {
             state.store.clock()?;
-            if (checkpoint || state.store.full()) && state.store.checkpoint().is_err() {
+            if (checkpoint || state.store.full())
+                && let Err(e) = state.store.checkpoint()
+            {
                 // A failed checkpoint keeps its victims until a durable
                 // successor. Continue forwarding as on other write errors.
                 state.store.clock()?;
-                state.store.checkpoint_errors.fetch_add(1, Relaxed);
-                narrows_log!(Error, "checkpoint failed");
+                let kind = state.store.error(crate::store::Op::Checkpoint, &e);
+                narrows_log!(Error, "checkpoint failed kind={kind}");
             }
             Ok::<_, io::Error>(())
         })

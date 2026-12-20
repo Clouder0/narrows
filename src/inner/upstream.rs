@@ -75,7 +75,7 @@ pub(super) async fn reserve_upstream<'a>(
     tx: &'a mpsc::Sender<Bytes>,
     stop: &CancellationToken,
     budget: &mut WriteBudget,
-) -> Result<Option<mpsc::Permit<'a, Bytes>>, u8> {
+) -> Result<Option<mpsc::Permit<'a, Bytes>>, Option<Reason>> {
     // A single COPY can fill the queue before DNS/TCP/TLS completes.
     // Connect already has a deadline. Start timing stalls once the writer
     // can consume HTTP bytes, using the actual peer for named targets.
@@ -88,7 +88,8 @@ pub(super) async fn reserve_upstream<'a>(
                 result = ready => match result {
                     Ok(limit) => limit,
                     Err(_) if stop.is_cancelled() => return Ok(None),
-                    Err(_) => return Err(FAILED),
+                    // The upstream task ended; it names the reason.
+                    Err(_) => return Err(None),
                 },
             };
             *budget = WriteBudget::Ready(limit);
@@ -101,8 +102,8 @@ pub(super) async fn reserve_upstream<'a>(
         result=timeout(limit,tx.reserve())=>match result{
             Ok(Ok(permit))=>Ok(Some(permit)),
             _ if stop.is_cancelled()=>Ok(None),
-            Ok(Err(_))=>Err(FAILED),
-            Err(_)=>Err(Reason::InnerUpstreamStall.code())
+            Ok(Err(_))=>Err(None),
+            Err(_)=>Err(Some(Reason::InnerUpstreamStall))
         }
     }
 }
@@ -115,7 +116,29 @@ pub(super) async fn send_upstream(
     queued: &WaitingPool,
     upstream: Upstream,
     connected: oneshot::Sender<Duration>,
-) -> io::Result<()> {
+) -> Result<(), Reason> {
+    let (socket, limit) = connect(&open, &upstream)
+        .await
+        .map_err(|_| Reason::InnerUpstreamConnect)?;
+    match socket {
+        Connected::Tls(stream) => {
+            let _ = connected.send(limit);
+            http1(*stream, open, id, rx, output, queued).await
+        }
+        Connected::Tcp(socket) => {
+            let _ = connected.send(limit);
+            http1(socket, open, id, rx, output, queued).await
+        }
+    }
+}
+
+enum Connected {
+    Tcp(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+// DNS, TCP and TLS within one deadline: every failure is inner_upstream_connect.
+async fn connect(open: &Open, upstream: &Upstream) -> io::Result<(Connected, Duration)> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let host = open.target.host();
     let socket = tokio::time::timeout_at(deadline, async {
@@ -139,11 +162,9 @@ pub(super) async fn send_upstream(
             .to_owned();
         let stream =
             tokio::time::timeout_at(deadline, upstream.tls.connect(name, socket)).await??;
-        let _ = connected.send(limit);
-        http1(stream, open, id, rx, output, queued).await
+        Ok((Connected::Tls(Box::new(stream)), limit))
     } else {
-        let _ = connected.send(limit);
-        http1(socket, open, id, rx, output, queued).await
+        Ok((Connected::Tcp(socket), limit))
     }
 }
 
@@ -154,12 +175,12 @@ pub(super) async fn http1(
     mut rx: mpsc::Receiver<Bytes>,
     output: &mpsc::Sender<Frame>,
     queued: &WaitingPool,
-) -> io::Result<()> {
+) -> Result<(), Reason> {
     let (mut client, conn) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(64 * 1024)
         .handshake(TokioIo::new(socket))
         .await
-        .map_err(|_| invalid("upstream HTTP/1 handshake failed"))?;
+        .map_err(|_| Reason::InnerUpstreamConnect)?;
     let body = if open.size == 0 {
         Body::default()
     } else {
@@ -176,14 +197,14 @@ pub(super) async fn http1(
         .method(open.method)
         .uri(open.path.as_str())
         .body(body)
-        .map_err(|_| invalid("invalid upstream request"))?;
+        .map_err(|_| Reason::InnerInternal)?;
     *request.headers_mut() = open.headers;
     request.headers_mut().insert(
         "host",
         open.target
             .authority()
             .parse()
-            .map_err(|_| invalid("invalid upstream Host header"))?,
+            .map_err(|_| Reason::InnerInternal)?,
     );
     if open.size == 0
         && matches!(
@@ -204,10 +225,12 @@ pub(super) async fn http1(
     // Poll the driver and its single consumer together. A completed driver
     // may still have queued response bytes or a body error to deliver.
     let response = async {
+        // Hyper fails the request before a response when the upstream
+        // closes or resets while the body is written.
         let reply = client
             .send_request(request)
             .await
-            .map_err(|_| invalid("upstream HTTP/1 request failed"))?;
+            .map_err(|_| Reason::InnerUpstreamWrite)?;
         forward(reply, id, output, queued).await
     };
     tokio::pin!(response);
@@ -223,12 +246,15 @@ async fn forward(
     id: u64,
     output: &mpsc::Sender<Frame>,
     queued: &WaitingPool,
-) -> io::Result<()> {
+) -> Result<(), Reason> {
+    let internal = |_| Reason::InnerInternal;
     let (mut parts, mut body) = reply.into_parts();
     crate::headers::strip_hop_headers(&mut parts.headers);
     let sse = parts.status.is_success() && is_sse(&parts.headers);
-    let headers = response(parts.status, &parts.headers)?;
-    enqueue(output, queued, HEADERS, id, headers.len(), || headers).await?;
+    let headers = response(parts.status, &parts.headers).map_err(internal)?;
+    enqueue(output, queued, HEADERS, id, headers.len(), || headers)
+        .await
+        .map_err(internal)?;
     let mut encoder = ir::Encoder::default();
     let event = async |record: ir::Record<'_>| {
         enqueue(output, queued, EVENT, id, record.len(), || record.encode()).await
@@ -242,15 +268,18 @@ async fn forward(
                 let mut input = data.as_ref();
                 while !input.is_empty() {
                     if let Some(record) = encoder.next(&mut input, sse) {
-                        event(record).await?;
+                        event(record).await.map_err(internal)?;
                     }
                 }
             }
             end => {
                 if let Some(record) = encoder.tail() {
-                    event(record).await?;
+                    event(record).await.map_err(internal)?;
                 }
-                return ensure(end.is_none(), "upstream response body failed");
+                return match end {
+                    None => Ok(()),
+                    Some(_) => Err(Reason::InnerUpstreamRead),
+                };
             }
         }
     }

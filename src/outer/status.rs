@@ -14,7 +14,11 @@ impl Outer {
         let peers = s.connections.len();
         let active = s.routes.len();
         let pending = s.queue.pending();
-        let full = s.total_refusals;
+        let failures: Vec<_> = s
+            .failures
+            .of(&[crate::reason::Hop::Outer, crate::reason::Hop::Inner])
+            .map(|(r, n)| (r.outcome(), r.as_str(), n))
+            .collect();
         let (up, down, disconnects, stalls) = (s.uplink, s.downlink, s.disconnects, s.stalls);
         let lanes = s.lanes.each_ref().map(|l| {
             l.as_ref().map(|l| {
@@ -76,13 +80,7 @@ impl Outer {
             "small_upload_max_seconds",
             self.timing.max_us.load(Relaxed) as f64 / 1e6,
         );
-        r.series(
-            "refusals_total",
-            "counter",
-            "reason",
-            crate::reason::REFUSAL_NAMES,
-            full,
-        );
+        r.reasons("failures_total", failures);
         r
     }
 }

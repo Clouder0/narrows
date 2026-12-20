@@ -45,11 +45,32 @@ pub(crate) struct Usage {
     pub segments: usize,
 }
 
+/// The store operation that failed, for `store_errors_total{op}`.
+#[derive(Clone, Copy)]
+pub(crate) enum Op {
+    Publish,
+    Read,
+    Checkpoint,
+}
+
+// limit: the store at its configured size; disk_full: the filesystem
+// (ENOSPC, EDQUOT); io: anything else. Dedup stops in the first two
+// while requests still succeed.
+fn kind(e: &io::Error) -> usize {
+    match (e.raw_os_error(), e.kind()) {
+        (Some(28 | 122), _) => 1,
+        (None, io::ErrorKind::StorageFull) => 0,
+        _ => 2,
+    }
+}
+
+pub(crate) const ERROR_KINDS: [&str; 3] = ["limit", "disk_full", "io"];
+pub(crate) const ERROR_OPS: [&str; 3] = ["publish", "read", "checkpoint"];
+
 pub struct Store {
     pub published: AtomicU64,
-    pub publish_errors: AtomicU64,
-    pub read_errors: AtomicU64,
-    pub checkpoint_errors: AtomicU64,
+    // By [`Op`], then by [`ERROR_KINDS`].
+    pub errors: [[AtomicU64; 3]; 3],
     pub volume: Volume,
     log: Mutex<Log>,
     sequence: Mutex<u64>,
@@ -67,6 +88,17 @@ impl Store {
         self.work.take(self.memory.work, bytes).ok()
     }
 
+    // Take all of the work or reply credit, as a busy store would.
+    #[cfg(test)]
+    pub(crate) fn exhaust(&self, replies: bool) -> Charge {
+        let (pool, limit) = if replies {
+            (&self.replies, self.memory.replies)
+        } else {
+            (&self.work, self.memory.work)
+        };
+        pool.take(limit, limit - pool.used()).unwrap()
+    }
+
     pub fn usage(&self) -> Option<Usage> {
         let log = self.log.try_lock().ok()?;
         Some(Usage {
@@ -76,9 +108,15 @@ impl Store {
             segments: log.segments.len(),
         })
     }
-    pub fn read_error(&self) {
-        self.read_errors.fetch_add(1, Relaxed);
-        narrows_log!(Error, "store read failed");
+    // Count one failure and return its kind label for the site's line.
+    pub fn error(&self, op: Op, e: &io::Error) -> &'static str {
+        let kind = kind(e);
+        self.errors[op as usize][kind].fetch_add(1, Relaxed);
+        ERROR_KINDS[kind]
+    }
+    pub fn read_error(&self, e: &io::Error) {
+        let kind = self.error(Op::Read, e);
+        narrows_log!(Error, "store read failed kind={kind}");
     }
 
     #[cfg(test)]
@@ -107,9 +145,7 @@ impl Store {
         Self {
             volume,
             published: Default::default(),
-            publish_errors: Default::default(),
-            read_errors: Default::default(),
-            checkpoint_errors: Default::default(),
+            errors: Default::default(),
             log: Mutex::new(log),
             sequence: Mutex::new(0),
             memory,
@@ -141,7 +177,7 @@ impl Store {
     }
 
     fn access(&self, key: Key) -> io::Result<Option<Version>> {
-        self.load_version(key).inspect_err(|_| self.read_error())
+        self.load_version(key).inspect_err(|e| self.read_error(e))
     }
     fn load_version(&self, key: Key) -> io::Result<Option<Version>> {
         let (file, addr) = {
@@ -337,9 +373,9 @@ impl Write<'_> {
                 store.published.fetch_add(1, Relaxed);
                 name
             }
-            Err(_) => {
-                store.publish_errors.fetch_add(1, Relaxed);
-                narrows_log!(Error, "store publication failed");
+            Err(e) => {
+                let kind = store.error(Op::Publish, &e);
+                narrows_log!(Error, "store publication failed kind={kind}");
                 Bytes::new()
             }
         }

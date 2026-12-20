@@ -164,6 +164,12 @@ pub(super) struct Meter {
     totals: Arc<Counters>,
     reporting: Option<Reporting>,
     attempt: Counters,
+    pub id: crate::reason::AttemptId,
+    // The upload stream currently carrying the attempt, for its failure line.
+    stream: AtomicU64,
+    // The current upload has yielded its END: the upstream may have the
+    // whole request from here on.
+    ended: std::sync::atomic::AtomicBool,
 }
 
 impl Meter {
@@ -172,6 +178,7 @@ impl Meter {
         size: usize,
         reporting: Option<Reporting>,
         limits: super::Memory,
+        id: crate::reason::AttemptId,
     ) -> Arc<Self> {
         Arc::new(Self {
             size,
@@ -180,7 +187,25 @@ impl Meter {
             reporting,
             totals: stats.traffic.clone(),
             attempt: Counters::default(),
+            id,
+            stream: AtomicU64::new(0),
+            ended: Default::default(),
         })
+    }
+
+    // A new upload of the attempt: only BASE or MISS start one, and both
+    // prove the previous upload released nothing.
+    pub fn at(&self, stream: u64) {
+        self.stream.store(stream, Relaxed);
+        self.ended.store(false, Relaxed);
+    }
+
+    pub fn ended(&self) -> bool {
+        self.ended.load(Relaxed)
+    }
+
+    pub fn stream(&self) -> u64 {
+        self.stream.load(Relaxed)
     }
 
     pub fn counter(&self) -> Option<&UplinkCounter> {
@@ -269,6 +294,9 @@ impl StreamMeter {
     }
 
     fn block(&self, b: &Block) {
+        if b.end != 0 {
+            self.meter.ended.store(true, Relaxed);
+        }
         let t = &self.meter.attempt;
         t.raw_lit_bytes.fetch_add(u64::from(b.raw), Relaxed);
         t.copy_bytes.fetch_add(u64::from(b.copy), Relaxed);

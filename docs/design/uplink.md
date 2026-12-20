@@ -34,9 +34,10 @@ instead of waiting for the whole 100 MB.
 **Cost.** Uploads of one tenant now finish in processor-sharing order rather
 than in arrival order. Under load the oldest upload finishes later than with
 FIFO. Fairness between tenants is unchanged: a tenant still gets one quantum
-per round however many uploads it has. Finding a ready upload polls a
-tenant's uploads in order, so a turn costs one poll per waiting upload ahead
-of the first ready one.
+per round however many uploads it has. Only an upload that was woken since
+its last poll (its relay body, a GRANT or ADMIT) is polled; finding the
+ready one checks a flag per waiting upload, so a turn costs one poll per
+ready upload however many wait (T-424, review N4).
 
 `tests/uplink.rs` stalls on 15bb3fa (12 concurrent 1 MiB uploads of one
 tenant at 20 MB/s). It passes there with the old 4 MiB connection window and
@@ -81,9 +82,17 @@ at the outer are bounded by the relay connection's h2 window.
 **What.** Each upload starts with `INITIAL_WINDOW` (256 KiB) of piece cost:
 the worker's memory for a BODY or END piece, the expanded literal plus 128
 bytes (`upload::piece_cost`). The outer sends no BODY or END beyond the
-upload's credit. When the worker accepts the OPEN of an upload larger than
-`DIRECT_UPLOAD`, it widens the window to an eighth of its upload credit
-(4 MiB at the default 532 MiB) with a `GRANT` frame. As the rebuild consumes
+upload's credit. When the worker accepts an OPEN, it reserves the upload's
+whole window from its upload credit, and the upload's pieces take from that
+reservation, never from the shared credit. For an upload larger than
+`DIRECT_UPLOAD` it widens the window to an eighth of its upload credit
+(4 MiB at the default 532 MiB) with a `GRANT` frame if two conditions
+hold: all widened windows stay within half the upload credit, and the
+tenant's own widened windows within an equal share of that half among the
+tenants with large uploads, widened or waiting at the initial window,
+counting itself. Otherwise the upload
+keeps the initial window. Unlike the deadline rule of §2, the half is a hard
+limit, because initial windows need the other half. As the rebuild consumes
 pieces, it returns them in a `GRANT` each time a quarter of the window is
 used. The worker's receive loop no longer waits for any upload: the handoff
 queue per upload is unbounded and the window bounds it. So the 10 ms handoff
@@ -99,9 +108,15 @@ window it consumes, so a blocked upload always gets a grant.
 
 **Cost.** One upload's throughput is at most window / RTT. That is 4 MiB per
 round trip between outer and worker, about 80 MB/s at 50 ms. A large upload
-waits one round trip for the widening grant after its first 256 KiB. Up to
-eight large uploads hold a full window of the default upload credit. Beyond
-that, the worker's upload credit still refuses with `inner_uploads`. There is
+waits one round trip for the widening grant after its first 256 KiB. A
+tenant alone widens four uploads at the default credit. A tenant that
+arrives while they run keeps the initial window until one of them ends, and
+then gets its share. Because a waiting tenant counts in the share, the first
+tenant cannot take a freed window back ahead of it (T-410 review N3). A
+tenant's fifth concurrent large upload, or its third while another tenant
+has a large upload, moves at most 256 KiB per round trip. The other half of the credit
+holds initial windows, and an OPEN that finds no credit for its window is
+refused with `inner_uploads` before its first byte, never in the middle. There is
 one `GRANT` (8 bytes on the WAN) per quarter window consumed, about 100 for a
 100 MB upload. An upload that waits for a grant keeps up to one stream window
 (256 KiB) of unread relay body in the relay connection's 1 MiB h2 window.
@@ -133,15 +148,12 @@ queue, a small request's body waits there for window at the WAN pace: the
 
 ## 5 · Refusals carry their reason
 
-The relay hop's `REFUSED` carries one reason byte, and the inner's WAN
-`CLOSE` carries its capacity reason, which the outer forwards unchanged.
-`FULL` and `RECOVERING` are gone; `FAILED` stays until the next slice splits
-it. An upload POST that the outer refuses before its first frame is
-answered in the POST body with one `REFUSED` frame on stream 0.
-`outer_first_frame` covers both the parser pool and a relay that sends nothing
-for 10 s. The relay reports every full or refused reason as `Error::Full`,
-never as `Disconnected`, until its error carries the reason (observability
-slice S1).
+The relay hop's `REFUSED` carries one full reason byte; every other failure
+travels as `CLOSE [reason]` ([observability.md](observability.md) D4). An
+upload POST that the outer refuses before its first frame is answered in the
+POST body with one `REFUSED` frame on stream 0. `outer_first_frame` covers
+both the parser pool and a relay that sends nothing for 10 s. The relay's
+`Error` carries the reason (T-424).
 
 ## 6 · Compression levels
 

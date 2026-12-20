@@ -47,7 +47,7 @@ impl Outer {
                 let tail = route.tail;
                 if query_size > tail || !state.queue.cancel(tenant_id, id, lane, tail) {
                     state.remove(id, true);
-                    connection.deliver(Frame::control(CLOSE, local, &[FAILED]));
+                    connection.deliver(Frame::control(CLOSE, local, &[CANCELLED]));
                 }
                 self.changed.notify_one();
             }
@@ -75,13 +75,23 @@ impl Outer {
         };
         let Ok((mut stream, first)) = tokio::time::timeout(crate::transport::CONNECT, first).await
         else {
-            self.state.lock().unwrap().count(Reason::OuterFirstFrame);
+            // No frame, so no attempt or tenant to name yet.
+            let at = super::At {
+                attempt: 0,
+                stream: 0,
+                lane: None,
+                tenant: 0,
+            };
+            self.state
+                .lock()
+                .unwrap()
+                .record(at, Reason::OuterFirstFrame);
             return Ok(Some(Reason::OuterFirstFrame));
         };
         let Frame(tag, local, mut data) =
             first.ok_or_else(|| invalid("missing OPEN or RESERVE"))??;
         ensure(
-            local != 0 && data.len() >= 16 && matches!(tag, OPEN | RESERVE),
+            local != 0 && data.len() >= 24 && matches!(tag, OPEN | RESERVE),
             "invalid OPEN or RESERVE prefix",
         )?;
         let remaining = data.get_u32_le() as usize;
@@ -92,15 +102,16 @@ impl Outer {
         };
         let query_size = if remaining == 0 { count } else { 0 };
         let tenant = (&data[..]).get_i64_le();
+        let attempt = (&data[8..]).get_u64_le();
         let now = Instant::now();
         let mut cancelled = false;
         let budget = if tag == RESERVE {
             ensure(
-                data.len() == 13 && remaining > DIRECT_UPLOAD,
+                data.len() == Reserve::LEN - 4 && remaining > DIRECT_UPLOAD,
                 "invalid RESERVE size or length",
             )?;
-            let ms = (&data[8..]).get_u32_le();
-            cancelled = data[12] != 0;
+            let ms = (&data[16..]).get_u32_le();
+            cancelled = data[20] != 0;
             Duration::from_millis(ms as u64).min(crate::MAX_UPLOAD_TIME)
         } else {
             crate::MAX_UPLOAD_TIME
@@ -118,11 +129,17 @@ impl Outer {
             let settings = state.settings;
             let tail = state.tail(settings);
             if cancelled && remaining > tail {
-                connection.deliver(Frame::control(CLOSE, local, &[FAILED]));
+                connection.deliver(Frame::control(CLOSE, local, &[CANCELLED]));
                 return Ok(None);
             }
             state.next += 1;
             let id = state.next;
+            let mut at = super::At {
+                attempt,
+                stream: id,
+                lane: None,
+                tenant,
+            };
             let remaining = if tag == OPEN && remaining > 0 {
                 wan_bytes(remaining, count, local, id)?
             } else {
@@ -147,11 +164,12 @@ impl Outer {
                 lane = 1 - lane;
             }
             if !state.usable(lane, now) {
-                connection.deliver(Frame::control(CLOSE, local, &[FAILED]));
+                state.fail(connection, local, at, Reason::OuterNoLane);
                 return Ok(None);
             }
+            at.lane = Some(lane);
             if let Some(reason) = state.full(tenant, size, settings, now, deadline) {
-                state.refuse(connection, local, reason);
+                state.fail(connection, local, at, reason);
                 return Ok(None);
             }
             // RESERVE occupies a FIFO position before the actual OPEN
@@ -161,9 +179,12 @@ impl Outer {
             } else {
                 open.2.len() + 8
             };
-            let Ok(credit) = self.opens.take(self.memory.opens, space + 256) else {
-                state.refuse(connection, local, Reason::OuterOpens);
-                return Ok(None);
+            let credit = match self.opens.take(self.memory.opens, space + 256) {
+                Ok(credit) => credit,
+                Err(full) => {
+                    state.fail(connection, local, at, Reason::OuterOpens.or_oversize(&full));
+                    return Ok(None);
+                }
             };
             let credit = Arc::new(credit);
             let (removed, wait_removed) = tokio::sync::oneshot::channel::<()>();
@@ -173,6 +194,7 @@ impl Outer {
                 id,
                 Route {
                     tenant,
+                    attempt,
                     lane,
                     connection: connection.clone(),
                     local,
@@ -182,6 +204,7 @@ impl Outer {
                 },
             );
             let mut job = Job {
+                wake: Default::default(),
                 lane,
                 id,
                 tail,
@@ -219,17 +242,17 @@ impl Outer {
         };
         let Ok(Some(Ok(Frame(OPEN, actual, mut data)))) = next else {
             let mut state = self.state.lock().unwrap();
-            if state.remove(id, false).is_some() {
+            if let Some(route) = state.remove(id, false) {
                 if next.is_err() {
-                    state.refuse(connection, local, Reason::OuterDeadlineExpired);
+                    state.fail_route(&route, id, Reason::OuterDeadlineExpired);
                 } else {
-                    connection.deliver(Frame::control(CLOSE, local, &[FAILED]));
+                    connection.deliver(Frame::control(CLOSE, local, &[CANCELLED]));
                 }
             }
             return Ok(None);
         };
         ensure(
-            actual == local && data.len() >= 16,
+            actual == local && data.len() >= 24,
             "invalid reserved OPEN id or length",
         )?;
         let remaining = wan_bytes(
@@ -239,8 +262,8 @@ impl Outer {
             id,
         )?;
         ensure(
-            (&data[..]).get_i64_le() == tenant,
-            "reserved OPEN tenant mismatch",
+            (&data[..]).get_i64_le() == tenant && (&data[8..]).get_u64_le() == attempt,
+            "reserved OPEN tenant or attempt mismatch",
         )?;
         let mut state = self.state.lock().unwrap();
         if state.routes.contains_key(&id) {

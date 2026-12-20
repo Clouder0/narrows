@@ -121,11 +121,10 @@ impl Proxy {
             inbound: self.inbound.clone(),
         })
     }
-    fn window(&self) -> Result<Charge, relay::Error> {
+    fn window(&self) -> Result<Charge, relay::Full> {
         self.inbound
             .windows
             .take(self.relay.inbound_limit(), SOCKET)
-            .map_err(Into::into)
     }
     fn report(&self) -> Report {
         let mut r = self.relay.report();
@@ -229,7 +228,7 @@ impl Proxy {
         );
         let reply = match timeout_at(deadline, send).await {
             Ok(Ok(reply)) => reply,
-            Ok(Err(relay::Error::Full)) => {
+            Ok(Err(e)) if e.outcome() == relay::Outcome::Full => {
                 return log.lock().unwrap().busy("FULL", config.retry_after_seconds);
             }
             _ => return log.lock().unwrap().busy("DOWN", config.retry_after_seconds),

@@ -9,6 +9,7 @@ use crate::{
     transport::Downstream,
     wire::*,
 };
+use bytes::Buf;
 use futures_util::{StreamExt, stream::BoxStream};
 use std::{
     collections::HashMap,
@@ -68,6 +69,8 @@ impl Lane {
 struct Route {
     peer: u64,
     remote: u64,
+    tenant: i64,
+    attempt: u64,
     worker: Up,
     lane: Arc<Lane>,
     ended: bool,
@@ -93,6 +96,21 @@ struct Routes {
     next: u64,
     by_remote: HashMap<(u64, u64), u64>,
     by_local: HashMap<u64, Route>,
+}
+
+// Count and log an upload the inner ends without success, decided by the
+// bridge or by the worker.
+// `who` is the upload's (attempt, tenant) from its OPEN.
+fn failed(counters: &Counters, who: (u64, i64), lane: usize, stream: u64, reason: Reason) {
+    counters.failures.add(reason);
+    crate::reason::log_failure(&crate::reason::Failure {
+        attempt: crate::reason::AttemptId(who.0),
+        stream,
+        lane: Some(lane),
+        tenant: who.1,
+        reason,
+        detail: reason.as_str(),
+    });
 }
 
 impl Routes {
@@ -278,6 +296,7 @@ impl LaneRoutes {
         Ok(())
     }
 
+    // The CLOSE code for an upload the bridge ends here, if any.
     fn route(&self, Frame(tag, remote, bytes): Frame) -> io::Result<Option<u8>> {
         if tag == HELLO {
             return Ok(None);
@@ -288,25 +307,36 @@ impl LaneRoutes {
         )?;
         let key = (self.peer, remote);
         let mut routes = self.bridge.routes.lock().unwrap();
+        let routes = &mut *routes;
+        let lane = self.lane.number;
         let id = if tag == OPEN {
             ensure(
                 !routes.by_remote.contains_key(&key),
                 "duplicate WAN OPEN stream id",
             )?;
+            ensure(bytes.len() >= 16, "truncated WAN OPEN prefix")?;
+            let tenant = (&bytes[..]).get_i64_le();
+            let attempt = (&bytes[8..]).get_u64_le();
+            let refuse = |reason: Reason| {
+                failed(&routes.counters, (attempt, tenant), lane, remote, reason);
+                Ok(Some(reason.code()))
+            };
             if routes.by_local.len() >= MAX_IN_FLIGHT {
-                return Ok(Some(Reason::InnerRoutes.code()));
+                return refuse(Reason::InnerRoutes);
             }
+            let Some(worker) = routes.current.clone() else {
+                return refuse(Reason::InnerRecovering);
+            };
             routes.next += 1;
             let id = routes.next;
-            let Some(worker) = routes.current.clone() else {
-                return Ok(Some(Reason::InnerRecovering.code()));
-            };
             routes.by_remote.insert(key, id);
             routes.by_local.insert(
                 id,
                 Route {
                     peer: self.peer,
                     remote,
+                    tenant,
+                    attempt,
                     worker,
                     lane: self.lane.clone(),
                     ended: false,
@@ -325,22 +355,33 @@ impl LaneRoutes {
         } else {
             bytes.len()
         };
-        let Ok(permit) = self
+        let permit = match self
             .bridge
             .budget
             .take(self.bridge.memory.ipc, FRAME_OVERHEAD + size)
-        else {
-            if tag == CANCEL {
+        {
+            Ok(permit) => permit,
+            Err(_) if tag == CANCEL => {
                 route.abort(id);
                 routes.remove(id);
                 // The worker's terminal reply can no longer reach outer.
-                return Ok(Some(FAILED));
+                return Ok(Some(CANCELLED));
             }
-            if tag != OPEN {
-                route.abort(id);
+            Err(full) => {
+                if tag != OPEN {
+                    route.abort(id);
+                }
+                let reason = Reason::InnerIpc.or_oversize(&full);
+                failed(
+                    &routes.counters,
+                    (route.attempt, route.tenant),
+                    lane,
+                    remote,
+                    reason,
+                );
+                routes.remove(id);
+                return Ok(Some(reason.code()));
             }
-            routes.remove(id);
-            return Ok(Some(Reason::InnerIpc.code()));
         };
         if tag == END {
             route.ended = true;
@@ -386,7 +427,7 @@ async fn pump(
     let incoming = async {
         let mut input = Frames::default();
         let counters = routes.lock().unwrap().counters.clone();
-        let mut previous = [0; 4];
+        let mut previous = [0; 10];
         while let Some(Frame(tag, id, bytes)) = input.read(&mut read).await? {
             if id == 0 {
                 let event = match tag {
@@ -439,6 +480,22 @@ async fn pump(
             }
             counters.record(tag, &bytes);
             let mut routes = routes.lock().unwrap();
+            // The worker names its failures in CLOSE; count them here,
+            // where the route still knows the attempt.
+            if let (CLOSE, &[code]) = (tag, &bytes[..])
+                && code != OK
+                && code != CANCELLED
+            {
+                let reason = Reason::from_code(code)?;
+                ensure(
+                    reason.hop() == crate::reason::Hop::Inner,
+                    "worker CLOSE with a reason it does not decide",
+                )?;
+                let (who, lane, remote) = routes.by_local.get(&id).map_or(((0, 0), 0, id), |r| {
+                    ((r.attempt, r.tenant), r.lane.number, r.remote)
+                });
+                failed(&counters, who, lane, remote, reason);
+            }
             let Some(r) = routes.by_local.get(&id) else {
                 continue;
             };

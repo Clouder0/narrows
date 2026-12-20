@@ -12,7 +12,7 @@ use hyper_util::{
 };
 use narrows::{Tls, relay};
 use std::{
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -103,8 +103,8 @@ async fn relay(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
         ));
         let mut headers = http::HeaderMap::new();
         headers.insert("content-type", "application/json".parse()?);
-        let stats = relay.stats();
-        let before = [&stats.hits, &stats.bases, &stats.misses].map(|c| c.load(Relaxed));
+        let counts = |s: relay::Snapshot| [s.hits, s.bases, s.misses];
+        let before = counts(relay.snapshot());
         let sent = Instant::now();
         last_sent = sent;
         let attempt = relay::Attempt {
@@ -135,10 +135,9 @@ async fn relay(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
                     _ => "error",
                 }
             }
-            Err(relay::Error::Full) => "full",
-            Err(relay::Error::Disconnected) => "disconnected",
+            Err(e) => e.reason().map_or("cancelled", relay::Reason::as_str),
         };
-        let after = [&stats.hits, &stats.bases, &stats.misses].map(|c| c.load(Relaxed));
+        let after = counts(relay.snapshot());
         let [hit, base, miss] = [0, 1, 2].map(|i| after[i] - before[i]);
         hits += hit;
         println!(

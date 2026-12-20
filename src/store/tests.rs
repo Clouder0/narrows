@@ -325,7 +325,26 @@ fn a_failed_flush_stops_the_append_and_the_publication() {
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("append to stop after a failed flush");
     assert!(failed && name.is_empty());
-    assert_eq!(store.publish_errors.load(Relaxed), 1);
+    // A write that failed earlier is an I/O failure, not a full store.
+    assert_eq!(
+        store.errors[Op::Publish as usize]
+            .each_ref()
+            .map(|n| n.load(Relaxed)),
+        [0, 0, 1]
+    );
+}
+
+#[test]
+fn store_errors_separate_the_configured_limit_from_a_full_filesystem() {
+    let limit = io::Error::from(io::ErrorKind::StorageFull);
+    let enospc = io::Error::from_raw_os_error(28);
+    let edquot = io::Error::from_raw_os_error(122);
+    let eio = io::Error::from_raw_os_error(5);
+    assert_eq!(
+        [&limit, &enospc, &edquot, &eio, &crate::invalid("x")].map(super::kind),
+        [0, 1, 1, 2, 2]
+    );
+    assert_eq!(crate::store::ERROR_KINDS, ["limit", "disk_full", "io"]);
 }
 
 #[test]
@@ -439,6 +458,7 @@ fn hundred_mib_literal_and_copy_stay_windowed() {
     let mut o = Open {
         method: http::Method::POST,
         tenant: 9,
+        attempt: 0,
         session: None,
         target: "127.0.0.1:1".parse().unwrap(),
         path: "/".parse().unwrap(),

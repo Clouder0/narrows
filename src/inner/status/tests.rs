@@ -9,16 +9,15 @@ fn replies_count_by_outcome_and_gauges_count_held_permits() {
         (MISS, &[]),
         (CLOSE, &[OK]),
         (CLOSE, &[crate::reason::Reason::InnerReaders.code()]),
-        (CLOSE, &[crate::reason::Reason::InnerIpc.code()]),
-        (CLOSE, &[FAILED]),
+        (CLOSE, &[CANCELLED]),
         (CLOSE, &[OK]),
         (READY, &[]),
     ] {
         counters.record(tag, data);
     }
-    // Any capacity reason counts as full; FAILED does not.
+    // Failures count by reason where the bridge sees them, not here.
     let replies = counters.replies.each_ref().map(|n| n.load(Relaxed));
-    assert_eq!(replies, [1, 1, 2, 2, 1]);
+    assert_eq!(replies, [1, 1, 2]);
 
     let inner = Inner::new(vec![]);
     let _readers = inner.readers.clone().try_acquire_many_owned(3).unwrap();
