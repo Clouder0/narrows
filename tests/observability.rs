@@ -160,7 +160,7 @@ async fn exercise() {
         format!("listen='127.0.0.1:0'\nwan_listen='127.0.0.1:0'\ntunnel=true\n{ADMIN}{TLS}");
     let outer = Node::start(root, "outer", &outer_file);
     let relay_file = format!(
-        "listen='127.0.0.1:0'\nouter='{}'\nallow_anonymous=true\nmemory_bytes=67108864\nmax_body_bytes=1024\n{ADMIN}{TLS}[[routes]]\nprefix='/'\ntarget='http://{a}'\n",
+        "listen='127.0.0.1:0'\nouter='{}'\nallow_anonymous=true\nmemory_bytes=134217728\nmax_body_bytes=1024\n{ADMIN}{TLS}[[routes]]\nprefix='/'\ntarget='http://{a}'\n",
         outer.ports[0]
     );
     let mut relay = Node::start(root, "relay", &relay_file);
@@ -193,10 +193,10 @@ async fn exercise() {
     let updated = relay_file
         .replace(&a.to_string(), &b.to_string())
         .replace("max_body_bytes=1024", "max_body_bytes=4")
-        .replace("67108864", "33554432");
+        .replace("134217728", "67108864");
     let state = relay.reload(&updated, "success").await;
     let digest = state["config_digest"].clone();
-    assert_eq!(state["budgets"]["bodies"]["limit_bytes"], 8388608);
+    assert_eq!(state["budgets"]["bodies"]["limit_bytes"], 16777216);
     assert_eq!(state["budgets"]["bodies"]["used_bytes"], 6);
     assert_eq!(http(addr, "/", Some("xyz")).await, (200, "new".into()));
     assert_eq!(http(addr, "/", Some("12345")).await.0, 413);

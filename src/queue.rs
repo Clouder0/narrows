@@ -218,6 +218,17 @@ pub struct Queue {
     debt: isize,
 }
 impl Queue {
+    pub fn expired(&self, now: Instant) -> Vec<u64> {
+        self.small
+            .tenants
+            .values()
+            .chain(self.large.tenants.values())
+            .flat_map(|tenant| &tenant.jobs)
+            .filter(|job| job.deadline <= now)
+            .map(|job| job.id)
+            .collect()
+    }
+
     pub fn pending(&self) -> [usize; 2] {
         [self.small.pending, self.large.pending]
     }

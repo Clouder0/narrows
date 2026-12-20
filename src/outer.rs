@@ -25,34 +25,37 @@ mod admission;
 mod limits;
 pub(crate) mod server;
 mod status;
+use limits::Memory;
 pub use limits::OuterLimits;
-const RELAY_QUEUE: usize = 64 << 20;
+
 pub struct RelayConnection {
     pub stop: CancellationToken,
     data_tx: mpsc::Sender<Frame>,
     control_tx: mpsc::Sender<Frame>,
     credit: Pool,
+    memory: Memory,
 }
 impl RelayConnection {
     pub fn new(
         data_tx: mpsc::Sender<Frame>,
         control_tx: mpsc::Sender<Frame>,
-        credit: Pool,
+        outer: &Outer,
     ) -> Self {
         Self {
             data_tx,
             control_tx,
-            credit,
+            credit: outer.credit.clone(),
+            memory: outer.memory,
             stop: CancellationToken::new(),
         }
     }
     fn deliver(&self, mut frame: Frame) {
-        let tx = if matches!(frame.0, REFUSED | HELLO | ADMIT) {
-            &self.control_tx
+        let (tx, limit) = if matches!(frame.0, REFUSED | HELLO | ADMIT) {
+            (&self.control_tx, self.memory.queue)
         } else {
-            &self.data_tx
+            (&self.data_tx, self.memory.queue - self.memory.control)
         };
-        if let Ok(permit) = self.credit.take(RELAY_QUEUE, frame.2.len() + 128) {
+        if let Ok(permit) = self.credit.take(limit, frame.2.len() + 128) {
             frame.2 = crate::held_bytes(frame.2, permit);
             if tx.try_send(frame).is_ok() {
                 return;
@@ -299,11 +302,19 @@ pub struct Outer {
     handshake_errors: std::sync::atomic::AtomicU64,
     state: Mutex<State>,
     pub changed: Notify,
-    pub credit: Pool,
+    memory: Memory,
+    credit: Pool,
+    wan: Pool,
+    connections: Pool,
+    opens: Pool,
+    parsers: Arc<tokio::sync::Semaphore>,
+    packed: Arc<tokio::sync::Semaphore>,
 }
 impl Outer {
     pub fn new(settings: OuterLimits) -> Self {
+        let memory = Memory::new(settings.memory_bytes);
         Self {
+            memory,
             unknown: Default::default(),
             handshake_errors: Default::default(),
             timing: Default::default(),
@@ -313,10 +324,16 @@ impl Outer {
             }),
             changed: Notify::new(),
             credit: Pool::default(),
+            wan: Pool::default(),
+            connections: Pool::default(),
+            opens: Pool::default(),
+            parsers: Arc::new(tokio::sync::Semaphore::new(memory.parsers)),
+            packed: Arc::new(tokio::sync::Semaphore::new(memory.packed)),
         }
     }
     pub fn register(&self, s: &Arc<RelayConnection>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
+        ensure(!s.stop.is_cancelled(), "closed relay connection")?;
         // Register between timer ticks using the same availability observation
         // as existing relays, even when a LOAD expires during registration.
         state.advertise();
@@ -426,6 +443,14 @@ impl Outer {
     // second across them, including mid-upload refusals from the worker.
     pub fn report(&self) {
         let mut state = self.state.lock().unwrap();
+        // A peer can stop sending after OPEN, including with zero WAN
+        // capacity. The lane timer runs independently of scheduler polls.
+        for id in state.queue.expired(Instant::now()) {
+            if let Some(route) = state.remove(id, true) {
+                state.refuse(&route.connection, route.local, Refusal::Deadline);
+                self.changed.notify_one();
+            }
+        }
         state.expire_idle();
         state.advertise();
         let cap = state.settings.rate_bytes_per_second;

@@ -43,6 +43,14 @@ impl Charge {
         }
         Ok(())
     }
+    // Release unused headroom after sizing a scan or completing a diff.
+    pub(super) fn shrink(&mut self, keep: usize) {
+        let released = self.bytes.checked_sub(keep).expect("reservation exceeded");
+        self.bytes = keep;
+        if released != 0 {
+            self.pool.0.fetch_sub(released, Relaxed);
+        }
+    }
     /// Current charge in bytes.
     pub fn bytes(&self) -> usize {
         self.bytes
@@ -58,27 +66,43 @@ impl Drop for Charge {
 
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
+    pub link: usize,
+    pub links: usize,
+    pub work: usize,
     pub metadata: usize,
     pub encoded: usize,
     pub responses: usize,
     pub hints: usize,
 }
 impl Limits {
-    pub fn new(memory: usize, relays: usize) -> Self {
-        // 16/128 total. Leave framing room above a 3/4 share of the 1/4 request pool.
+    pub fn new(memory: usize, relays: usize) -> std::io::Result<Self> {
+        // At most a quarter for decoder connections, one eighth
+        // for work and one eighth for upload/response queues and hints.
+        // A decoder must fit the largest valid fragmented BASE and zstd
+        // history even if the configured share would otherwise be smaller.
         let unit = memory / 128;
-        Self {
+        let link = (memory / 4 / relays.max(1)).min(crate::transport::DECODER_BYTES);
+        crate::ensure(
+            relays > 0 && link >= crate::transport::DECODER_BYTES,
+            "relay memory_bytes must allow 64 MiB per outer",
+        )?;
+        Ok(Self {
+            link,
+            links: relays * link,
+            work: (memory / 8).min(128 << 20),
             encoded: (13 * unit).min(256 << 20),
             metadata: unit.min(64 << 20),
             responses: unit.min(64 << 20),
-            hints: unit / relays.max(1),
-        }
+            hints: unit / relays,
+        })
     }
 }
 
 /// One set of credits across all relays. A large upload may use the entire encode pool.
 #[derive(Clone)]
 pub struct Budget {
+    pub(super) links: Pool,
+    pub(super) work: Pool,
     pub(super) metadata: Pool,
     pub(super) encoded: Pool,
     pub(super) responses: Pool,
@@ -87,13 +111,16 @@ pub struct Budget {
 impl Budget {
     /// Split a node budget in bytes across shared credit pools and per-relay hints.
     /// Create one budget per node and pass it to each relay.
-    pub fn for_node(memory: usize, relays: usize) -> Self {
-        Self {
+    /// At least one outer and 64 MiB per outer are required.
+    pub fn for_node(memory: usize, relays: usize) -> std::io::Result<Self> {
+        Ok(Self {
+            links: Pool::default(),
+            work: Pool::default(),
             metadata: Pool::default(),
             encoded: Pool::default(),
             responses: Pool::default(),
-            limits: Limits::new(memory, relays),
-        }
+            limits: Limits::new(memory, relays)?,
+        })
     }
 }
 

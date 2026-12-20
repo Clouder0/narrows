@@ -67,8 +67,7 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, &'static str> {
         let mut config: Self =
             toml::from_str(text).map_err(|_| "invalid relay TOML, see examples/relay.toml")?;
-        if config.memory_bytes < 1 << 20
-            || config.memory_bytes > tokio::sync::Semaphore::MAX_PERMITS
+        if config.memory_bytes > tokio::sync::Semaphore::MAX_PERMITS
             || !(1..=MAX_BODY).contains(&config.max_body_bytes)
         {
             return Err("invalid memory_bytes or max_body_bytes");

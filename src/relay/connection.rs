@@ -39,7 +39,9 @@ impl Connection {
         &self,
         id: u64,
         stream: StreamMeter,
-    ) -> io::Result<impl std::ops::DerefMut<Target = mpsc::UnboundedReceiver<Delivery>> + '_> {
+    ) -> io::Result<
+        impl std::ops::DerefMut<Target = mpsc::UnboundedReceiver<Result<Delivery, super::Error>>> + '_,
+    > {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut routes = self.routes.lock().unwrap();
         ensure(!self.stop.is_cancelled(), "relay connection stopped")?;
@@ -90,8 +92,13 @@ impl Connection {
         let id = frame.1;
         let Some(route) = routes.get(&id) else { return };
         route.stream.meter.download(frame.0, size);
+        // Only these replies prove that the upstream request has not
+        // committed. Losing READY itself must not invite another attempt.
+        let retryable = matches!(frame.0, ADMIT | REFUSED | BASE | MISS);
         let send = || {
-            let n = frame.len() + EVENT_OVERHEAD + following.credit;
+            // The decoded frame and tail move from link scratch into the
+            // same Delivery in both queues. Include the larger channel slot.
+            let n = frame.len() + DELIVERY_OVERHEAD + following.credit;
             let local = route.credit.take(1 << 20, n).ok()?;
             let global = shared
                 .budget
@@ -100,16 +107,19 @@ impl Connection {
                 .ok()?;
             route
                 .tx
-                .send(Delivery {
+                .send(Ok(Delivery {
                     first: frame,
                     following,
                     arrival,
                     _local: local,
                     _global: global,
-                })
+                }))
                 .ok()
         };
         if send().is_none() {
+            if retryable {
+                let _ = route.tx.send(Err(super::Error::Full));
+            }
             self.cancel(id, &route.stream);
             routes.remove(&id);
         }
@@ -123,6 +133,11 @@ impl Shared {
         name: ServerName<'static>,
         tls: &TlsConnector,
     ) -> io::Result<()> {
+        let _link = self
+            .budget
+            .links
+            .take(self.budget.limits.links, self.budget.limits.link)
+            .map_err(|_| invalid("relay connection budget exhausted"))?;
         let mut stage = 0;
         let (conn, mut frames, mut driver) = timeout(Duration::from_secs(10), async {
             let tcp = TcpStream::connect(addr).await?;
@@ -245,6 +260,8 @@ impl Shared {
 }
 
 const EVENT_OVERHEAD: usize = 128;
+const DELIVERY_OVERHEAD: usize = 192;
+const _: () = assert!(size_of::<Result<Delivery, super::Error>>() <= DELIVERY_OVERHEAD);
 
 // Keep already packed same-stream deltas together through both relay queues.
 // Limit each delivery by the original credit for the expanded events.

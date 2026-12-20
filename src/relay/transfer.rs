@@ -1,8 +1,10 @@
 //! Plan and drive one upload, including BASE, MISS and STORED. Connection owns h2 and demultiplexing.
-use super::{Attempt, Charge, Connection, Error, Head, Meter, Shared, StreamMeter};
+use super::{
+    Attempt, Charge, Connection, Delivery, Error, Head, Limits, Meter, Shared, StreamMeter,
+};
 use crate::{
     Body, Volume,
-    dedup::{Base, Name, Parts, Plan, Points, read_parts},
+    dedup::{Base, MAX_PARTS, Name, Part, Parts, Plan, Points, point_count, read_parts},
     ensure, invalid, now,
     queue::UPLOAD_BLOCK,
     stream_body,
@@ -28,7 +30,7 @@ struct Pending {
     // The caller's existing retry charge travels with the slices, even
     // while finishing a cancelled upload or a blocking compression job.
     source: Arc<Vec<Bytes>>,
-    _metadata: Charge,
+    _metadata: Arc<Charge>,
 }
 
 struct Hint {
@@ -56,7 +58,7 @@ impl Pending {
 enum UploadState {
     Resend(Pending),
     StoredEarly(Pending),
-    Released(Hint, Charge),
+    Released(Hint, Arc<Charge>),
     Complete,
 }
 
@@ -101,24 +103,23 @@ impl UploadState {
     }
 }
 
+// Each quoted value contributes glue and at least 64 bytes. Long values
+// and the fixed tail cut less often. Include both the Vec and Arc during
+// conversion, scatter lookahead, prefix checkpoints and hash state.
+fn scan_bytes(size: usize) -> usize {
+    let parts = MAX_PARTS.min(2 + size / 32);
+    (16 << 10) + 4 * parts * size_of::<Part>() + 64 * point_count(size)
+}
+
 fn prepare(
     method: http::Method,
     mut a: Attempt,
     size: usize,
     hold: Arc<dyn Send + Sync>,
     shared: &Shared,
-    limit: usize,
+    limits: Limits,
 ) -> Result<Pending, Error> {
-    let (hash, points, parts) = if size == 0 {
-        a.chunks = vec![Bytes::new()];
-        (
-            *blake3::hash(b"").as_bytes(),
-            Points::default(),
-            Parts::default(),
-        )
-    } else {
-        upload::scan(&a.chunks)?
-    };
+    ensure(size <= crate::dedup::MAX_BODY, "upload exceeds body limit")?;
     a.headers.retain(|name, _| {
         !matches!(
             name.as_str(),
@@ -131,31 +132,50 @@ fn prepare(
                 | "te"
         )
     });
-    let open = Open {
+    let mut open = Open {
         method,
         tenant: a.tenant,
         session: a.session,
         target: a.target,
         path: a.path,
         size,
-        hash,
+        hash: [0; 32],
         headers: a.headers,
         base: Base::None,
-        points,
+        points: Points::default(),
     };
-    let cost = open.encode()?.len() + std::mem::size_of_val(&*parts);
-    let metadata = shared.budget.metadata.take(limit, cost)?;
+    let cost = 1024
+        + open.encoded_len()?
+        + 8 * point_count(size)
+        + 128 * a.chunks.len().max(1)
+        + 192 * open.headers.capacity();
+    let mut metadata = shared.budget.metadata.take(limits.metadata, cost)?;
+    let parts;
+    if size == 0 {
+        a.chunks = vec![Bytes::new()];
+        open.hash = *blake3::hash(b"").as_bytes();
+        parts = Parts::default();
+    } else {
+        (open.hash, open.points, parts) = upload::scan(&a.chunks)?;
+        metadata.grow(limits.metadata, size_of_val(&*parts))?;
+    }
+    let metadata = Arc::new(metadata);
     Ok(Pending {
         open,
         parts,
         source: Arc::new(
             a.chunks
                 .into_iter()
-                .map(|data| crate::held_bytes(data, hold.clone()))
+                .map(|data| crate::held_bytes(data, (hold.clone(), metadata.clone())))
                 .collect(),
         ),
         _metadata: metadata,
     })
+}
+
+enum Input {
+    Initial(http::Method, Attempt, Arc<dyn Send + Sync>, Charge),
+    Replay(Pending, Choice),
 }
 
 enum Choice {
@@ -164,37 +184,46 @@ enum Choice {
     Whole,
 }
 enum Prepared {
-    Small(Upload, Charge),
-    Large(Plan, u32),
+    Small(Upload, Encoding),
+    Large(Plan, u32, Charge),
 }
 
+// HashMap buckets (including slack), seen flags, borrowed/decoded
+// candidate, op vector and its growth. Keep only ops while awaiting ADMIT.
 fn prepare_upload(
     mut pending: Pending,
     choice: Choice,
     id: u64,
     shared: &Shared,
-    limit: usize,
+    limits: Limits,
 ) -> Result<(Pending, Prepared), Error> {
     let open = &mut pending.open;
+    let mut work = shared
+        .budget
+        .work
+        .take(limits.work, 4096 + 32 * pending.parts.len())?;
+    let mut reserve_base = |count| work.grow(limits.work, 160 * count);
     let plan = match choice {
         Choice::Local => {
-            let candidate = shared
-                .hints
-                .lock()
-                .unwrap()
-                .best(open.tenant, &open.points, now());
+            let candidate = {
+                let mut hints = shared.hints.lock().unwrap();
+                let candidate = hints.best(open.tenant, &open.points, now());
+                if let Some((_, parts)) = &candidate {
+                    reserve_base(parts.len())?;
+                }
+                candidate
+            };
             Plan::choose(open.hash, &pending.parts, candidate, false)
         }
         Choice::Suggested(data) => {
             let candidate = if data.is_empty() {
                 None
             } else {
-                Some((
-                    *data
-                        .first_chunk()
-                        .ok_or_else(|| invalid("truncated BASE name"))?,
-                    read_parts(&data[32..])?,
-                ))
+                let name = *data
+                    .first_chunk()
+                    .ok_or_else(|| invalid("truncated BASE name"))?;
+                reserve_base((data.len() - 32) / 12)?;
+                Some((name, read_parts(&data[32..])?))
             };
             Plan::choose(open.hash, &pending.parts, candidate, true)
         }
@@ -203,12 +232,47 @@ fn prepare_upload(
     open.base = plan.base;
     let source = &pending.source;
     let bound = upload::bound(open, source.len(), &plan)?;
+    work.shrink(2048 + plan.ops.capacity() * size_of::<crate::dedup::Op>());
     if plan.base != Base::Ask && bound as usize > DIRECT_UPLOAD {
-        return Ok((pending, Prepared::Large(plan, bound)));
+        return Ok((pending, Prepared::Large(plan, bound, work)));
     }
-    let permit = shared.budget.encoded.take(limit, bound as usize)?;
-    let upload = Upload::encode(id, open, source, plan)?;
+    let permit = encoding_credit(shared, limits, &pending, &plan, bound, work)?;
+    let upload = Upload::encode(id, &pending.open, source, plan)?;
     Ok((pending, Prepared::Small(upload, permit)))
+}
+
+pub(super) struct Encoding {
+    pub(super) wire: Charge,
+    pub(super) work: Charge,
+}
+
+fn encoding_credit(
+    shared: &Shared,
+    limits: Limits,
+    pending: &Pending,
+    plan: &Plan,
+    bound: u32,
+    mut work: Charge,
+) -> Result<Encoding, Error> {
+    let wire = shared
+        .budget
+        .encoded
+        .take(limits.encoded, bound as usize + 64)?;
+    // One borrowed and one scatter-prefix CCtx, compressed literal, OPEN
+    // staging and one growing block. Finished blocks have exact-sized backing.
+    let scratch = if plan.lit >= 256 { 2 << 20 } else { 128 << 10 };
+    work.grow(
+        limits.work,
+        scratch + 4 * pending.open.encoded_len()? + bound as usize / 8,
+    )?;
+    Ok(Encoding { wire, work })
+}
+
+struct Grant {
+    open: Open,
+    source: Arc<Vec<Bytes>>,
+    plan: Plan,
+    permit: Encoding,
 }
 
 // The same h2 stream carries a compact OPEN, waits for ADMIT on the
@@ -217,7 +281,7 @@ fn prepare_upload(
 fn reserve_body(
     meter: StreamMeter,
     reserve: Frame,
-    grant: oneshot::Receiver<(Open, Arc<Vec<Bytes>>, Plan, Charge)>,
+    grant: oneshot::Receiver<Grant>,
     cancel: CancellationToken,
     stop: CancellationToken,
 ) -> Body {
@@ -225,12 +289,14 @@ fn reserve_body(
         let id = reserve.1;
         meter.control(reserve.len(),false);
         yield reserve.bytes();
-        let Ok((open, source, plan, permit)) = grant.await else { return };
+        let Ok(grant) = grant.await else { return };
         let work = stop.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            Upload::encode_until(id, &open, &source, plan, &work)
-        }).await.map_err(|_| invalid("upload encoding task failed"))?;
-        let mut body = upload_body(meter, id, result?, permit, cancel, Some(stop)).into_data_stream();
+        let (upload,permit) = tokio::task::spawn_blocking(move || {
+            let Grant {open,source,plan,permit}=grant;
+            let upload=Upload::encode_until(id, &open, &source, plan, &work)?;
+            Ok::<_,io::Error>((upload,permit))
+        }).await.map_err(|_| invalid("upload encoding task failed"))??;
+        let mut body = upload_body(meter, id, upload, permit, cancel, Some(stop)).into_data_stream();
         while let Some(bytes) = body.next().await {
             yield bytes?;
         }
@@ -241,12 +307,17 @@ pub(super) fn upload_body(
     meter: StreamMeter,
     id: u64,
     upload: Upload,
-    permit: Charge,
+    mut permit: Encoding,
     token: CancellationToken,
     stop: Option<CancellationToken>,
 ) -> Body {
     stream_body(async_stream::try_stream! {
-        let _permit=permit;
+        // Blocks can outlive the producer in h2. Share one reservation
+        // with all slices, releasing the codec before the first yield.
+        permit.work.shrink(1024 + upload.body.capacity()*size_of::<upload::Block>() + upload.body.len()*96
+            + if upload.body.len()==1 {UPLOAD_BLOCK} else {0});
+        permit.wire.shrink(upload.open.len()+upload.body.iter().map(|b|b.bytes.len()).sum::<usize>()+16);
+        let permit=Arc::new(permit);
         let stopped = || stop.as_ref().is_some_and(CancellationToken::is_cancelled);
         if stopped() {return}
         meter.control(upload.open.len(),upload.body.is_empty());
@@ -254,10 +325,10 @@ pub(super) fn upload_body(
             // A typical hit fits in one DATA. Do not make the outer
             // wait for a second TLS record to finish that request.
             meter.block(&upload.body[0]);
-            yield Bytes::from([&upload.open[..], &upload.body[0].bytes[..]].concat());
+            yield crate::held_bytes([&upload.open[..], &upload.body[0].bytes[..]].concat(),permit);
             return;
         }
-        yield upload.open;
+        yield crate::held_bytes(upload.open, permit.clone());
         // Let the h2 writer flush OPEN before polling a large body.
         if upload.body.len()>1 {tokio::task::yield_now().await;}
         // Inline only here: a raw literal's header and borrowed bytes can
@@ -271,7 +342,7 @@ pub(super) fn upload_body(
         for block in upload.body{
             if stopped() {return}
             meter.block(&block);
-            yield block.bytes
+            yield crate::held_bytes(block.bytes,permit.clone())
         }
     })
 }
@@ -285,19 +356,14 @@ pub(super) async fn drive(
     deadline: Instant,
     reply: &mut Option<oneshot::Sender<Head>>,
 ) -> Result<(), Error> {
-    let state = shared.clone();
     let size = meter.size;
     let limits = meter.limits;
-    let mut pending = tokio::task::spawn_blocking(move || {
-        prepare(method, attempt, size, hold, &state, limits.metadata)
-    })
-    .await
-    .map_err(|_| invalid("request preparation task failed"))??;
+    let scan = shared.budget.work.take(limits.work, scan_bytes(size))?;
+    let mut input = Input::Initial(method, attempt, hold, scan);
     let volume = shared.hints.lock().unwrap().volume;
-    let mut choice = Choice::Local;
     loop {
-        let may_ask = matches!(choice, Choice::Local);
-        let whole = matches!(choice, Choice::Whole);
+        let may_ask = matches!(input, Input::Initial(..));
+        let whole = matches!(input, Input::Replay(_, Choice::Whole));
         let stream = StreamMeter {
             meter: meter.clone(),
             resend: whole,
@@ -305,11 +371,18 @@ pub(super) async fn drive(
         let id = conn.next_id();
         let state = shared.clone();
         let (next, prepared) = tokio::task::spawn_blocking(move || {
-            prepare_upload(pending, choice, id, &state, limits.encoded)
+            let (pending, choice) = match input {
+                Input::Initial(method, attempt, hold, _scan) => (
+                    prepare(method, attempt, size, hold, &state, limits)?,
+                    Choice::Local,
+                ),
+                Input::Replay(pending, choice) => (pending, choice),
+            };
+            prepare_upload(pending, choice, id, &state, limits)
         })
         .await
         .map_err(|_| invalid("upload preparation task failed"))??;
-        pending = next;
+        let pending = next;
         let mut hit = matches!(pending.open.base, Base::Named { .. });
         let mut rx = conn.register(id, stream.clone())?;
         let mut grant = None;
@@ -318,7 +391,7 @@ pub(super) async fn drive(
             Prepared::Small(upload, permit) => {
                 upload_body(stream.clone(), id, upload, permit, cancel.clone(), None)
             }
-            Prepared::Large(plan, bound) => {
+            Prepared::Large(plan, bound, work) => {
                 let ms = deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis()
@@ -331,7 +404,7 @@ pub(super) async fn drive(
                 ]
                 .concat();
                 let (tx, rx) = oneshot::channel();
-                grant = Some((tx, plan, bound));
+                grant = Some((tx, plan, bound, work));
                 let stop = CancellationToken::new();
                 encoding = Some(stop.clone().drop_guard());
                 reserve_body(
@@ -367,7 +440,11 @@ pub(super) async fn drive(
                     acked=true;
                     continue
                 }
-                item=rx.recv()=>item.ok_or_else(|| invalid("upload reply channel closed"))?
+                item=rx.recv()=>match item {
+                    Some(Ok(delivery))=>delivery,
+                    Some(Err(Error::Full)) if state.resend().is_some()=>return Err(Error::Full),
+                    _=>return Err(Error::Disconnected),
+                }
             };
             let Frame(tag, _, ref data) = delivery.first;
             let arrival = delivery.arrival;
@@ -376,15 +453,20 @@ pub(super) async fn drive(
                     let pending = state
                         .resend()
                         .ok_or_else(|| invalid("ADMIT after release"))?;
-                    let (tx, plan, bound) = grant
+                    let (tx, plan, bound, work) = grant
                         .take()
                         .ok_or_else(|| invalid("ADMIT without RESERVE"))?;
                     if cancel.is_cancelled() {
                         conn.cancel(id, &stream);
                     }
-                    let permit = shared.budget.encoded.take(limits.encoded, bound as usize)?;
-                    tx.send((pending.open.clone(), pending.source.clone(), plan, permit))
-                        .map_err(|_| invalid("ADMIT channel closed"))?;
+                    let permit = encoding_credit(&shared, limits, pending, &plan, bound, work)?;
+                    tx.send(Grant {
+                        open: pending.open.clone(),
+                        source: pending.source.clone(),
+                        plan,
+                        permit,
+                    })
+                    .map_err(|_| invalid("ADMIT channel closed"))?;
                 }
                 REFUSED => {
                     ensure(
@@ -399,17 +481,23 @@ pub(super) async fn drive(
                     return Err(Error::Full);
                 }
                 MISS | BASE => {
-                    pending = match state {
+                    let pending = match state {
                         UploadState::Resend(p) | UploadState::StoredEarly(p) => p,
                         _ => continue,
                     };
-                    if tag == BASE {
+                    let choice = if tag == BASE {
                         ensure(
                             may_ask && matches!(pending.open.base, Base::Ask | Base::Named { .. }),
                             "unexpected BASE",
                         )?;
                         shared.stats.bases.fetch_add(1, Relaxed);
-                        choice = Choice::Suggested(data.clone());
+                        let Delivery {
+                            first,
+                            _local,
+                            _global,
+                            ..
+                        } = delivery;
+                        Choice::Suggested(crate::held_bytes(first.2, (_local, _global)))
                     } else {
                         shared.stats.misses.fetch_add(1, Relaxed);
                         if whole {
@@ -420,8 +508,9 @@ pub(super) async fn drive(
                             !whole && !cancel.is_cancelled(),
                             "MISS after resend or cancellation",
                         )?;
-                        choice = Choice::Whole;
-                    }
+                        Choice::Whole
+                    };
+                    input = Input::Replay(pending, choice);
                     break;
                 }
                 READY => {
@@ -436,8 +525,16 @@ pub(super) async fn drive(
                     state = state.release();
                     let (status, headers) = read_response(data)?;
                     let (tx, body) = mpsc::unbounded_channel();
+                    let restore = shared
+                        .budget
+                        .work
+                        .take(limits.work, 64 << 10)
+                        .map_err(|_| {
+                            conn.cancel(id, &stream);
+                            Error::Disconnected
+                        })?;
                     events = Some(tx);
-                    let mut response = http::Response::new(body);
+                    let mut response = http::Response::new((body, restore));
                     *response.status_mut() = status;
                     *response.headers_mut() = headers;
                     let _ = reply

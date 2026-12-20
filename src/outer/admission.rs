@@ -55,12 +55,26 @@ impl Outer {
     pub async fn upload(
         &self,
         connection: &Arc<RelayConnection>,
-        mut stream: BoxStream<'static, io::Result<Frame>>,
+        stream: BoxStream<'static, io::Result<Frame>>,
     ) -> io::Result<()> {
-        let Frame(tag, local, mut data) = stream
-            .next()
+        // One incomplete frame plus one h2 DATA, doubling room, one
+        // extracted payload and parser overhead. Control has its own window.
+        let parser = self
+            .parsers
+            .clone()
+            .acquire_many_owned(256 << 10)
             .await
-            .ok_or_else(|| invalid("missing OPEN or RESERVE"))??;
+            .unwrap();
+        let mut stream = stream
+            .map(move |item| {
+                let _held = &parser;
+                item
+            })
+            .boxed();
+        let Frame(tag, local, mut data) =
+            tokio::time::timeout(crate::transport::CONNECT, stream.next())
+                .await?
+                .ok_or_else(|| invalid("missing OPEN or RESERVE"))??;
         ensure(
             local != 0 && data.len() >= 16 && matches!(tag, OPEN | RESERVE),
             "invalid OPEN or RESERVE prefix",
@@ -88,7 +102,7 @@ impl Outer {
         };
         // Allow a second for the grant, WAN round trip and response headers.
         let deadline = now + budget.saturating_sub(Duration::from_secs(1));
-        let id = {
+        let (id, open_credit, wait_removed) = {
             let mut state = self.state.lock().unwrap();
             let sid = Arc::as_ptr(connection) as u64;
             ensure(
@@ -113,7 +127,7 @@ impl Outer {
             } else {
                 remaining
             };
-            let open = Frame(tag, id, data);
+            let mut open = Frame(tag, id, data);
             let size = if tag == RESERVE {
                 remaining
             } else {
@@ -127,6 +141,20 @@ impl Outer {
                 state.refuse(connection, local, reason);
                 return Ok(());
             }
+            // RESERVE occupies a FIFO position before the actual OPEN
+            // length is known. Share its permit with the waiting parser.
+            let space = if tag == RESERVE {
+                MAX_FRAME + 17
+            } else {
+                open.2.len() + 8
+            };
+            let Ok(credit) = self.opens.take(self.memory.opens, space + 256) else {
+                state.refuse(connection, local, Refusal::Uplink);
+                return Ok(());
+            };
+            let credit = Arc::new(credit);
+            let (removed, wait_removed) = tokio::sync::oneshot::channel::<()>();
+            open.2 = crate::held_bytes(open.2, (credit.clone(), removed));
             state.ids.insert((sid, local), id);
             state.routes.insert(
                 id,
@@ -160,18 +188,23 @@ impl Outer {
             }
             // Count the upper bound and occupy the FIFO position atomically
             // before granting permission to compress. No WAN OPEN yet.
+            // Removing this unactivated job wakes the POST even when
+            // a cancelled or detached relay never sends its second frame.
             state.queue.submit(tenant, job);
-            id
+            (id, credit, wait_removed)
         };
         let reservation = scopeguard::guard(id, |id| {
             self.state.lock().unwrap().remove(id, false);
             self.changed.notify_one();
         });
         connection.deliver(Frame::control(ADMIT, local, &[]));
-        let next = tokio::time::timeout_at(deadline, stream.next()).await;
+        let next = tokio::select! {
+            _ = wait_removed => return Ok(()),
+            item = tokio::time::timeout_at(deadline, stream.next()) => item,
+        };
         let Ok(Some(Ok(Frame(OPEN, actual, mut data)))) = next else {
             let mut state = self.state.lock().unwrap();
-            if state.routes.contains_key(&id) {
+            if state.remove(id, false).is_some() {
                 if next.is_err() {
                     state.refuse(connection, local, Refusal::Deadline);
                 } else {
@@ -194,7 +227,7 @@ impl Outer {
             state.last_progress = Some(Instant::now());
             state.queue.activate(
                 tenant,
-                Frame(OPEN, id, data),
+                Frame(OPEN, id, crate::held_bytes(data, open_credit)),
                 remaining,
                 checked(local, stream),
             )?;

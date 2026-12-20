@@ -146,10 +146,15 @@ impl Frame {
 /// Keep only the tail of an incomplete frame. Copy out small payloads so
 /// that a slow consumer cannot pin an entire decompression buffer per event.
 #[derive(Default, Debug)]
-pub struct Frames(BytesMut, Option<Unknown>);
+pub struct Frames(BytesMut, Option<Unknown>, bool);
 impl Frames {
     pub fn observed(unknown: Unknown) -> Self {
-        Self(BytesMut::new(), Some(unknown))
+        Self(BytesMut::new(), Some(unknown), false)
+    }
+    // BASE is the only oversized frame. Reject it from an uplink
+    // as soon as its header arrives, before buffering its payload.
+    pub fn uplink(unknown: Unknown) -> Self {
+        Self(BytesMut::new(), Some(unknown), true)
     }
     pub async fn read(
         &mut self,
@@ -185,7 +190,7 @@ impl Frames {
                 return Ok(None);
             };
             ensure(
-                n <= if tag == BASE {
+                n <= if tag == BASE && !self.2 {
                     (32 + MAX_PARTS * 12) as u64
                 } else {
                     MAX_FRAME as u64
@@ -256,8 +261,31 @@ pub struct Open {
 }
 
 impl Open {
+    // Size OPEN without materializing a trial copy before admission.
+    pub fn encoded_len(&self) -> io::Result<usize> {
+        let field = |len: usize| width(len as u64) + len;
+        let target = self.target.authority().len() + if self.target.https() { 8 } else { 7 };
+        let mut len = 9
+            + 8 * usize::from(self.session.is_some())
+            + field(target)
+            + field(self.method.as_str().len())
+            + field(self.path.as_str().len())
+            + width(self.size as u64)
+            + 33
+            + 33 * usize::from(matches!(self.base, Base::Named { .. }))
+            + width(self.points.len() as u64)
+            + size_of_val(&*self.points);
+        for (name, value) in &self.headers {
+            len += field(name.as_str().len()) + field(value.len());
+        }
+        ensure(len <= MAX_FRAME, "OPEN frame too large")?;
+        Ok(len)
+    }
+
     pub fn encode(&self) -> io::Result<Bytes> {
-        let mut buf = self.tenant.to_be_bytes().to_vec();
+        let len = self.encoded_len()?;
+        let mut buf = Vec::with_capacity(len);
+        buf.extend_from_slice(&self.tenant.to_be_bytes());
         buf.push(self.session.is_some() as u8);
         if let Some(s) = self.session {
             buf.extend_from_slice(&s.to_be_bytes());
@@ -285,7 +313,7 @@ impl Open {
             buf.extend_from_slice(&point.to_le_bytes());
         }
         headers(&self.headers, &mut buf);
-        ensure(buf.len() <= MAX_FRAME, "OPEN frame too large")?;
+        debug_assert_eq!(buf.len(), len);
         Ok(buf.into())
     }
     pub fn decode(mut input: &[u8]) -> io::Result<Self> {

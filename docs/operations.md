@@ -40,7 +40,28 @@ including on existing keep-alive connections. Body, metadata, encoded and
 response credit already in use still counts against a smaller budget.
 `body_idle_timeout_seconds` defaults to 30. Each nonempty chunk resets it.
 Expiry returns 408. A quarter of `memory_bytes` covers incoming bodies and
-another quarter reserves 128 KiB of receive window per accepted socket.
+another quarter reserves 256 KiB per accepted socket including its 128 KiB
+receive window. Upload metadata, encoded blocks, deliveries and hints share
+another eighth. Up to one eighth (capped at 128 MiB) funds scans, diffs,
+encoding scratch, hint snapshots and response restoration. A snapshot
+that cannot reserve space is skipped. The last quarter allows 16 MiB
+per relay hop for h2 and the decoder, including fragmented BASE input.
+The relay needs at least 64 MiB per configured outer. Embedded callers
+handle a budget error from `Budget::for_node` or `Relay::reconfigure`.
+
+The outer sets one transfer budget with `limits.memory_bytes`. It defaults
+to 768 MiB and requires at least 256 MiB. Restart to resize it. The
+following amounts scale in proportion to the budget, except that the WAN
+pool always holds two to four 16 MiB decoder slots. At the default the
+outer reserves up to 448 MiB for relay connections. Default compression
+reserves 7 MiB per socket, including a 1 MiB h2 receive window. Larger
+compression windows reduce the number of connections that fit. Four WAN
+decoder slots including replacements reserve up to 64 MiB. Upload parsers
+share 64 MiB and wait for space before reading. OPEN and RESERVE share
+32 MiB and return FULL on exhaustion. Replies share 64 MiB including
+4 MiB reserved for controls. Packing and compressed output through the
+last h2 slice share another 64 MiB. These are allocation reservations.
+RSS also includes allocator retention, task stacks and other process state.
 
 Routes, retry delay, limits, header selection, anonymous access and logging
 can change live. The outer retains per-upload cancellation policy and adjusts

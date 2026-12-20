@@ -25,6 +25,9 @@ use zstd::stream::raw::{Decoder, Operation};
 pub const PATH: &str = "/narrows/v1";
 pub const RESPONSE_BATCH: usize = if TEST_SMALL_QUEUES { 4096 } else { 64 * 1024 };
 
+// One decoder per live hop. Up to 8 MiB zstd history, h2 window,
+// fragmented BASE, sequence and DELTAS tables and a decoded batch.
+pub(crate) const DECODER_BYTES: usize = 16 << 20;
 pub(crate) const WINDOW: u32 = 2 << 20;
 pub(crate) const CONNECT: Duration = Duration::from_secs(10);
 
@@ -73,6 +76,12 @@ impl Compression {
         )?;
         Ok(Self { level, window_log })
     }
+    pub(crate) fn relay_bytes(self) -> usize {
+        // Level <=5 tables, streaming input history, TLS, h2 receive
+        // window, control parser, sequence tables and retained pack buffers.
+        (6 << 20) + (1 << self.window_log)
+    }
+
     pub(crate) fn encoder(self) -> io::Result<Encoder> {
         let mut z = zstd::stream::write::Encoder::new(Vec::new(), self.level)?;
         z.window_log(self.window_log)?;
@@ -171,7 +180,7 @@ pub(crate) fn parse(
     mut body: impl futures_util::Stream<Item = io::Result<Bytes>> + Unpin + Send + 'static,
 ) -> BoxStream<'static, io::Result<Frame>> {
     async_stream::try_stream! {
-        let mut frames=Frames::observed(unknown);
+        let mut frames=Frames::uplink(unknown);
         while let Some(bytes)=body.next().await{
             frames.push(&bytes?);
             while let Some(frame)=frames.next()?{yield frame}
@@ -289,7 +298,21 @@ impl Downstream {
     }
 }
 
-pub(crate) fn downstream(mut rx: Downstream, config: Compression, volume: Option<Volume>) -> Body {
+pub(crate) fn downstream(rx: Downstream, config: Compression, volume: Option<Volume>) -> Body {
+    send_batches(rx, config, volume, None)
+}
+
+pub(crate) struct RelayOutput {
+    pub connection: Arc<crate::relay::Charge>,
+    pub packed: Arc<tokio::sync::Semaphore>,
+}
+
+pub(crate) fn send_batches(
+    mut rx: Downstream,
+    config: Compression,
+    volume: Option<Volume>,
+    relay: Option<RelayOutput>,
+) -> Body {
     stream_body(async_stream::try_stream! {
         let mut z=config.encoder()?;
         let mut pack=crate::deltas::Pack::default();
@@ -302,9 +325,26 @@ pub(crate) fn downstream(mut rx: Downstream, config: Compression, volume: Option
         while let Some(frame)=rx.next().await {
             buf.clear();
             rx.batch(frame,&mut batch);
+            // Dequeued frames still own their queue permits. Cover
+            // packing, sort scratch and compressed output before copying.
+            let charge = if let Some(link) = &relay {
+                let bytes = batch.iter().map(Frame::len).sum::<usize>();
+                let space = 128*1024 + 8*bytes + batch.len()*size_of::<Frame>();
+                Some(link.packed.clone().acquire_many_owned(space as u32).await.unwrap())
+            } else {None};
             pack.write(&mut batch,&mut buf)?;
             batch.clear();
-            yield z.compress(&buf)?;
+            if let Some(mut permit) = charge {
+                let bytes = z.compress(&buf)?;
+                // A single large BASE must not inflate steady state.
+                if buf.capacity() > RESPONSE_BATCH*2 {buf=Vec::with_capacity(RESPONSE_BATCH*2);}
+                if batch.capacity()>1024 {batch=Vec::new();}
+                let wire=permit.split(bytes.len()*2+64).unwrap();
+                drop(permit);
+                yield crate::held_bytes(bytes, (wire,relay.as_ref().unwrap().connection.clone()));
+            } else {
+                yield z.compress(&buf)?;
+            }
         }
     })
 }

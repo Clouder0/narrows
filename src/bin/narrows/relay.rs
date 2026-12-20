@@ -52,6 +52,7 @@ pub async fn run(path: &str) -> Result<(), crate::Error> {
     Ok(())
 }
 
+const SOCKET: usize = 256 << 10;
 const WINDOW: usize = 128 << 10;
 #[derive(Default)]
 struct Inbound {
@@ -99,7 +100,7 @@ impl Proxy {
             tls,
             config.hints.clone(),
             None,
-            &Budget::for_node(config.memory_bytes, 1),
+            &Budget::for_node(config.memory_bytes, 1)?,
         )?;
         Ok(Self {
             config,
@@ -113,7 +114,7 @@ impl Proxy {
             ("outer", self.config.outer != config.outer),
             ("hints", self.config.hints != config.hints),
         ])?;
-        let relay = self.relay.reconfigure(config.memory_bytes, tls);
+        let relay = self.relay.reconfigure(config.memory_bytes, tls)?;
         Ok(Self {
             config,
             relay,
@@ -123,7 +124,7 @@ impl Proxy {
     fn window(&self) -> Result<Charge, relay::Error> {
         self.inbound
             .windows
-            .take(self.config.memory_bytes / 4, WINDOW)
+            .take(self.config.memory_bytes / 4, SOCKET)
     }
     fn report(&self) -> Report {
         let mut r = self.relay.report();

@@ -212,11 +212,20 @@ fn snapshot_rejects_future_entries_and_expires_at_one_hour() {
     let mut hints = Hints::default();
     hints.stored(1, hash, points.clone(), parts.clone(), None, || 100);
     let cache = Mutex::new(hints);
-    Hints::save_at(&cache, &path, || 3699).unwrap();
+    let pool = crate::relay::Pool::default();
+    let needed = cache.lock().unwrap().charged + (4 << 20);
+    assert!(Hints::snapshot(&cache, &path, || 3699, &pool, needed - 1).is_err());
+    assert!(!path.exists());
+    Hints::snapshot(&cache, &path, || 3699, &pool, needed).unwrap();
+    assert_eq!(pool.used(), 0);
     let read = |time| Hints::read_at(&path, LIMIT, || time).unwrap();
     assert!(read(99).is_empty());
     assert_eq!(read(3699).best(1, &points, 3699), Some((hash, parts)));
     assert!(read(3700).is_empty());
+    let mut bad = fs::read(&path).unwrap();
+    *bad.last_mut().unwrap() ^= 1;
+    fs::write(&path, bad).unwrap();
+    assert!(Hints::read_at(&path, LIMIT, || 3699).is_err());
     Hints::save_at(&cache, &path, || 3700).unwrap();
     assert!(cache.lock().unwrap().is_empty());
     assert!(read(100).is_empty());
@@ -229,4 +238,44 @@ fn live_lookup_refreshes_age_even_on_a_clock_step_back() {
     hints.stored(1, [1; 32], [42].into(), parts, None, || 100);
     assert!(hints.best(1, &[42], 99).is_some());
     assert!(hints.best(1, &[42], 3699).is_none());
+}
+
+#[test]
+fn snapshot_validates_row_limits_before_reading_variable_fields() {
+    use crate::dedup::{MAX_BODY, MAX_PARTS};
+    let dir = crate::test_support::Temp::create();
+    let path = dir.0.join("hints");
+    let mut hints = Hints::default();
+    let parts: Parts = vec![
+        Part {
+            hash: 12,
+            len: 4096
+        };
+        MAX_PARTS
+    ]
+    .into();
+    let points: Points = vec![9; point_count(MAX_BODY)].into();
+    hints.stored(1, [2; 32], points.clone(), parts.clone(), None, || 1);
+    Hints::save_at(&Mutex::new(hints), &path, || 1).unwrap();
+    let mut recovered = Hints::read_at(&path, LIMIT, || 1).unwrap();
+    assert_eq!(recovered.best(1, &points, 1).unwrap().1, parts);
+
+    // Keep a valid checksum and one complete fixed header. Neither
+    // checkpoint count nor part length may drive an unbounded resize.
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.truncate(20 + 52);
+    for (count, len, expected) in [
+        (0, 0, "invalid hint checkpoint count"),
+        (1, 12, "invalid hint parts length"),
+        (1, 12 * MAX_PARTS + 1, "invalid hint parts length"),
+    ] {
+        let mut row = bytes.clone();
+        row[68..72].copy_from_slice(&(count as u32).to_le_bytes());
+        row.resize(row.len() + 8 * count, 0);
+        crate::wire::varint(len as u64, &mut row);
+        row.extend_from_slice(blake3::hash(&row).as_bytes());
+        fs::write(&path, row).unwrap();
+        let error = Hints::read_at(&path, LIMIT, || 1).err().unwrap();
+        assert_eq!(error.to_string(), expected);
+    }
 }

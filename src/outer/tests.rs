@@ -46,7 +46,7 @@ fn connection(
 ) {
     let (tx, rx) = mpsc::channel(10);
     let (priority, control) = mpsc::channel(10);
-    let connection = Arc::new(RelayConnection::new(tx, priority, outer.credit.clone()));
+    let connection = Arc::new(RelayConnection::new(tx, priority, outer));
     outer.register(&connection).unwrap();
     (connection, rx, control)
 }
@@ -314,7 +314,10 @@ async fn one_stall_notification_per_inactive_period_across_both_lane_ticks() {
     tokio::time::advance(Duration::from_millis(1)).await;
     {
         // STALL must bypass exhausted data credit and remain best effort.
-        let _held = outer.credit.take(RELAY_QUEUE, RELAY_QUEUE).unwrap();
+        let _held = outer
+            .credit
+            .take(outer.memory.queue, outer.memory.queue)
+            .unwrap();
         let mut state = outer.state.lock().unwrap();
         let stall = state.stall(RATE).unwrap();
         assert!(!relay.stop.is_cancelled() && !other.stop.is_cancelled());

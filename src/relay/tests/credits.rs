@@ -3,14 +3,19 @@ use super::super::transfer::upload_body;
 use super::*;
 #[test]
 fn relays_share_credits_and_split_hints() {
-    for mib in [512, 1536, 5120] {
+    assert!(Budget::for_node(1 << 30, 0).is_err());
+    assert!(Budget::for_node((128 << 20) - 1, 2).is_err());
+    for mib in [128, 512, 1024, 1536, 5120] {
         let memory = mib << 20;
-        let budget = Budget::for_node(memory, 2);
+        let budget = Budget::for_node(memory, 2).unwrap();
         let limits = budget.limits;
         let a = Shared::new(None, limits.hints, &budget);
         let b = Shared::new(None, limits.hints, &budget);
         let total = limits.metadata + limits.encoded + limits.responses + 2 * limits.hints;
         assert!(total <= memory / 8);
+        assert_eq!(limits.links, 32 << 20);
+        assert_eq!(limits.work, (mib / 8).min(128) << 20);
+        assert!(total + limits.links + limits.work <= memory / 2);
         let upload = (memory / 32 * 3).min(100_000_000) + (1 << 20);
         for (a, b, limit, n) in [
             (&a.budget.encoded, &b.budget.encoded, limits.encoded, upload),
@@ -56,10 +61,19 @@ async fn cancellation_between_literal_header_and_slice_preserves_frame() {
     .unwrap();
     assert_eq!(upload.body[1].bytes, data);
     let token = CancellationToken::new();
-    let permit = Pool::default().take(1, 1).unwrap();
+    let pool = Pool::default();
+    let permit = transfer::Encoding {
+        wire: pool.take(1 << 20, 1 << 16).unwrap(),
+        work: pool.take(1 << 20, 1 << 16).unwrap(),
+    };
     let stats = Stats::default();
     let meter = StreamMeter {
-        meter: Meter::new(&stats, data.len(), None, Limits::new(usize::MAX, 1)),
+        meter: Meter::new(
+            &stats,
+            data.len(),
+            None,
+            Limits::new(usize::MAX, 1).unwrap(),
+        ),
         resend: false,
     };
     let mut body = upload_body(meter, 1, upload, permit, token.clone(), None).into_data_stream();
@@ -70,9 +84,15 @@ async fn cancellation_between_literal_header_and_slice_preserves_frame() {
     assert_eq!(frames.next().unwrap().unwrap().0, OPEN);
     assert!(frames.next().unwrap().is_none());
     token.cancel();
+    let mut tail = None;
     while let Some(chunk) = body.next().await {
-        frames.push(&chunk.unwrap());
+        let bytes = chunk.unwrap();
+        frames.push(&bytes);
+        tail = Some(bytes.slice(..1));
     }
+    assert!((data.len()..(1 << 16)).contains(&pool.used()));
+    drop(tail);
+    assert_eq!(pool.used(), 0);
     let Frame(BODY, 1, payload) = frames.next().unwrap().unwrap() else {
         panic!()
     };
@@ -272,7 +292,7 @@ async fn dropping_an_unread_response_releases_both_credits() {
     .await
     .unwrap()
     .unwrap();
-    let cost = 3 * 128 + 6 + 7 + 4;
+    let cost = 2 * 192 + 128 + 6 + 7 + 4;
     assert_eq!(local.used(), cost);
     assert_eq!(global.used(), cost);
     drop(response);
@@ -284,4 +304,163 @@ async fn dropping_an_unread_response_releases_both_credits() {
     );
     assert_eq!(local.used(), 0);
     assert_eq!(global.used(), 0);
+}
+
+#[tokio::test]
+async fn no_work_credit_before_scan_or_no_delivery_credit_before_base_is_full() {
+    let mut peer = Peer::new().await;
+    let shared = peer.relay.shared.clone();
+    let limits = peer.relay.limits;
+    // The peer's 100,004-byte scatter input allows 3,127 parts,
+    // three prefix points and scan scratch. Short by exactly one byte.
+    assert_eq!(peer.data.len(), 100004);
+    let mut work = shared
+        .budget
+        .work
+        .take(limits.work, limits.work - 216704 + 1)
+        .unwrap();
+    let task = peer.attempt(1, Arc::new(()));
+    tokio::select! {
+        result=task=>assert_eq!(result.unwrap().unwrap_err(),Error::Full),
+        _=peer.open.recv()=>panic!("sent OPEN without scan credit"),
+    }
+    assert_eq!(peer.conn.next.load(Relaxed), 1);
+    work.shrink(limits.work - 216704);
+    let mut task = peer.attempt(1, Arc::new(()));
+    let (id, _, _) = tokio::select! {
+        opened=peer.next()=>opened,
+        result=&mut task=>panic!("exact scan reservation rejected: {result:?}"),
+    };
+    drop(work);
+    let _held = shared
+        .budget
+        .responses
+        .take(limits.responses, limits.responses)
+        .unwrap();
+    peer.suggest(id);
+    assert_eq!(task.await.unwrap().unwrap_err(), Error::Full);
+    assert_eq!(
+        peer.control.recv().await.unwrap().0,
+        Frame::control(CANCEL, id, &[]).bytes()
+    );
+    assert_eq!(shared.budget.work.used(), 0);
+    assert_eq!(shared.budget.metadata.used(), 0);
+}
+
+#[tokio::test]
+async fn restored_backing_outlives_close_and_both_delivery_queues() {
+    let mut peer = Peer::new().await;
+    let task = peer.attempt(1, Arc::new(()));
+    let (id, _, _) = peer.next().await;
+    peer.reply(BASE, id, Bytes::new());
+    let (id, _, _) = peer.next().await;
+    peer.headers(id);
+    peer.reply(EVENT, id, vec![0, 0, b'x']);
+    peer.reply(CLOSE, id, vec![OK]);
+    let mut response = task.await.unwrap().unwrap();
+    let bytes = response
+        .frame()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(&bytes[..], b"x");
+    assert!(response.frame().await.is_none());
+    drop(response);
+    let budget = &peer.relay.shared.budget;
+    assert_eq!(budget.responses.used(), 0);
+    assert_eq!(budget.work.used(), 1024);
+    drop(bytes);
+    assert_eq!(budget.work.used(), 0);
+}
+
+#[tokio::test]
+async fn snapshot_skips_a_busy_pool_and_releases_work_after_write() {
+    let root = crate::test_support::Temp::create();
+    let path = root.0.join("hints");
+    let budget = Budget::for_node(64 << 20, 1).unwrap();
+    let shared = Shared::new(Some(path.clone()), budget.limits.hints, &budget);
+    let all = budget
+        .work
+        .take(budget.limits.work, budget.limits.work)
+        .unwrap();
+    shared.save().await;
+    assert_eq!(shared.stats.snapshots_failed.load(Relaxed), 1);
+    assert!(!path.exists());
+    drop(all);
+    shared.save().await;
+    assert!(Hints::load(&path).unwrap().is_empty());
+    assert_eq!(budget.work.used(), 0);
+}
+
+#[tokio::test]
+async fn reply_pressure_cannot_authorize_a_second_upstream_call() {
+    for stage in [READY, HEADERS, EVENT] {
+        let mut peer = Peer::new().await;
+        peer.data = "released".repeat(32).into();
+        let task = peer.attempt(1, Arc::new(()));
+        let (id, _, _) = peer.next().await;
+        let budget = &peer.relay.shared.budget;
+        let limits = peer.relay.limits;
+        match stage {
+            READY => {
+                let _held = budget
+                    .responses
+                    .take(limits.responses, limits.responses)
+                    .unwrap();
+                peer.reply(READY, id, Bytes::new());
+                assert_eq!(task.await.unwrap().unwrap_err(), Error::Disconnected);
+            }
+            HEADERS => {
+                peer.reply(READY, id, Bytes::new());
+                let _held = budget.work.take(limits.work, limits.work).unwrap();
+                peer.headers(id);
+                assert_eq!(task.await.unwrap().unwrap_err(), Error::Disconnected);
+            }
+            _ => {
+                peer.headers(id);
+                let reply = task.await.unwrap().unwrap();
+                let _held = budget
+                    .responses
+                    .take(limits.responses, limits.responses)
+                    .unwrap();
+                peer.reply(EVENT, id, vec![0, 0, b'x']);
+                assert!(reply.into_body().collect().await.is_err());
+            }
+        }
+        let (cancel, meter) = peer.control.recv().await.unwrap();
+        assert_eq!(cancel, Frame::control(CANCEL, id, &[]).bytes());
+        drop(meter);
+        assert_eq!(peer.relay.stats().traffic().before_full_bytes, 0);
+    }
+}
+
+#[test]
+fn packed_delta_reserves_its_restored_envelope_before_growth() {
+    let prefix = "p".repeat(1500);
+    let input = format!("data: {{\"choices\":[],\"id\":\"{prefix}\",\"content\":\"a\"}}\n\n");
+    let mut records = Vec::new();
+    let mut encoder = ir::Encoder::default();
+    encoder.push(input.as_bytes(), true, &mut records);
+    encoder.flush(&mut records);
+    let mut decoder = ir::Decoder::default();
+    let mut batch = Restored {
+        work: Pool::default(),
+        limit: 4095,
+        bytes: Vec::new(),
+        credit: None,
+    };
+    batch.reserve(&decoder, records[0].len()).unwrap();
+    decoder.decode(&records[0], &mut batch.bytes).unwrap();
+    assert_eq!(batch.bytes, input.as_bytes());
+    assert!(batch.reserve(&decoder, 1).is_err());
+    assert_eq!(batch.bytes.capacity(), 2048);
+    assert_eq!(batch.work.used(), 2048);
+    batch.limit += 1;
+    batch.reserve(&decoder, 1).unwrap();
+    assert_eq!(batch.bytes.capacity(), 4096);
+    decoder.delta(b"a", &mut batch.bytes).unwrap();
+    assert_eq!(batch.take(), input.repeat(2));
+    assert_eq!(batch.work.used(), 0);
 }

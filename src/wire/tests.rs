@@ -68,3 +68,55 @@ fn errors_identify_the_field_without_echoing_input() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(error.to_string(), "invalid header value");
 }
+
+#[test]
+fn oversized_base_is_only_valid_on_the_downlink() {
+    let mut header = vec![BASE, 1];
+    varint((MAX_FRAME + 1) as u64, &mut header);
+    let mut uplink = Frames::uplink(Unknown::default());
+    let mut downlink = Frames::observed(Unknown::default());
+    uplink.push(&header);
+    downlink.push(&header);
+    assert!(uplink.next().is_err());
+    assert!(downlink.next().unwrap().is_none());
+    header[0] = OPEN;
+    let mut downlink = Frames::observed(Unknown::default());
+    downlink.push(&header);
+    assert!(downlink.next().is_err());
+}
+
+#[test]
+fn admission_size_matches_named_open_with_repeated_headers_at_frame_limit() {
+    let size = 128 * crate::dedup::POINT_INTERVAL;
+    let mut open = Open {
+        method: http::Method::POST,
+        tenant: 3,
+        session: Some(4),
+        target: "https://example.org:443".parse().unwrap(),
+        path: "/chat?q=1".parse().unwrap(),
+        size,
+        hash: [1; 32],
+        headers: HeaderMap::new(),
+        base: Base::Named {
+            name: [3; 32],
+            replace: false,
+            selected: true,
+        },
+        points: vec![4; point_count(size)].into(),
+    };
+    open.headers
+        .append("x-a", HeaderValue::from_static("first"));
+    open.headers
+        .append("x-a", HeaderValue::from_bytes(&[b'a'; 128]).unwrap());
+    let len = open.encode().unwrap().len();
+    assert_eq!(open.encoded_len().unwrap(), len);
+    let padding = MAX_FRAME - len - 5; // one-byte key with length, three-byte value length
+    open.headers
+        .insert("p", HeaderValue::from_bytes(&vec![b'x'; padding]).unwrap());
+    assert_eq!(open.encode().unwrap().len(), MAX_FRAME);
+    open.headers.insert(
+        "p",
+        HeaderValue::from_bytes(&vec![b'x'; padding + 1]).unwrap(),
+    );
+    assert!(open.encoded_len().is_err());
+}

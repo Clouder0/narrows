@@ -33,7 +33,24 @@ impl Outer {
         r.status["rate_bytes_per_second"] = json!({"limit":cap,"estimate":rate,"paced":paced});
         r.status["streams"] = json!({"active":active,"limit":MAX_IN_FLIGHT});
         r.status["pending_bytes"] = json!({"small":pending[0],"large":pending[1]});
-        r.budget("relay_queue", self.credit.used(), RELAY_QUEUE);
+        r.budget("relay_queue", self.credit.used(), self.memory.queue);
+        r.budget("wan", self.wan.used(), self.memory.wan);
+        r.budget(
+            "connections",
+            self.connections.used(),
+            self.memory.connections,
+        );
+        r.budget("opens", self.opens.used(), self.memory.opens);
+        r.budget(
+            "parsers",
+            self.memory.parsers - self.parsers.available_permits(),
+            self.memory.parsers,
+        );
+        r.budget(
+            "packed",
+            self.memory.packed - self.packed.available_permits(),
+            self.memory.packed,
+        );
         r.gauge("relays", peers);
         r.gauge("streams", active);
         r.series(

@@ -126,11 +126,7 @@ pub(crate) async fn verify_new_hello(root: std::path::PathBuf, old: Volume) {
     let outer = Arc::new(Outer::new(Default::default()));
     let (data_tx, _data) = mpsc::channel(10);
     let (control_tx, mut control) = mpsc::channel(10);
-    let peer = Arc::new(RelayConnection::new(
-        data_tx,
-        control_tx,
-        outer.credit.clone(),
-    ));
+    let peer = Arc::new(RelayConnection::new(data_tx, control_tx, &outer));
     outer.register(&peer).unwrap();
     control.recv().await.unwrap();
     let wan = tokio::spawn(listen_wan(listener, outer));
@@ -146,4 +142,52 @@ pub(crate) async fn verify_new_hello(root: std::path::PathBuf, old: Volume) {
     );
     wan.abort();
     inner.abort();
+}
+
+#[tokio::test]
+async fn relay_handshake_charges_one_encoder_and_releases_it_on_disconnect() {
+    let tls = crate::test_support::localhost_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = OuterService::new(
+        OuterConfig::new(
+            tls(),
+            None,
+            OuterLimits::default(),
+            Compression::for_relay(),
+        )
+        .unwrap(),
+    );
+    let smaller = OuterLimits {
+        memory_bytes: 384 << 20,
+        ..Default::default()
+    };
+    assert!(
+        service
+            .reload(OuterConfig::new(tls(), None, smaller, Compression::for_relay()).unwrap())
+            .is_err()
+    );
+    let outer = service.0;
+    let accept = tokio::spawn(listen_relays(listener, outer.clone()));
+    let relay =
+        crate::relay::Relay::start(address.to_string(), "localhost".into(), tls(), None, None)
+            .unwrap();
+    timeout(CONNECT, relay.ready()).await.unwrap().unwrap();
+    assert_eq!(outer.connections.used(), outer.memory.connections / 64);
+    assert_eq!(outer.connections.used(), 7 << 20);
+    assert_eq!(Compression::new(5, 23).unwrap().relay_bytes(), 14 << 20);
+    assert_eq!(
+        relay.report().status["budgets"]["links"]["used_bytes"],
+        16 << 20
+    );
+    drop(relay);
+    timeout(CONNECT, async {
+        while outer.connections.used() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(outer.credit.used(), 0);
+    accept.abort();
 }

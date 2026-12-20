@@ -271,6 +271,12 @@ pub struct Decoder {
     part: Option<Part>,
 }
 impl Decoder {
+    // The relay reserves this envelope plus the incoming record before
+    // rendering. A START replaces the envelope and only appends its input.
+    pub(crate) fn envelope_len(&self) -> usize {
+        self.part.as_ref().map_or(0, |part| part.envelope.len())
+    }
+
     // A validated DELTAS run has consecutive sequence numbers.
     pub(crate) fn delta(&mut self, value: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         self.seq += 1;

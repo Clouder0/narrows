@@ -73,7 +73,8 @@ pub struct Attempt {
 }
 
 type Reply = Result<http::Response<Body>, Error>;
-type Head = Result<(http::Response<mpsc::UnboundedReceiver<Delivery>>, Instant), Error>;
+type Inbox = (mpsc::UnboundedReceiver<Delivery>, Charge);
+type Head = Result<(http::Response<Inbox>, Instant), Error>;
 struct Delivery {
     first: Frame,
     following: crate::deltas::Tail,
@@ -83,7 +84,7 @@ struct Delivery {
 }
 struct Route {
     stream: StreamMeter,
-    tx: mpsc::UnboundedSender<Delivery>,
+    tx: mpsc::UnboundedSender<Result<Delivery, Error>>,
     credit: Pool,
 }
 struct Connection {
@@ -123,6 +124,7 @@ struct Shared {
     hints: Arc<Mutex<Hints>>,
     snapshot: Option<PathBuf>,
     saving: Arc<tokio::sync::Mutex<()>>,
+    snapshot_limit: std::sync::atomic::AtomicUsize,
     live: watch::Sender<Option<Arc<Connection>>>,
     slots: Arc<Semaphore>,
     budget: Budget,
@@ -134,12 +136,18 @@ impl Shared {
     fn new(path: Option<PathBuf>, limit: usize, budget: &Budget) -> Self {
         let hints = path
             .as_deref()
-            .and_then(|p| match Hints::read(p, limit) {
-                Ok(hints) => Some(hints),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(_) => {
-                    narrows_log!(Warn, "hint snapshot read failed");
-                    None
+            .and_then(|p| {
+                let _work = budget
+                    .work
+                    .take(budget.limits.work, crate::hints::SNAPSHOT_WORK)
+                    .ok()?;
+                match Hints::read(p, limit) {
+                    Ok(hints) => Some(hints),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(_) => {
+                        narrows_log!(Warn, "hint snapshot read failed");
+                        None
+                    }
                 }
             })
             .unwrap_or_else(|| Hints::new(limit));
@@ -147,6 +155,7 @@ impl Shared {
             hints: Arc::new(Mutex::new(hints)),
             snapshot: path,
             saving: Default::default(),
+            snapshot_limit: budget.limits.work.into(),
             live: watch::channel(None).0,
             slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             budget: budget.clone(),
@@ -161,10 +170,12 @@ impl Shared {
         };
         let lock = self.saving.clone().lock_owned().await;
         let hints = self.hints.clone();
+        let work = self.budget.work.clone();
+        let limit = self.snapshot_limit.load(Relaxed);
         if !matches!(
             tokio::task::spawn_blocking(move || {
                 let _lock = lock;
-                Hints::save(&hints, &path)
+                Hints::snapshot(&hints, &path, crate::now, &work, limit)
             })
             .await,
             Ok(Ok(()))
@@ -197,7 +208,7 @@ impl Relay {
             tls.client()?,
             path,
             limit,
-            &Budget::for_node(usize::MAX, 1),
+            &Budget::for_node(usize::MAX, 1)?,
         )
     }
 
@@ -243,19 +254,20 @@ impl Relay {
     }
     /// Reuse the live transport, counters and outstanding charges. The next handshake
     /// uses the new identity. Only standalone relays own their entire node budget.
-    pub fn reconfigure(&self, memory: usize, tls: TlsConnector) -> Self {
-        let limits = Limits::new(memory, 1);
+    pub fn reconfigure(&self, memory: usize, tls: TlsConnector) -> io::Result<Self> {
+        let limits = Limits::new(memory, 1)?;
         self.shared
             .hints
             .lock()
             .unwrap()
             .resize(limits.hints.min(LIMIT));
+        self.shared.snapshot_limit.store(limits.work, Relaxed);
         self.shared.connector.store(Some(Arc::new(tls)));
-        Self {
+        Ok(Self {
             shared: self.shared.clone(),
             limits,
             _stop: self._stop.clone(),
-        }
+        })
     }
     /// Wait until the relay has a connection to the outer. A WAN lane can still be offline.
     pub async fn ready(&self) -> io::Result<()> {
@@ -364,26 +376,71 @@ impl Relay {
             Ok((response, ready)) => {
                 outcome.ready = ready;
                 outcome.head(head, &response);
-                Ok(response.map(|rx| restore(rx, guard, outcome)))
+                Ok(response.map(|rx| {
+                    restore(
+                        rx,
+                        guard,
+                        outcome,
+                        self.shared.budget.work.clone(),
+                        self.limits.work,
+                    )
+                }))
             }
             Err(e) => outcome.fail(e),
         }
     }
 }
 
+// The batch can cross deliveries, and an HTTP consumer may hold many
+// small slices. Grow only when the next record would exceed capacity.
+struct Restored {
+    work: Pool,
+    limit: usize,
+    bytes: Vec<u8>,
+    credit: Option<Charge>,
+}
+
+impl Restored {
+    fn reserve(&mut self, decoder: &ir::Decoder, input: usize) -> io::Result<()> {
+        let needed = self.bytes.len() + decoder.envelope_len() + input;
+        if needed <= self.bytes.capacity() {
+            return Ok(());
+        }
+        // One complete record may cross the flush threshold.
+        let max = RESPONSE_BATCH + 2 * MAX_RECORD + 32;
+        ensure(needed <= max, "oversized restored record")?;
+        let capacity = needed.max(1024).next_power_of_two().min(max);
+        let charge = self
+            .credit
+            .get_or_insert_with(|| self.work.take(self.limit, 0).unwrap());
+        charge
+            .grow(self.limit, capacity - self.bytes.capacity())
+            .map_err(|_| invalid("relay restore budget exhausted"))?;
+        self.bytes.reserve_exact(capacity - self.bytes.len());
+        Ok(())
+    }
+
+    fn take(&mut self) -> Bytes {
+        crate::held_bytes(std::mem::take(&mut self.bytes), self.credit.take())
+    }
+}
+
 fn restore(
-    mut rx: mpsc::UnboundedReceiver<Delivery>,
+    (mut rx, template): Inbox,
     guard: tokio_util::sync::DropGuard,
     mut outcome: status::Completion,
+    work: Pool,
+    limit: usize,
 ) -> Body {
     stream_body(async_stream::try_stream! {
         let _cancel=guard;
+        let _template=template;
         let mut decoder=ir::Decoder::default();
-        let mut buf=vec![];
+        let mut buf=Restored{work,limit,bytes:vec![],credit:None};
         loop {
             let Some(delivery)=rx.recv().await else {
                 outcome.error();
-                if !buf.is_empty(){yield Bytes::from(buf);}
+                if !buf.bytes.is_empty(){yield buf.take();}
                 Err(invalid("missing response CLOSE"))?;
                 break
             };
@@ -391,25 +448,27 @@ fn restore(
             if first.0==CLOSE {
                 let ok=first.2.as_ref()==[OK];
                 if !ok {outcome.error();}
-                if !buf.is_empty(){
-                    outcome.data(arrival,buf.len());
-                    yield Bytes::from(buf);
+                if !buf.bytes.is_empty(){
+                    outcome.data(arrival,buf.bytes.len());
+                    yield buf.take();
                 }
                 ensure(ok, "unsuccessful response CLOSE")?;
                 outcome.finish(arrival);
                 break
             }
-            decoder.decode(&first.2,&mut buf).inspect_err(|_|outcome.error())?;
+            buf.reserve(&decoder,first.2.len()).inspect_err(|_|outcome.error())?;
+            decoder.decode(&first.2,&mut buf.bytes).inspect_err(|_|outcome.error())?;
             for value in following.iter() {
-                if buf.len()>=RESPONSE_BATCH {
-                    outcome.data(arrival,buf.len());
-                    yield Bytes::from(std::mem::take(&mut buf));
+                if buf.bytes.len()>=RESPONSE_BATCH {
+                    outcome.data(arrival,buf.bytes.len());
+                    yield buf.take();
                 }
-                decoder.delta(value,&mut buf).inspect_err(|_|outcome.error())?;
+                buf.reserve(&decoder,value.len()).inspect_err(|_|outcome.error())?;
+                decoder.delta(value,&mut buf.bytes).inspect_err(|_|outcome.error())?;
             }
-            if buf.len()>=RESPONSE_BATCH || rx.is_empty(){
-                outcome.data(arrival,buf.len());
-                yield Bytes::from(std::mem::take(&mut buf));
+            if buf.bytes.len()>=RESPONSE_BATCH || rx.is_empty(){
+                outcome.data(arrival,buf.bytes.len());
+                yield buf.take();
             }
         }
     })

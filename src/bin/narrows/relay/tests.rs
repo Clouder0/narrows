@@ -6,7 +6,7 @@ use hyper::body::Frame;
 fn proxy() -> Proxy {
     let mut config = Config::parse(include_str!("../../../../examples/relay.toml")).unwrap();
     config.hints = None;
-    config.memory_bytes = 1 << 20;
+    config.memory_bytes = 64 << 20;
     let tls = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let connector = narrows::Tls {
         roots: rustls::RootCertStore::empty(),
@@ -21,11 +21,11 @@ fn proxy() -> Proxy {
 #[tokio::test(start_paused = true)]
 async fn idle_between_data_chunks_and_window_credit() {
     let proxy = proxy();
-    let slots = [proxy.window().unwrap(), proxy.window().unwrap()];
+    let slots = (0..64).map(|_| proxy.window().unwrap()).collect::<Vec<_>>();
     assert!(proxy.window().is_err());
     assert_eq!(
         proxy.report().status["budgets"]["h2_windows"]["used_bytes"],
-        2 * WINDOW
+        64 * SOCKET
     );
     drop(slots);
     assert_eq!(proxy.inbound.windows.used(), 0);

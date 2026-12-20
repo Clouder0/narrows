@@ -147,7 +147,7 @@ async fn route(capture: peer::Capture) {
     ];
     let (tx, data) = mpsc::channel(64);
     let (priority, control) = mpsc::channel(8);
-    let connection = Arc::new(RelayConnection::new(tx, priority, outer.credit.clone()));
+    let connection = Arc::new(RelayConnection::new(tx, priority, &outer));
     // A ready worker has reported its LOAD before the relay connects.
     for lane in &lanes {
         outer

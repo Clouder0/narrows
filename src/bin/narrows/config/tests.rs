@@ -20,6 +20,7 @@ fn examples_and_limits() {
         .replace("outer.pem", cert.to_str().unwrap())
         .replace("outer.key", key.to_str().unwrap());
     outer::parse(&example).unwrap();
+    assert!(outer::parse(&example.replace("805306368", "268435455")).is_err());
     assert!(outer::parse(&example.replace("3750000", "0")).is_err());
     assert!(outer::parse(&example.replace("cancel_ms", "cancel_seconds")).is_err());
 

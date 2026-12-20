@@ -29,13 +29,15 @@ the unsampled tail. Scrapes read independent counters without stopping forwardin
 | `narrows_relay_encoded_used_bytes` | gauge | — | Current charge for encoded uploads. |
 | `narrows_relay_end_seconds` | histogram | le on buckets | Attempt start to successful HTTP body completion. |
 | `narrows_relay_first_byte_seconds` | histogram | le on buckets | Attempt start to first decoded response data, excluding empty bodies. |
-| `narrows_relay_h2_windows_limit_bytes` | gauge | — | Credit ceiling for reserved h2c receive windows on accepted sockets. |
-| `narrows_relay_h2_windows_used_bytes` | gauge | — | Current charge for reserved h2c receive windows on accepted sockets. |
+| `narrows_relay_h2_windows_limit_bytes` | gauge | — | Credit ceiling for sockets including h2c receive windows on accepted sockets. |
+| `narrows_relay_h2_windows_used_bytes` | gauge | — | Current charge for sockets including h2c receive windows on accepted sockets. |
 | `narrows_relay_hint_evictions_total` | counter | — | Active hints displaced by STORED due to capacity. |
 | `narrows_relay_hints` | gauge | — | Live entries in the hint cache. |
 | `narrows_relay_hints_limit_bytes` | gauge | — | Credit ceiling for hint cache. |
 | `narrows_relay_hints_used_bytes` | gauge | — | Current charge for hint cache. |
 | `narrows_relay_hits_total` | counter | — | Named bases acknowledged by READY, once per upload. The response may still fail. |
+| `narrows_relay_links_limit_bytes` | gauge | — | Credit ceiling for shared decoder connections. |
+| `narrows_relay_links_used_bytes` | gauge | — | Current charge for shared decoder connections. |
 | `narrows_relay_memory_limit_bytes` | gauge | — | Configured node memory budget. This is a credit budget, not an RSS measurement. |
 | `narrows_relay_metadata_limit_bytes` | gauge | — | Credit ceiling for upload metadata. |
 | `narrows_relay_metadata_used_bytes` | gauge | — | Current charge for upload metadata. |
@@ -56,16 +58,26 @@ the unsampled tail. Scrapes read independent counters without stopping forwardin
 | `narrows_relay_uplink_frame_bytes_total` | counter | kind = lit, copy, ask, control | Relay uplink frame bytes by category, including framing. |
 | `narrows_relay_uptime_seconds` | gauge | — | Elapsed monotonic time since service startup. |
 | `narrows_relay_verification_errors_total` | counter | — | Repeated MISS on a whole-body resend. |
+| `narrows_relay_work_limit_bytes` | gauge | — | Credit ceiling for scan, diff, compression and HTTP restoration. |
+| `narrows_relay_work_used_bytes` | gauge | — | Current charge for scan, diff, compression and HTTP restoration. |
 
 ## Outer
 
 | Family | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `narrows_outer_config_reloads_total` | counter | result = success, error | File reloads by result. A failed reload leaves the active digest unchanged. |
+| `narrows_outer_connections_limit_bytes` | gauge | — | Credit ceiling for relay sockets and compression histories. |
+| `narrows_outer_connections_used_bytes` | gauge | — | Current charge for relay sockets and compression histories. |
 | `narrows_outer_downlink_bytes_total` | counter | — | Compressed body bytes received from WAN lanes. |
 | `narrows_outer_lane_disconnects_total` | counter | — | Detached lanes, including replacement by a new connection. |
 | `narrows_outer_lane_online` | gauge | lane = 0, 1 | 1 for each WAN lane with an established peer. |
+| `narrows_outer_opens_limit_bytes` | gauge | — | Credit ceiling for pending OPEN and RESERVE frames. |
+| `narrows_outer_opens_used_bytes` | gauge | — | Current charge for pending OPEN and RESERVE frames. |
 | `narrows_outer_paced_bytes_per_second` | gauge | — | Current aggregate scheduler pacing rate. |
+| `narrows_outer_packed_limit_bytes` | gauge | — | Credit ceiling for packed replies through the final h2 slice. |
+| `narrows_outer_packed_used_bytes` | gauge | — | Current charge for packed replies through the final h2 slice. |
+| `narrows_outer_parsers_limit_bytes` | gauge | — | Credit ceiling for upload parsers. |
+| `narrows_outer_parsers_used_bytes` | gauge | — | Current charge for upload parsers. |
 | `narrows_outer_pending_bytes` | gauge | class = small, large | Unsent bytes per upload class, including outstanding reservations. |
 | `narrows_outer_rate_estimate_bytes_per_second` | gauge | — | Estimated aggregate WAN capacity, bounded by the cap. |
 | `narrows_outer_rate_limit_bytes_per_second` | gauge | — | Configured aggregate WAN cap. |
@@ -82,6 +94,8 @@ the unsampled tail. Scrapes read independent counters without stopping forwardin
 | `narrows_outer_unknown_frames_total` | counter | — | Complete unknown frames skipped by this instance on its network inputs. |
 | `narrows_outer_uplink_bytes_total` | counter | — | Frame bytes scheduled onto WAN lanes, before h2 and TLS. |
 | `narrows_outer_uptime_seconds` | gauge | — | Elapsed monotonic time since service startup. |
+| `narrows_outer_wan_limit_bytes` | gauge | — | Credit ceiling for WAN decoder connections. |
+| `narrows_outer_wan_used_bytes` | gauge | — | Current charge for WAN decoder connections. |
 
 ## Inner
 

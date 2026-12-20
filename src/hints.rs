@@ -4,7 +4,7 @@ use crate::{
     Volume,
     dedup::{Name, Part, Parts, Points, point_count, read_parts, write_parts},
     ensure, is_fresh, now,
-    wire::take,
+    wire::number,
 };
 use bytes::Buf;
 use std::{
@@ -16,6 +16,8 @@ use std::{
     sync::Mutex,
 };
 
+// One wire row, conversion into immutable parts, I/O and checksum.
+pub const SNAPSHOT_WORK: usize = 4 << 20;
 pub const LIMIT: usize = 128 << 20;
 const MAGIC: &[u8] = b"NR1H";
 
@@ -181,15 +183,32 @@ impl Hints {
         self.insert((tenant, name), points, parts, clock())
     }
 
+    #[cfg(test)]
     pub fn save(cache: &Mutex<Self>, path: &Path) -> io::Result<()> {
         Self::save_at(cache, path, now)
     }
 
+    #[cfg(test)]
     fn save_at(cache: &Mutex<Self>, path: &Path, now: impl FnOnce() -> u64) -> io::Result<()> {
+        Self::snapshot(cache, path, now, &crate::relay::Pool::default(), usize::MAX)
+    }
+
+    pub fn snapshot(
+        cache: &Mutex<Self>,
+        path: &Path,
+        now: impl FnOnce() -> u64,
+        work: &crate::relay::Pool,
+        limit: usize,
+    ) -> io::Result<()> {
         // Hold the lock only to pin immutable metadata, never during I/O.
-        let (volume, mut rows) = {
+        let (volume, mut rows, _credit) = {
             let mut hints = cache.lock().unwrap();
             hints.expire(now());
+            // Entries can be evicted during I/O. Their existing cache cost
+            // bounds the pinned slices plus one row descriptor per entry.
+            let credit = work
+                .take(limit, hints.charged + SNAPSHOT_WORK)
+                .map_err(|_| io::Error::other("hint snapshot budget exhausted"))?;
             let rows = hints
                 .entries
                 .iter()
@@ -204,7 +223,7 @@ impl Hints {
                     )
                 })
                 .collect::<Vec<_>>();
-            (hints.volume, rows)
+            (hints.volume, rows, credit)
         };
         rows.sort_unstable_by_key(|row| row.0);
         let mut tmp = path.as_os_str().to_owned();
@@ -249,38 +268,61 @@ impl Hints {
     }
 
     fn read_at(path: &Path, limit: usize, now: impl FnOnce() -> u64) -> io::Result<Self> {
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        // Read only one row ahead. The table remains private until the
+        // digest over these exact bytes succeeds, including on short reads.
+        let file = fs::File::open(path)?;
+        let size = file.metadata()?.len();
         ensure(
-            bytes.len() <= limit && bytes.len() >= 52,
+            (52..=limit as u64).contains(&size),
             "invalid hint snapshot size",
         )?;
-        let (mut data, digest) = bytes.split_at(bytes.len() - 32);
-        ensure(
-            blake3::hash(data).as_bytes() == digest && data.starts_with(MAGIC),
-            "invalid hint snapshot checksum or magic",
-        )?;
-        data.advance(4);
+        let mut input = io::BufReader::with_capacity(64 << 10, file);
+        let mut data = input.by_ref().take(size - 32);
+        let mut checksum = blake3::Hasher::new();
+        let mut head = [0; 20];
+        data.read_exact(&mut head)?;
+        checksum.update(&head);
+        ensure(head.starts_with(MAGIC), "invalid hint snapshot magic")?;
         let mut hints = Self::new(limit);
-        data.copy_to_slice(&mut hints.volume);
+        hints.volume.copy_from_slice(&head[4..]);
         let time = now();
-        while !data.is_empty() {
-            ensure(data.len() >= 52, "truncated hint entry")?;
-            let used = data.get_u64_le();
-            let tenant = data.get_i64_le();
+        let mut buf = Vec::new();
+        while data.limit() != 0 {
+            let mut fields = [0; 52];
+            data.read_exact(&mut fields)?;
+            checksum.update(&fields);
+            let mut row = &fields[..];
+            let used = row.get_u64_le();
+            let tenant = row.get_i64_le();
             let mut name = [0; 32];
-            data.copy_to_slice(&mut name);
-            let count = data.get_u32_le() as usize;
+            row.copy_to_slice(&mut name);
+            let count = row.get_u32_le() as usize;
             ensure(
-                count > 0
-                    && count <= point_count(crate::dedup::MAX_BODY)
-                    && data.len() >= count * 8,
+                count > 0 && count <= point_count(crate::dedup::MAX_BODY),
                 "invalid hint checkpoint count",
             )?;
-            let points: Points = (0..count).map(|_| data.get_u64_le()).collect();
-            let parts = read_parts(take(&mut data, "invalid hint parts length")?)?;
+            buf.resize(count * 8, 0);
+            data.read_exact(&mut buf)?;
+            checksum.update(&buf);
+            let mut points = &buf[..];
+            let points: Points = (0..count).map(|_| points.get_u64_le()).collect();
+            let mut length = [0; 10];
+            for byte in &mut length {
+                data.read_exact(std::slice::from_mut(byte))?;
+                checksum.update(std::slice::from_ref(byte));
+                if *byte < 128 {
+                    break;
+                }
+            }
+            let n = number(&mut &length[..], "invalid hint parts length")? as usize;
+            ensure(
+                n <= 12 * crate::dedup::MAX_PARTS && n as u64 <= data.limit(),
+                "invalid hint parts length",
+            )?;
+            buf.resize(n, 0);
+            data.read_exact(&mut buf)?;
+            checksum.update(&buf);
+            let parts = read_parts(&buf)?;
             let size = parts.iter().map(|part| part.len as usize).sum();
             ensure(
                 count == point_count(size),
@@ -291,6 +333,12 @@ impl Hints {
                 hints.insert((tenant, name), points, parts, used);
             }
         }
+        let mut digest = [0; 32];
+        input.read_exact(&mut digest)?;
+        ensure(
+            checksum.finalize().as_bytes() == &digest && input.read(&mut [0])? == 0,
+            "invalid hint snapshot checksum or size",
+        )?;
         Ok(hints)
     }
 }

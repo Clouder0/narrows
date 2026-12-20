@@ -17,6 +17,10 @@ async fn accept_inner(
     tls: Option<TlsAcceptor>,
     outer: Arc<Outer>,
 ) -> io::Result<()> {
+    let _decoder = outer
+        .wan
+        .take(outer.memory.wan, DECODER_BYTES)
+        .map_err(|_| invalid("WAN connection budget exhausted"))?;
     let local = tcp.local_addr()?;
     let addr = tcp.peer_addr()?;
     let (mut driver, ping, stream, mut frames, lane, client) = timeout(DEAD, async {
@@ -136,7 +140,7 @@ pub(crate) fn relay_server() -> hyper::server::conn::http2::Builder<TokioExecuto
         // attempt can receive 503 instead of queuing in the h2 client.
         .max_concurrent_streams((MAX_IN_FLIGHT * 2) as u32)
         .initial_stream_window_size(256 * 1024)
-        .initial_connection_window_size(4 * 1024 * 1024);
+        .initial_connection_window_size(1024 * 1024);
     builder
 }
 
@@ -146,6 +150,7 @@ async fn request(
     down: Arc<std::sync::Mutex<Option<Downstream>>>,
     req: Request<Incoming>,
     config: Compression,
+    guard: Arc<crate::relay::Charge>,
 ) -> io::Result<Response<Body>> {
     ensure(req.method() == http::Method::POST, "expected relay POST")?;
     match req.uri().path() {
@@ -158,6 +163,10 @@ async fn request(
             let mut stream = upstream(req.into_body(), outer.unknown.clone());
             hello(&mut stream, RELAY, false).await?;
             outer.register(&connection)?;
+            let output = RelayOutput {
+                connection: guard,
+                packed: outer.packed.clone(),
+            };
             tokio::spawn(async move {
                 let read = async {
                     while let Some(Ok(Frame(CANCEL, id, _))) = stream.next().await {
@@ -167,7 +176,7 @@ async fn request(
                 };
                 tokio::select! {_=read=>{},_=connection.stop.cancelled()=>{}}
             });
-            Ok(Response::new(downstream(rx, config, None)))
+            Ok(Response::new(send_batches(rx, config, None, Some(output))))
         }
         UPLOAD => {
             outer
@@ -235,6 +244,10 @@ impl OuterService {
             state.config.as_ref().unwrap().wan.is_some() == config.wan.is_some(),
             "restart required: tunnel",
         )?;
+        ensure(
+            state.settings.memory_bytes == config.limits.memory_bytes,
+            "restart required: memory_bytes",
+        )?;
         state.settings = config.limits;
         state.config = Some(config);
         let cap = state.settings.rate_bytes_per_second;
@@ -284,6 +297,13 @@ async fn listen_relays(listener: TcpListener, outer: Arc<Outer>) -> io::Result<(
             let config = state.config.as_ref().unwrap();
             (config.relay.clone(), config.compression)
         };
+        let Ok(guard) = outer
+            .connections
+            .take(outer.memory.connections, compression.relay_bytes())
+        else {
+            continue;
+        };
+        let guard = Arc::new(guard);
         tokio::spawn(async move {
             let _slot = slot;
             if socket(&tcp).is_err() {
@@ -304,11 +324,11 @@ async fn listen_relays(listener: TcpListener, outer: Arc<Outer>) -> io::Result<(
             let (control_tx, control) = mpsc::channel(2 * MAX_IN_FLIGHT);
             let (data_tx, data) = mpsc::channel(8192);
             let down = Arc::new(std::sync::Mutex::new(Some(Downstream { control, data })));
-            let connection = Arc::new(RelayConnection::new(
-                data_tx,
-                control_tx,
-                outer.credit.clone(),
-            ));
+            let connection = Arc::new(RelayConnection::new(data_tx, control_tx, &outer));
+            let _disconnect = scopeguard::guard((), |_| {
+                connection.stop.cancel();
+                outer.disconnect(&connection);
+            });
             let server = outer.clone();
             let relay = connection.clone();
             let service = service_fn(move |req| {
@@ -318,13 +338,12 @@ async fn listen_relays(listener: TcpListener, outer: Arc<Outer>) -> io::Result<(
                     down.clone(),
                     req,
                     compression,
+                    guard.clone(),
                 )
             });
 
             let conn = relay_server().serve_connection(TokioIo::new(stream), service);
             tokio::select! {_=conn=>{},_=connection.stop.cancelled()=>{}}
-            connection.stop.cancel();
-            outer.disconnect(&connection);
             narrows_log!("relay disconnected");
         });
     }

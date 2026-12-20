@@ -119,7 +119,7 @@ pub struct Block {
 
 impl Block {
     fn flush(&mut self, buf: &mut Vec<u8>, body: &mut Vec<Block>) {
-        self.bytes = std::mem::take(buf).into();
+        self.bytes = std::mem::take(buf).into_boxed_slice().into();
         body.push(std::mem::take(self));
     }
 }
@@ -128,7 +128,7 @@ impl Block {
 // fits in a 14-byte frame header. Each scatter boundary can split at
 // most one literal into one extra frame. COPY never sends the range.
 pub fn bound(open: &Open, chunks: usize, plan: &Plan) -> io::Result<u32> {
-    let header = open.encode()?.len();
+    let header = open.encoded_len()?;
     ensure(header + 8 <= MAX_FRAME, "OPEN header exceeds frame limit")?;
     let mut size = header + 14 + 12; // OPEN and END
     for op in &plan.ops {

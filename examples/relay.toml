@@ -1,7 +1,7 @@
 # HTTP/1.1 and h2c (prior knowledge). Keep this listener on a trusted network.
 listen = "127.0.0.1:8080"
 outer = "127.0.0.1:7443" # host:port, also used to verify the server certificate
-memory_bytes = 1073741824 # node budget, 1/4 for incoming bodies
+memory_bytes = 1073741824 # minimum 64 MiB, 1/4 for incoming bodies
 max_body_bytes = 67108864 # at most 256 MiB
 hints = "relay.hints" # optional, one file per relay, saved every minute and on exit
 body_idle_timeout_seconds = 30

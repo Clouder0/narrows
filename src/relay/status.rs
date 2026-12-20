@@ -147,6 +147,8 @@ impl Relay {
         r.gauge("active_attempts", active);
         r.gauge("hints", entries);
         r.budget("hints", used, limit);
+        r.budget("links", s.budget.links.used(), self.limits.links);
+        r.budget("work", s.budget.work.used(), self.limits.work);
         r.budget("metadata", s.budget.metadata.used(), self.limits.metadata);
         r.budget("encoded", s.budget.encoded.used(), self.limits.encoded);
         r.budget(

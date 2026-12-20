@@ -82,12 +82,16 @@ impl Peer {
             stop: CancellationToken::new(),
             next: AtomicU64::new(1),
         });
-        let shared = Arc::new(Shared::new(None, LIMIT, &Budget::for_node(usize::MAX, 1)));
+        let shared = Arc::new(Shared::new(
+            None,
+            LIMIT,
+            &Budget::for_node(usize::MAX, 1).unwrap(),
+        ));
         shared.available.store(true, Relaxed);
         shared.live.send_replace(Some(conn.clone()));
         let relay = Arc::new(Relay {
             shared,
-            limits: Limits::new(usize::MAX, 1),
+            limits: Limits::new(usize::MAX, 1).unwrap(),
             _stop: Arc::new(CancellationToken::new().drop_guard()),
         });
         Self {

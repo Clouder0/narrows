@@ -91,3 +91,40 @@ async fn continuous_ready_data_fills_one_batch_without_reading_ahead() {
     assert_eq!(tx.capacity(), n + 1);
     assert_eq!(start.elapsed(), Duration::ZERO);
 }
+
+#[tokio::test(start_paused = true)]
+async fn compression_waits_before_pack_and_h2_tail_holds_both_credits() {
+    let (tx, data) = mpsc::channel(2);
+    let (_tx, control) = mpsc::channel(2);
+    let pool = crate::relay::Pool::default();
+    let packed = Arc::new(tokio::sync::Semaphore::new(1 << 20));
+    let taken = packed.try_acquire_many(1 << 20).unwrap();
+    let relay = RelayOutput {
+        connection: Arc::new(pool.take(1, 1).unwrap()),
+        packed: packed.clone(),
+    };
+    let mut body = send_batches(
+        Downstream { control, data },
+        Compression::for_relay(),
+        None,
+        Some(relay),
+    );
+    tx.try_send(Frame::full(1)).unwrap();
+    assert!(futures_util::poll!(body.frame()).is_pending());
+    assert_eq!(tx.capacity(), 2);
+    drop(taken);
+    let tail = body
+        .frame()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap()
+        .slice(..1);
+    drop(body);
+    assert_eq!(pool.used(), 1);
+    assert!(packed.available_permits() < 1 << 20);
+    drop(tail);
+    assert_eq!(pool.used(), 0);
+    assert_eq!(packed.available_permits(), 1 << 20);
+}

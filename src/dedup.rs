@@ -268,6 +268,34 @@ impl StreamingParts {
                     return;
                 };
                 self.consume(&data[..=n]);
+                // A complete token in this slice needs no candidate
+                // hashers or lookahead buffers. Leave escaped quotes,
+                // split tokens and the fixed-tail transition to the
+                // streaming path below.
+                let rest = &data[n + 1..];
+                if let Some(end) = memchr::memchr(b'"', rest)
+                    && !rest[..end].ends_with(b"\\")
+                    && !self.near_limit()
+                {
+                    if end < 64 {
+                        self.consume(&rest[..=end]);
+                        data = &rest[end + 1..];
+                        continue;
+                    }
+                    if let Some(&next) = rest[end + 1..].trim_ascii_start().first() {
+                        if next == b':' {
+                            self.consume(&rest[..=end]);
+                        } else {
+                            self.parts.push(self.glue.part());
+                            self.parts.extend(rest[..end].chunks(PIECE).map(Part::new));
+                            self.glue = Segment::default();
+                            self.pos += end;
+                            self.consume(&rest[end..=end]);
+                        }
+                        data = &rest[end + 1..];
+                        continue;
+                    }
+                }
                 self.candidate = Some(Candidate {
                     start: self.pos,
                     glue: self.glue.part(),
