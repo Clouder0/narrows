@@ -131,6 +131,7 @@ registry! {
     RelayVerify = 0x50, "relay_verify", Error;
     RelayInternal = 0x51, "relay_internal", Error;
     RelayAfterRelease = 0x52, "relay_after_release", Error;
+    RelaySource = 0x53, "relay_source", Error;
 }
 
 impl Reason {

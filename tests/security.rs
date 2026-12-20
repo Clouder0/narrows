@@ -113,7 +113,7 @@ async fn first_request_under(attack: Attack, mtls: bool) -> Duration {
                 headers: Default::default(),
                 target: target.into(),
                 path: "/probe".parse().unwrap(),
-                chunks: vec![bytes::Bytes::from_static(b"p")],
+                body: Arc::new(bytes::Bytes::from_static(b"p")),
             };
             if let Ok(r) = client.send(attempt, Arc::new(())).await
                 && r.status() == 200
@@ -185,7 +185,7 @@ async fn one_tenants_large_uploads_leave_readers_for_another_tenant() {
         headers: Default::default(),
         target: target.into(),
         path: "/x".parse().unwrap(),
-        chunks: vec![body],
+        body: Arc::new(body),
     };
     async {
         client.ready().await.unwrap();
@@ -276,7 +276,7 @@ async fn link(
             headers: Default::default(),
             target: target.into(),
             path: "/x".parse().unwrap(),
-            chunks: vec![data.into()],
+            body: Arc::new(bytes::Bytes::from(data)),
         }
     };
     async {

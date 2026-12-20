@@ -202,6 +202,7 @@ key = "node.key"
             relay_port = await self.links.enter_async_context(
                 tap(relay_port, self.taps["relay"], self.root)
             )
+        self.relay_port, self.target = relay_port, target
         (self.root / "inner.toml").write_text(f'''outer = "{self.wan_host}:{wan}"
 tunnel = true
 [worker]

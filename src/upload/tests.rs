@@ -233,3 +233,75 @@ fn a_piece_costs_its_expanded_literal_plus_128() {
     assert!(packed.len() < 100);
     assert_eq!(piece_cost(&packed), 1 + MAX_LITERAL + 128);
 }
+
+struct Positional(Bytes);
+
+impl crate::relay::Source for Positional {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read_at(offset, buf)
+    }
+}
+
+#[test]
+fn positional_scan_and_wire_match_contiguous_across_copy_and_window_boundaries() {
+    use crate::relay::Source;
+    let mut raw = vec![0; 4 * WINDOW + 17];
+    blake3::Hasher::new().finalize_xof().fill(&mut raw);
+    // A quoted value straddles the scan window. A LIT crossing the
+    // second window compresses against bytes supplied by a COPY.
+    raw[..2 * WINDOW].fill(b'x');
+    raw[0] = b'"';
+    raw[WINDOW + 7] = b'"';
+    raw.copy_within(2 * WINDOW - 8000..2 * WINDOW, 2 * WINDOW);
+    let bytes = Bytes::from(raw);
+    let body = Arc::new(Positional(bytes.clone()));
+    let (hash, points, parts, checks) = scan_source(&*body, bytes.len()).unwrap();
+    assert_eq!(
+        (hash, points, parts),
+        scan(std::slice::from_ref(&bytes)).unwrap()
+    );
+    assert_eq!(checks.len(), 5);
+    let backing = Arc::new(Backing {
+        body,
+        checks,
+        guard: Arc::new(()),
+    });
+    let open = crate::test_support::open(1, &bytes);
+    let plan = || Plan {
+        base: Base::None,
+        ops: vec![
+            Op::Copy(117, (2 * WINDOW - 1) as u32),
+            Op::Lit((2 * WINDOW - 1) as u32, (2 * WINDOW + 18) as u32),
+        ],
+        lit: 2 * WINDOW + 18,
+    };
+    let wire = |upload: Upload| {
+        let mut data = upload.open.to_vec();
+        for block in upload.body {
+            data.extend_from_slice(&block.bytes);
+        }
+        data
+    };
+    let contiguous = Upload::encode(7, &open, std::slice::from_ref(&bytes), plan()).unwrap();
+    let streamed = Upload::direct(7, &open, backing, plan()).unwrap();
+    assert_eq!(wire(streamed), wire(contiguous));
+
+    let scatter = vec![
+        bytes.slice(..3),
+        Bytes::new(),
+        bytes.slice(3..8),
+        bytes.slice(8..),
+    ];
+    let mut buf = [0; 12];
+    assert_eq!(Source::len(&scatter), bytes.len() as u64);
+    assert_eq!(scatter.read_at(2, &mut buf).unwrap(), 12);
+    assert_eq!(buf, bytes[2..14]);
+    assert_eq!(
+        scatter.read_at(bytes.len() as u64 - 1, &mut buf).unwrap(),
+        1
+    );
+    assert_eq!(scatter.read_at(u64::MAX, &mut buf).unwrap(), 0);
+}

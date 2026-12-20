@@ -10,7 +10,10 @@ use crate::{
     wire::*,
 };
 use bytes::Bytes;
-use std::{borrow::Cow, io};
+use std::{borrow::Cow, io, sync::Arc};
+mod source;
+use source::Window;
+pub use source::{Backing, ReadError, WINDOW, check_bytes, scan_source};
 use zstd::zstd_safe::{self, CCtx, DCtx};
 
 // Borrow the common case. A dictionary crossing scatter boundaries is the
@@ -67,7 +70,7 @@ fn compress(dict: &[u8], raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
-// The final model/limit edits are scatter/gather slices of the retry buffer.
+// Borrow immutable memory sources, including scatter/gather edits.
 // Take checkpoints from the same incremental digest as the release hash.
 pub fn scan(chunks: &[Bytes]) -> io::Result<(Name, Points, Parts)> {
     let mut scatter = (chunks.len() > 1).then(StreamingParts::default);
@@ -89,17 +92,35 @@ pub(crate) fn digest<'a>(
     chunks: impl IntoIterator<Item = &'a [u8]>,
     mut scatter: Option<&mut StreamingParts>,
 ) -> io::Result<(Name, Points)> {
-    let mut hash = blake3::Hasher::new();
-    let mut points = vec![];
-    let mut next = FIRST_POINT;
-    for mut bytes in chunks {
+    let mut digest = Digest::default();
+    for bytes in chunks {
+        digest.update(bytes)?;
+        if let Some(scanner) = &mut scatter {
+            scanner.update(bytes);
+        }
+    }
+    ensure(digest.hash.count() > 0, "empty upload scan")?;
+    Ok((*digest.hash.finalize().as_bytes(), digest.points.into()))
+}
+
+#[derive(Default)]
+struct Digest {
+    hash: blake3::Hasher,
+    points: Vec<u64>,
+}
+
+impl Digest {
+    fn update(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        let Self { hash, points } = self;
+        let mut next = match points.len() {
+            0 => FIRST_POINT,
+            1 => SECOND_POINT,
+            n => (n - 1) * POINT_INTERVAL,
+        };
         ensure(
             hash.count() as usize + bytes.len() <= MAX_BODY,
             "upload exceeds body limit",
         )?;
-        if let Some(scanner) = &mut scatter {
-            scanner.update(bytes);
-        }
         while !bytes.is_empty() {
             let n = bytes.len().min(next - hash.count() as usize);
             hash.update(&bytes[..n]);
@@ -115,9 +136,8 @@ pub(crate) fn digest<'a>(
                 };
             }
         }
+        Ok(())
     }
-    ensure(hash.count() > 0, "empty upload scan")?;
-    Ok((*hash.finalize().as_bytes(), points.into()))
 }
 
 pub struct Upload {
@@ -167,7 +187,9 @@ pub fn bound(open: &Open, chunks: usize, plan: &Plan) -> io::Result<u32> {
 /// output as prefix and stay raw when compression does not help.
 pub struct Encoder {
     id: u64,
-    chunks: Vec<Bytes>,
+    source: Arc<Backing>,
+    window: Option<Box<Window>>,
+    position: usize,
     ops: std::vec::IntoIter<Op>,
     // The literal in progress: next source offset and its end.
     lit: Option<(usize, usize)>,
@@ -186,13 +208,21 @@ pub struct Encoder {
 
 impl Encoder {
     /// The encoded OPEN header and an encoder for the body after it.
-    pub fn new(id: u64, open: &Open, chunks: &[Bytes], plan: Plan) -> io::Result<(Bytes, Self)> {
-        ensure(!chunks.is_empty(), "missing upload chunks")?;
+    pub fn new(
+        id: u64,
+        open: &Open,
+        source: Arc<Backing>,
+        plan: Plan,
+    ) -> io::Result<(Bytes, Self)> {
+        let window = (open.base != Base::Ask && !source.checks.is_empty())
+            .then(|| Box::new(Window::new(&source, open.size)));
         Ok((
             open.encode()?,
             Self {
                 id,
-                chunks: chunks.to_vec(),
+                source,
+                window,
+                position: 0,
                 ops: plan.ops.into_iter(),
                 lit: None,
                 start: 0,
@@ -226,20 +256,31 @@ impl Encoder {
     fn step(&mut self) -> io::Result<bool> {
         let id = self.id;
         if let Some((offset, end)) = self.lit {
-            while offset >= self.start + self.chunks[self.index].len() {
-                self.start += self.chunks[self.index].len();
-                self.index += 1;
-                ensure(self.index < self.chunks.len(), "LIT exceeds source chunks")?;
-            }
-            let part = &self.chunks[self.index];
-            let n = (end - offset)
-                .min(MAX_BODY_FRAME - 1)
-                .min(self.start + part.len() - offset);
-            let at = offset - self.start;
-            let raw = &part[at..at + n];
+            let limit = (end - offset).min(MAX_BODY_FRAME - 1);
+            let (dict, raw, borrowed) = if let Some(window) = &mut self.window {
+                window.through(&self.source, offset + limit)?;
+                let (dict, raw) = window.literal(offset, limit);
+                (Cow::Borrowed(dict), raw, None)
+            } else {
+                let chunks = self.source.body.slices().expect("in-memory source");
+                while offset >= self.start + chunks[self.index].len() {
+                    self.start += chunks[self.index].len();
+                    self.index += 1;
+                    ensure(self.index < chunks.len(), "LIT exceeds source chunks")?;
+                }
+                let part = &chunks[self.index];
+                let at = offset - self.start;
+                let n = limit.min(part.len() - at);
+                let dict = if n >= 256 {
+                    prefix(chunks, self.index, at)
+                } else {
+                    Cow::Borrowed(&[][..])
+                };
+                (dict, &part[at..at + n], Some((part, at)))
+            };
+            let n = raw.len();
             self.compressed.clear();
             if n >= 256 {
-                let dict = prefix(&self.chunks, self.index, at);
                 compress(&dict, raw, &mut self.compressed)?;
             }
             let (tag, data) = if !self.compressed.is_empty() && self.compressed.len() < n {
@@ -252,12 +293,15 @@ impl Encoder {
             varint(id, &mut self.buf);
             varint((1 + data.len()) as u64, &mut self.buf);
             self.buf.push(tag);
-            if tag == LIT_RAW && n >= 4096 {
+            if tag == LIT_RAW
+                && n >= 4096
+                && let Some((part, at)) = borrowed
+            {
                 // Share large incompressible literals with the caller
                 // retry buffer through the h2 write.
                 self.block.flush(&mut self.buf, &mut self.out);
                 self.out.push_back(Block {
-                    bytes: part.slice(at..at + n),
+                    bytes: crate::held_bytes(part.slice(at..at + n), self.source.guard.clone()),
                     raw: n as u32,
                     ..Default::default()
                 });
@@ -268,11 +312,16 @@ impl Encoder {
             if self.buf.len() >= UPLOAD_BLOCK {
                 self.block.flush(&mut self.buf, &mut self.out);
             }
+            self.position = offset + n;
             self.lit = (offset + n < end).then_some((offset + n, end));
             return Ok(true);
         }
         match self.ops.next() {
             Some(Op::Copy(at, len)) => {
+                self.position += len as usize;
+                if let Some(window) = &mut self.window {
+                    window.through(&self.source, self.position)?;
+                }
                 self.frames += 1;
                 let mut data = vec![COPY];
                 data.extend_from_slice(&at.to_le_bytes());
@@ -320,9 +369,23 @@ pub fn open_frame(id: u64, size: usize, count: u32, encoded: &[u8]) -> io::Resul
 }
 
 impl Upload {
-    /// Encode the whole body at once, with the exact size and frame count.
+    #[cfg(test)]
     pub fn encode(id: u64, open: &Open, chunks: &[Bytes], plan: Plan) -> io::Result<Self> {
-        let (encoded, mut encoder) = Encoder::new(id, open, chunks, plan)?;
+        Self::direct(
+            id,
+            open,
+            Arc::new(Backing {
+                body: Arc::new(chunks.to_vec()),
+                checks: Box::default(),
+                guard: Arc::new(()),
+            }),
+            plan,
+        )
+    }
+
+    /// Encode an upload bounded by DIRECT_UPLOAD, or an OPEN-only query.
+    pub fn direct(id: u64, open: &Open, source: Arc<Backing>, plan: Plan) -> io::Result<Self> {
+        let (encoded, mut encoder) = Encoder::new(id, open, source, plan)?;
         let mut body = vec![];
         while let Some(block) = encoder.next()? {
             body.push(block);

@@ -233,7 +233,7 @@ than a block, uploads still move; a waiter that leaves wakes the others
 (T-434 review S2-B1). A small upload (at most 64 KiB encoded) still encodes at once and
 takes its whole bound up front, refused with `relay_encoded` beyond its
 share. The relay's `metadata` pool, which every attempt holds until
-release (its head, slices, checkpoints and parts), follows the same rule:
+release (its head, source handle, checkpoints and parts), follows the same rule:
 an attempt beyond its tenant's share is refused with `relay_metadata`
 (T-437; at 64 MiB of relay memory one tenant's large uploads used to take
 the whole pool). Literal compression uses one zstd context per thread, reused across
@@ -254,15 +254,56 @@ held until the last block was written. On a slow link one 100 MB upload
 held the pool (13/128 of the relay's memory, about 104 MiB at 1 GiB) for
 the whole transfer, so other tenants' large uploads got `relay_encoded`
 for about 30 s at 30 Mbit/s (T-432). A body larger than the pool could
-never be sent at all. `relay::largest_body(memory_bytes)` now answers how
-large a body a relay always takes, whatever its content: its metadata at
-worst (a 64 KiB head, 128 header fields, one entry per 16 KiB slice,
-checkpoints, 65536 parts) and the scan's work fit their pools. That is
-about 21 MB at 160 MiB of relay memory and the whole 256 MiB from about
-420 MiB. An embedding application caps its own limit with it (T-429).
+never be sent at all.
+
+**Request source.** The embedding application supplies a stable, re-readable
+`relay::Source` in `Attempt.body` and owns its storage. The relay borrows
+`Bytes` and `Vec<Bytes>` directly, including their existing literal boundaries.
+The standalone HTTP proxy still pays for its incoming buffers out of
+`inbound`. A file-backed source needs no body-sized allocation. The entire
+request must be available before OPEN. There is no overlap with client upload.
+
+1. Scan from offset zero on a blocking worker. Compute the whole digest,
+   checkpoints and parts in one pass. For positional reads keep a full
+   BLAKE3 prefix digest per 64 KiB window, including the last partial one.
+   Only the usual short checkpoints travel in OPEN.
+2. Read again from zero for encoding, including COPY ranges. Verify each
+   window before using any byte of it. Short reads, errors and changed
+   bytes fail with `relay_source` and suppress END. The inner still checks
+   the final digest before releasing the last byte. A MISS starts a fresh
+   literal pass from zero. READY or HEADERS ends the resend window.
+
+**Memory.** Each positional scan takes at most 64 KiB of source data.
+Each encoder takes at most 96 KiB (one window, a straddling 16 KiB literal
+and its 16 KiB prefix). Both are charged to `work` before allocation.
+A cancelled job keeps its own credits and source handle until it exits,
+even if a resend has started. At most three encoders can overlap on one
+attempt (initial plan, BASE replan and MISS resend), so source buffers
+total at most 288 KiB even with blocked reads on retired streams.
+The scan's full prefix digests move from
+`work` to `metadata` at 32 bytes per window, at most 128 KiB. The caller's
+scatter table is never cloned. The encoder's existing work allowance
+(256 KiB for literals, four times the OPEN header and two blocks) and
+the per-block `encoded` charges are separate.
+
+`relay::largest_body(memory_bytes)` bounds admission by the worst scan
+and metadata for one request on an idle node. It includes a 64 KiB head,
+128 header fields, both kinds of checkpoints and up to 65,536 parts.
+On a 64 MiB node this guarantees 865,119 bytes for arbitrary input.
+At 160 MiB it reaches the wire maximum of 256 MiB. A body with fewer
+parts can fit even on a smaller node (see `tests/source.rs`).
+An embedding application can use the guarantee to cap its own limit.
 
 **Cost.** The outer accounts a large upload by its bound until END, so
 `pending_bytes` and the deadline rule (§2) count a few percent more than
-the bytes sent. A block waiting for credit delays only its own upload. The
-relay encodes on the h2 writer's task, one block (at most 64 KiB of output)
-per poll, instead of on a blocking thread.
+the bytes sent. A block waiting for credit delays only its own upload.
+The h2 writer still encodes in-memory bodies inline. Positional sources
+pay for another read and hash pass. The writer awaits one blocking job
+per output block, with no read-ahead queue.
+
+Run `python3 -B bench/source.py` under the load lock to sample relay RSS
+every 10 ms during a verified 100 MB file upload over a 30 Mbit/s netlab
+link. The test allows 1,280 KiB above the warmed process, covering the
+96 KiB source window, 512 KiB metadata pool, 320 KiB in flight, and
+352 KiB of encoder and OPEN staging for this request. RSS includes
+allocator and runtime effects. Pool limits apply to live charges.

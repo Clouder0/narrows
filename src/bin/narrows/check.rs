@@ -112,7 +112,7 @@ async fn relay(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
             headers,
             tenant,
             session: Some(1),
-            chunks: vec![body.clone()],
+            body: Arc::new(body.clone()),
         };
         let outcome = match relay.send(attempt, Arc::new(())).await {
             Ok(response) => {

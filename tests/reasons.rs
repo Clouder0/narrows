@@ -128,7 +128,7 @@ impl Stack {
             headers: Default::default(),
             target: target.into(),
             path: path.parse().unwrap(),
-            chunks: vec![data],
+            body: Arc::new(data),
         };
         self.relay.send(attempt, Arc::new(())).await
     }

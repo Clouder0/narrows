@@ -34,7 +34,7 @@ fn send(relay: Relay, method: http::Method, chunks: Vec<Bytes>) -> tokio::task::
         headers: HeaderMap::new(),
         tenant: 1,
         session: None,
-        chunks,
+        body: Arc::new(chunks),
     };
     tokio::spawn(async move {
         relay
@@ -98,15 +98,10 @@ async fn trigger(peer: &mut Peer, reason: Reason) -> Error {
             failed(task).await
         }
         Reason::RelayOversize => {
-            // 128 bytes of metadata per slice: 20,000 slices exceed the
-            // 2 MiB metadata pool of a 256 MiB relay on their own.
-            let small = sibling(&peer.relay, 256 << 20);
-            let error = failed(send(
-                small,
-                http::Method::POST,
-                vec![Bytes::from_static(b"x"); 20_000],
-            ))
-            .await;
+            // Two parts per string exceed a 64 MiB relay's metadata.
+            let small = sibling(&peer.relay, 64 << 20);
+            let data = format!(r#""{}","#, "x".repeat(64)).repeat(20_000);
+            let error = failed(send(small, http::Method::POST, vec![data.into()])).await;
             assert_eq!(error.detail(), "relay_metadata");
             error
         }
@@ -189,6 +184,21 @@ async fn trigger(peer: &mut Peer, reason: Reason) -> Error {
                 .unwrap();
             peer.reply(READY, id, Bytes::new());
             failed(task).await
+        }
+        Reason::RelaySource => {
+            struct Broken;
+            impl Source for Broken {
+                fn len(&self) -> u64 {
+                    32
+                }
+                fn read_at(&self, _: u64, _: &mut [u8]) -> io::Result<usize> {
+                    Err(io::Error::other("private data"))
+                }
+            }
+            let error = failed(peer.send_source(1, Arc::new(()), None, Arc::new(Broken))).await;
+            assert_eq!(error.detail(), "relay_source");
+            assert!(peer.open.try_recv().is_err());
+            error
         }
         Reason::RelayVerify => {
             let task = peer.attempt(1, Arc::new(()));

@@ -49,7 +49,7 @@ async fn one_tenant_with_many_large_uploads_does_not_stall() {
         headers: http::HeaderMap::new(),
         target: target.into(),
         path: "/upload".parse().unwrap(),
-        chunks: vec![data],
+        body: std::sync::Arc::new(data),
     };
     // The relay is ready before the inner volume reaches it.
     async {

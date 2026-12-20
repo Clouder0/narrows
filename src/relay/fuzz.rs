@@ -77,7 +77,7 @@ pub(crate) fn receive(data: &[u8]) {
             headers: HeaderMap::new(),
             tenant: 1,
             session: None,
-            chunks: vec![Bytes::from_static(b"{\"messages\":[\"fuzz\"]}")],
+            body: Arc::new(Bytes::from_static(b"{\"messages\":[\"fuzz\"]}")),
         };
         let deadline = Instant::now() + DEFAULT_DEADLINE;
         let task = tokio::spawn(async move {

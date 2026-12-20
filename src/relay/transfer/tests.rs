@@ -85,7 +85,7 @@ async fn an_upload_bounded_at_the_direct_limit_is_sent_without_reserve() {
             headers: Default::default(),
             tenant: 1,
             session: None,
-            chunks: vec![Bytes::copy_from_slice(&raw[..n])],
+            body: Arc::new(Bytes::copy_from_slice(&raw[..n])),
         };
         prepare(
             http::Method::POST,
@@ -109,36 +109,41 @@ async fn an_upload_bounded_at_the_direct_limit_is_sent_without_reserve() {
     }
 }
 
-// One function answers how large a body the relay always takes (T-429).
-// The real charge of a body that size in 16 KiB slices fits, and stays
-// within the worst case the function assumed (review S2-B2: slices and the
-// fixed terms count too).
+// The largest guaranteed body accounts for full checkpoints as well
+// as the parts, head and header fields. Actual metadata may be smaller.
 #[test]
-fn a_body_of_the_largest_size_in_16_kib_slices_is_taken() {
+fn largest_body_fits_without_reserving_a_scatter_table() {
+    struct Zeros(usize);
+    impl crate::relay::Source for Zeros {
+        fn len(&self) -> u64 {
+            self.0 as u64
+        }
+        fn read_at(&self, _: u64, buf: &mut [u8]) -> io::Result<usize> {
+            buf.fill(0);
+            Ok(buf.len())
+        }
+    }
     assert_eq!(
         crate::relay::largest_body(1 << 30).unwrap(),
         crate::dedup::MAX_BODY
     );
-    for memory in [96usize << 20, 160 << 20, 256 << 20] {
+    for memory in [64usize << 20, 96 << 20, 160 << 20] {
         let limits = Memory::new(memory, 1).unwrap();
         let size = largest_body(limits);
-        assert!(size >= 1 << 20, "{memory}: {size}");
+        assert!(size >= 800_000, "{memory}: {size}");
         let shared = Shared::new(
             None,
             crate::hints::LIMIT,
             &crate::relay::Budget::for_node(memory, 1).unwrap(),
         );
-        let body = Bytes::from(vec![0u8; size]);
+
         let attempt = Attempt {
             target: "127.0.0.1:1".parse().unwrap(),
             path: "/v1/messages".parse().unwrap(),
             headers: Default::default(),
             tenant: 1,
             session: None,
-            chunks: (0..size)
-                .step_by(SLICE)
-                .map(|at| body.slice(at..(at + SLICE).min(size)))
-                .collect(),
+            body: Arc::new(Zeros(size)),
         };
         let pending = prepare(
             http::Method::POST,
@@ -150,15 +155,28 @@ fn a_body_of_the_largest_size_in_16_kib_slices_is_taken() {
             limits,
         );
         assert!(pending.is_ok(), "{memory}: a {size}-byte body refused");
-        let worst = metadata_bytes(HEAD, FIELDS, size, size.div_ceil(SLICE), max_parts(size));
+        let worst = metadata_bytes(
+            HEAD,
+            FIELDS,
+            size,
+            upload::check_bytes(size),
+            max_parts(size),
+        );
         assert!(shared.budget.metadata.used() <= worst && worst <= limits.metadata);
+        assert!(shared.budget.metadata.used() > upload::check_bytes(size));
         drop(pending);
-        // One more slice of body no longer fits the worst case.
-        let more = size + SLICE;
+        // One more byte exceeds a pool or the wire limit.
+        let more = size + 1;
         assert!(
-            metadata_bytes(HEAD, FIELDS, more, more.div_ceil(SLICE), max_parts(more))
-                > limits.metadata
-                || scan_bytes(more) > limits.work
+            more > crate::dedup::MAX_BODY
+                || metadata_bytes(
+                    HEAD,
+                    FIELDS,
+                    more,
+                    upload::check_bytes(more),
+                    max_parts(more)
+                ) > limits.metadata
+                || scan_bytes(more, true) > limits.work
         );
     }
 }
@@ -214,13 +232,10 @@ fn one_tenants_attempts_leave_metadata_for_another_tenant() {
         crate::hints::LIMIT,
         &crate::relay::Budget::for_node(memory, 1).unwrap(),
     );
-    // About a fifth of the pool each: 128 bytes per slice dominate.
-    let slices = limits.metadata / 5 / 128;
+    // About a fifth of the pool per attempt in parts (two per string).
+    let data = Bytes::from(format!(r#""{}","#, "x".repeat(64)).repeat(limits.metadata / 5 / 32));
     let attempt = |tenant| {
-        let chunks: Vec<Bytes> = (0..slices)
-            .map(|i| Bytes::from(vec![i as u8; 64]))
-            .collect();
-        let size = chunks.iter().map(Bytes::len).sum();
+        let size = data.len();
         prepare(
             http::Method::POST,
             Attempt {
@@ -229,7 +244,7 @@ fn one_tenants_attempts_leave_metadata_for_another_tenant() {
                 headers: Default::default(),
                 tenant,
                 session: None,
-                chunks,
+                body: Arc::new(data.clone()),
             },
             1,
             size,

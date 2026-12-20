@@ -65,7 +65,7 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
         session: None,
         path: "/".parse().unwrap(),
         headers: Default::default(),
-        chunks: vec!["abc".into()],
+        body: Arc::new(Bytes::from("abc")),
     };
     assert_eq!(
         relay
@@ -86,7 +86,7 @@ async fn stall_reaches_relay_stats_outside_request_accounting() {
         session: None,
         path: "/".parse().unwrap(),
         headers: Default::default(),
-        chunks: vec!["abc".into()],
+        body: Arc::new(Bytes::from("abc")),
     };
     assert_eq!(
         relay

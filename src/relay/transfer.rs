@@ -10,7 +10,7 @@ use crate::{
     queue::UPLOAD_BLOCK,
     reason::{Outcome, Reason},
     stream_body,
-    upload::{self, Encoder, Upload},
+    upload::{self, Backing, Encoder, Upload},
     wire::*,
 };
 use bytes::Bytes;
@@ -27,9 +27,9 @@ use tokio_util::sync::CancellationToken;
 struct Pending {
     open: Open,
     parts: Parts,
-    // The caller's existing retry charge travels with the slices, even
+    // The caller's existing retry charge travels with the source, even
     // while finishing a cancelled upload or a blocking compression job.
-    source: Arc<Vec<Bytes>>,
+    source: Arc<Backing>,
     // Metadata credit until release, within the tenant's share (uplink.md §8).
     _metadata: Arc<Held>,
 }
@@ -112,33 +112,37 @@ fn max_parts(size: usize) -> usize {
     MAX_PARTS.min(2 + size / 32)
 }
 
-fn scan_bytes(size: usize) -> usize {
-    (16 << 10) + 4 * max_parts(size) * size_of::<Part>() + 64 * point_count(size)
+fn scan_bytes(size: usize, positional: bool) -> usize {
+    let window = if positional {
+        size.min(upload::WINDOW) + upload::check_bytes(size)
+    } else {
+        0
+    };
+    (16 << 10) + 4 * max_parts(size) * size_of::<Part>() + 64 * point_count(size) + window
 }
 
-// The metadata an attempt holds until release: its request head, header
-// fields, checkpoints, one entry per body slice and the scanned parts.
-fn metadata_bytes(head: usize, fields: usize, size: usize, slices: usize, parts: usize) -> usize {
-    1024 + head
-        + 192 * fields
-        + 8 * point_count(size)
-        + 128 * slices.max(1)
-        + parts * size_of::<Part>()
+// The caller owns the source and any scatter table. The relay retains
+// only one handle, the request head, checkpoints and parts.
+fn metadata_bytes(head: usize, fields: usize, size: usize, checks: usize, parts: usize) -> usize {
+    1024 + head + 192 * fields + 8 * point_count(size) + checks + parts * size_of::<Part>()
 }
 
-/// Slices of a body that `largest_body` assumes at least, and the request
-/// head (encoded OPEN fields) and header fields it allows for.
-pub(super) const SLICE: usize = 16 << 10;
 const HEAD: usize = 64 << 10;
 const FIELDS: usize = 128;
 
 // The largest body whose charges fit the pools on their own, whatever its
-// content: as many parts as its size allows, a full head, slices of SLICE
+// content: as many parts as its size allows, a full head, positional reads
 // (uplink.md §8: encoding no longer depends on the body size).
 pub(super) fn largest_body(limits: Memory) -> usize {
     let fits = |size: usize| {
-        let worst = metadata_bytes(HEAD, FIELDS, size, size.div_ceil(SLICE), max_parts(size));
-        worst <= limits.metadata && scan_bytes(size) <= limits.work
+        let worst = metadata_bytes(
+            HEAD,
+            FIELDS,
+            size,
+            upload::check_bytes(size),
+            max_parts(size),
+        );
+        worst <= limits.metadata && scan_bytes(size, true) <= limits.work
     };
     let (mut low, mut high) = (0, crate::dedup::MAX_BODY);
     if fits(high) {
@@ -160,8 +164,6 @@ fn prepare(
     shared: &Shared,
     limits: Memory,
 ) -> Result<Pending, Cause> {
-    ensure(size <= crate::dedup::MAX_BODY, "upload exceeds body limit")
-        .because(Reason::RelayBodyLimit)?;
     a.headers.retain(|name, _| {
         !matches!(
             name.as_str(),
@@ -187,43 +189,34 @@ fn prepare(
         base: Base::None,
         points: Points::default(),
     };
+    let head = open.encoded_len().because(Reason::RelayBodyLimit)?;
+    let (hash, points, parts, checks) =
+        upload::scan_source(&*a.body, size).because(Reason::RelaySource)?;
+    open.hash = hash;
+    open.points = points;
     let cost = metadata_bytes(
-        open.encoded_len().because(Reason::RelayBodyLimit)?,
+        head,
         open.headers.capacity(),
         size,
-        a.chunks.len(),
-        0,
+        size_of_val(&*checks),
+        parts.len(),
     );
-    let parts;
-    if size == 0 {
-        a.chunks = vec![Bytes::new()];
-        open.hash = *blake3::hash(b"").as_bytes();
-        parts = Parts::default();
-    } else {
-        (open.hash, open.points, parts) = upload::scan(&a.chunks).because(Reason::RelayInternal)?;
-    }
     // One holding, so a tenant that holds nothing takes even the largest
     // body's metadata whenever the pool has room (budget::Room).
     let budget = &shared.budget;
     let metadata = budget
         .describing
-        .try_take(
-            &budget.metadata,
-            limits.metadata,
-            a.tenant,
-            cost + size_of_val(&*parts),
-        )
+        .try_take(&budget.metadata, limits.metadata, a.tenant, cost)
         .because(Reason::RelayMetadata)?;
     let metadata = Arc::new(metadata);
     Ok(Pending {
         open,
         parts,
-        source: Arc::new(
-            a.chunks
-                .into_iter()
-                .map(|data| crate::held_bytes(data, (hold.clone(), metadata.clone())))
-                .collect(),
-        ),
+        source: Arc::new(Backing {
+            body: a.body,
+            checks,
+            guard: Arc::new((hold, metadata.clone())),
+        }),
         _metadata: metadata,
     })
 }
@@ -294,14 +287,25 @@ fn prepare_upload(
     };
     open.base = plan.base;
     let source = &pending.source;
-    let bound = upload::bound(open, source.len(), &plan).because(Reason::RelayBodyLimit)?;
+    let bound = upload::bound(open, source.slices(), &plan).because(Reason::RelayBodyLimit)?;
     work.shrink(2048 + plan.ops.capacity() * size_of::<crate::dedup::Op>());
     if plan.base != Base::Ask && bound as usize > DIRECT_UPLOAD {
         return Ok((pending, Prepared::Large(plan, bound, work)));
     }
     let permit = encoding_credit(shared, limits, &pending, &plan, Some(bound), work)?;
-    let upload = Upload::encode(id, &pending.open, source, plan).because(Reason::RelayInternal)?;
+    let upload = Upload::direct(id, &pending.open, source.clone(), plan).map_err(encode_error)?;
     Ok((pending, Prepared::Small(upload, permit)))
+}
+
+fn encode_error(error: io::Error) -> Cause {
+    if error.get_ref().is_some_and(|e| e.is::<upload::ReadError>()) {
+        Cause::new(Reason::RelaySource)
+    } else {
+        Cause {
+            reason: Reason::RelayInternal,
+            detail: crate::context(&error, "upload encoding failed"),
+        }
+    }
 }
 
 pub(super) struct Encoding {
@@ -337,14 +341,20 @@ fn encoding_credit(
         128 << 10
     };
     let open = pending.open.encoded_len().because(Reason::RelayBodyLimit)?;
-    work.grow(limits.work, scratch + 4 * open + 2 * UPLOAD_BLOCK)
+    let window = if plan.base == Base::Ask {
+        0
+    } else {
+        pending.source.scratch(pending.open.size)
+    };
+    work.grow(limits.work, window + scratch + 4 * open + 2 * UPLOAD_BLOCK)
         .because(Reason::RelayWork)?;
     Ok(Encoding { _wire: wire, work })
 }
 
 struct Grant {
+    failed: oneshot::Sender<Cause>,
     open: Open,
-    source: Arc<Vec<Bytes>>,
+    source: Arc<Backing>,
     plan: Plan,
     bound: u32,
     permit: Encoding,
@@ -369,10 +379,11 @@ fn reserve_body(
         meter.first(true);
         yield bytes;
         let Ok(grant) = grant.await else { return };
-        let Grant {open,source,plan,bound,permit,budget,limit}=grant;
+        let Grant {open,source,plan,bound,permit,budget,limit,failed}=grant;
         // Stream the body: each block holds encoded credit, within the
         // tenant's share, only until h2 has written it (uplink.md §8).
-        let (encoded, mut encoder) = Encoder::new(id, &open, &source, plan)?;
+        let blocking = !source.checks.is_empty();
+        let (encoded, mut encoder) = Encoder::new(id, &open, source, plan)?;
         let header = Frame::encoded_len(id, 8 + encoded.len());
         let rest = (bound as usize).checked_sub(header).ok_or_else(|| invalid("OPEN exceeds RESERVE"))?;
         let permit = Arc::new(permit.work);
@@ -388,7 +399,32 @@ fn reserve_body(
         }
         loop {
             if stop.is_cancelled() {return}
-            let Some(block) = encoder.next()? else {break};
+            // At most one job in flight. Keep work credit even if h2
+            // drops the stream while a source read is blocked.
+            let result = if blocking {
+                let held = permit.clone();
+                let job = tokio::task::spawn_blocking(move || {
+                    let result = encoder.next();
+                    (encoder, result, held)
+                }).await;
+                let Ok((next, result, _held)) = job else {
+                    let _ = failed.send(Cause::new(Reason::RelayInternal));
+                    return
+                };
+                encoder = next;
+                result
+            } else {
+                encoder.next()
+            };
+            let block = match result {
+                Ok(Some(block)) => block,
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = failed.send(encode_error(error));
+                    return
+                }
+            };
+            if stop.is_cancelled() {return}
             let wire = tokio::select! {
                 wire = budget.encoding.take(&budget.encoded, limit, open.tenant, block.bytes.len().min(limit)) => wire,
                 _ = stop.cancelled() => return,
@@ -512,10 +548,15 @@ async fn uploads(
 ) -> Result<(), Cause> {
     let size = meter.size;
     let limits = meter.limits;
+    ensure(size <= crate::dedup::MAX_BODY, "upload exceeds body limit")
+        .because(Reason::RelayBodyLimit)?;
     let scan = shared
         .budget
         .work
-        .take(limits.work, scan_bytes(size))
+        .take(
+            limits.work,
+            scan_bytes(size, attempt.body.slices().is_none()),
+        )
         .because(Reason::RelayWork)?;
     let attempt_id = meter.id.get();
     let mut input = Input::Initial(method, attempt, hold, scan);
@@ -553,6 +594,7 @@ async fn uploads(
             .because(Reason::RelayLinkLost)?;
         let mut grant = None;
         let mut encoding = None;
+        let (failed, failure) = oneshot::channel();
         let body = match prepared {
             Prepared::Small(upload, permit) => {
                 upload_body(stream.clone(), id, upload, permit, cancel.clone(), None)
@@ -571,7 +613,7 @@ async fn uploads(
                 }
                 .encode();
                 let (tx, rx) = oneshot::channel();
-                grant = Some((tx, plan, bound, work));
+                grant = Some((tx, plan, bound, work, failed));
                 let stop = CancellationToken::new();
                 encoding = Some(stop.clone().drop_guard());
                 reserve_body(
@@ -586,12 +628,23 @@ async fn uploads(
         let _encoding = encoding;
         let ack = conn.post(body).because(Reason::RelayInternal)?;
         tokio::pin!(ack);
+        // Report local read failures before the peer sees the truncated
+        // POST. The successful encoder drops the sender without a value.
+        let failure = async {
+            match failure.await {
+                Ok(cause) => cause,
+                Err(_) => std::future::pending().await,
+            }
+        };
+        tokio::pin!(failure);
         let mut acked = false;
         let mut cancelled = false;
         let mut ready = None;
         let mut state = UploadState::Resend(pending);
         loop {
             let delivery = tokio::select! {
+                biased;
+                cause=&mut failure=>return Err(cause),
                 _=cancel.cancelled(),if !cancelled=>{
                     cancelled=true;
                     conn.cancel(id,&stream);
@@ -628,7 +681,7 @@ async fn uploads(
                     let pending = state
                         .resend()
                         .ok_or_else(|| protocol("ADMIT after release"))?;
-                    let (tx, plan, bound, work) = grant
+                    let (tx, plan, bound, work, failed) = grant
                         .take()
                         .ok_or_else(|| protocol("ADMIT without RESERVE"))?;
                     if cancel.is_cancelled() {
@@ -636,6 +689,7 @@ async fn uploads(
                     }
                     let permit = encoding_credit(&shared, limits, pending, &plan, None, work)?;
                     tx.send(Grant {
+                        failed,
                         open: pending.open.clone(),
                         source: pending.source.clone(),
                         plan,

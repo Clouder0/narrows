@@ -32,7 +32,7 @@ fn codes_round_trip_and_unknown_or_local_codes_are_errors() {
             "{code:#x}"
         );
     }
-    assert_eq!(Reason::COUNT, 47);
+    assert_eq!(Reason::COUNT, 48);
 }
 
 #[test]

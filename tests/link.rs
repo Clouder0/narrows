@@ -143,7 +143,7 @@ async fn roundtrip(mtls: bool) {
                 headers,
                 target: target.into(),
                 path: format!("/{path}").parse().unwrap(),
-                chunks: vec![data.slice(..1), data.slice(1..)],
+                body: std::sync::Arc::new(vec![data.slice(..1), data.slice(1..)]),
             };
             client.send(attempt, std::sync::Arc::new(()))
         };

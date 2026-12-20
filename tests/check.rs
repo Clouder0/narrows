@@ -87,7 +87,7 @@ async fn check_reports_turns_hits_mismatch_and_silence() {
                 headers: Default::default(),
                 tenant: 1,
                 session: None,
-                chunks: vec!["probe".into()],
+                body: std::sync::Arc::new(bytes::Bytes::from("probe")),
             };
             if probe.send(attempt, std::sync::Arc::new(())).await.is_ok() {
                 break;

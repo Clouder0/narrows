@@ -25,7 +25,7 @@ fn attempt(tenant: i64, data: Bytes) -> Attempt {
         tenant,
         session: Some(0x102030405060708),
         headers,
-        chunks: vec![data.slice(..7), data.slice(7..)],
+        body: Arc::new(vec![data.slice(..7), data.slice(7..)]),
     }
 }
 

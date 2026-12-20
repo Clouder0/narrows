@@ -119,6 +119,21 @@ impl Peer {
         hold: Arc<dyn Send + Sync>,
         uplink: Option<Uplink>,
     ) -> tokio::task::JoinHandle<Reply> {
+        self.send_source(
+            tenant,
+            hold,
+            uplink,
+            Arc::new(vec![self.data.slice(..121), self.data.slice(121..)]),
+        )
+    }
+
+    fn send_source(
+        &self,
+        tenant: i64,
+        hold: Arc<dyn Send + Sync>,
+        uplink: Option<Uplink>,
+        body: Arc<dyn Source>,
+    ) -> tokio::task::JoinHandle<Reply> {
         let relay = self.relay.clone();
         let attempt = Attempt {
             target: "127.0.0.1:1".parse().unwrap(),
@@ -126,7 +141,7 @@ impl Peer {
             headers: HeaderMap::new(),
             tenant,
             session: Some(17),
-            chunks: vec![self.data.slice(..121), self.data.slice(121..)],
+            body,
         };
         tokio::spawn(async move {
             relay
@@ -252,7 +267,19 @@ async fn colliding_part_misses_once_and_the_repaired_hint_copies() {
             part.hash = new[1].hash;
         }
         let before = peer.relay.stats().traffic();
-        let task = peer.attempt(tenant, Arc::new(()));
+        struct Counting(Bytes, AtomicU64);
+        impl Source for Counting {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(offset, 0);
+                self.1.fetch_add(1, Relaxed);
+                self.0.read_at(offset, buf)
+            }
+        }
+        let source = Arc::new(Counting(peer.data.clone(), AtomicU64::default()));
+        let task = peer.send_source(tenant, Arc::new(()), None, source.clone());
         let mut missed = false;
         loop {
             // Bridge actual relay frames into the real inner and HTTP gate.
@@ -294,6 +321,7 @@ async fn colliding_part_misses_once_and_the_repaired_hint_copies() {
             missed = true;
         }
         assert_eq!(missed, turn == 1);
+        assert_eq!(source.1.load(Relaxed), if missed { 3 } else { 2 });
         let reply = task.within("the relay response").await.unwrap().unwrap();
         assert_eq!(bytes(reply).await, "ok");
         assert_eq!(
@@ -881,5 +909,69 @@ async fn stage_admit_and_remote_exclude_base_and_ready_delays() {
             assert_eq!(h.count(), 1);
             assert_eq!(h.snapshot()[13], delay * 1000);
         }
+    }
+}
+
+#[tokio::test]
+async fn rejected_window_never_reaches_the_wire_or_ends_the_body() {
+    struct Unstable {
+        data: Bytes,
+        reads: AtomicU64,
+        short: bool,
+        runtime: std::thread::ThreadId,
+    }
+    impl Source for Unstable {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            assert_ne!(std::thread::current().id(), self.runtime);
+            let n = self.data.read_at(offset, buf)?;
+            if offset == 0 {
+                self.reads.fetch_add(1, Relaxed);
+            }
+            if self.reads.load(Relaxed) == 2 && offset == 65536 {
+                if self.short {
+                    return Ok(n - 1);
+                }
+                buf[0] ^= 1;
+            }
+            Ok(n)
+        }
+    }
+    for short in [true, false] {
+        let mut peer = Peer::new().await;
+        let mut data = vec![0; 3 * 65536];
+        blake3::Hasher::new().finalize_xof().fill(&mut data);
+        peer.data = data.into();
+        let source = Arc::new(Unstable {
+            data: peer.data.clone(),
+            reads: AtomicU64::default(),
+            short,
+            runtime: std::thread::current().id(),
+        });
+        let task = peer.send_source(1, Arc::new(()), None, source.clone());
+        let (ask, _, _) = peer.next().await;
+        peer.reply(BASE, ask, Bytes::new());
+        let reserve = peer.open.recv().within("RESERVE").await.unwrap();
+        assert_eq!(reserve[0].0, RESERVE);
+        peer.reply(ADMIT, reserve[0].1, Bytes::new());
+        let sent = peer.open.recv().within("truncated POST").await.unwrap();
+        assert_eq!(sent[0].0, OPEN);
+        let mut n = 0;
+        for frame in &sent[1..] {
+            assert_eq!(frame.0, BODY);
+            n += upload::charge(&frame.2) - 1;
+        }
+        assert!((1..=65536).contains(&n), "{n} literal bytes escaped");
+        let error = task
+            .within("second read failure")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.reason(), Some(Reason::RelaySource));
+        assert_eq!(source.reads.load(Relaxed), 2);
+        assert_eq!(peer.relay.shared.budget.work.used(), 0);
+        assert_eq!(peer.relay.shared.budget.metadata.used(), 0);
     }
 }

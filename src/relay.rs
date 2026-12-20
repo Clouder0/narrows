@@ -1,4 +1,4 @@
-//! Embedded relay. Only the final scatter/gather bytes participate
+//! Embedded relay. Only the final body bytes participate
 //! in dedup. One mTLS connection per outer, shared by all caller runtimes.
 use crate::{
     Body, Tls, ensure,
@@ -30,6 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::budget::RelayMemory as Memory;
 pub use crate::budget::{Budget, Charge, Full, Pool};
+mod source;
+pub use source::Source;
 mod status;
 pub use status::{Attempts, Snapshot};
 mod traffic;
@@ -163,8 +165,8 @@ pub struct Attempt {
     pub tenant: i64,
     /// Optional opaque session value. It does not participate in base selection.
     pub session: Option<u64>,
-    /// Ordered request body slices. The relay may retain them until upload completion.
-    pub chunks: Vec<Bytes>,
+    /// Final request body. The relay retains this handle through possible resends.
+    pub body: Arc<dyn Source>,
 }
 
 type Reply = Result<http::Response<Body>, Error>;
@@ -383,7 +385,7 @@ impl Relay {
     pub async fn save(&self) {
         self.shared.save().await
     }
-    /// Send a POST with the default upload deadline. Keep `hold` alive with the body slices.
+    /// Send a POST with the default upload deadline. Keep `hold` alive with the body source.
     /// Dropping the future or unread response cancels the attempt.
     pub async fn send(&self, attempt: Attempt, hold: Arc<dyn Send + Sync>) -> Reply {
         self.send_until(attempt, hold, Instant::now() + DEFAULT_DEADLINE, None)
@@ -447,7 +449,7 @@ impl Relay {
             status::Completion::new(shared.stats.outcomes.clone(), AttemptId::next(), tenant);
         let meter = Meter::new(
             &shared.stats,
-            attempt.chunks.iter().map(Bytes::len).sum(),
+            usize::try_from(attempt.body.len()).unwrap_or(usize::MAX),
             reporting,
             self.limits,
             outcome.attempt,
@@ -647,10 +649,9 @@ fn restore(
     })
 }
 
-/// The largest request body a relay node with `memory_bytes` always accepts,
-/// whatever its content, when it comes in slices of at least 16 KiB with a
-/// request head up to 64 KiB and 128 header fields. Embedding applications
-/// admit no larger body; one may fail `relay_oversize`.
+/// The largest body whose scan and metadata fit on an otherwise idle
+/// relay for any content, with a 64 KiB head and 128 header fields.
+/// Larger bodies up to [MAX_BODY] can fit with fewer parts.
 pub fn largest_body(memory_bytes: usize) -> io::Result<usize> {
     Ok(transfer::largest_body(Memory::new(memory_bytes, 1)?))
 }

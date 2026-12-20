@@ -124,6 +124,7 @@ batching and outer downlink regrouping. No metric shows a per-hop duration.
 | `relay_verify` | error | MISS on the whole-body resend | `detail`, inner handover lines. A correctness alarm. |
 | `relay_internal` | error | the relay's preparation or attempt task panicked, or its encoder failed | `detail`. A bug. |
 | `relay_after_release` | error | a disconnect-class reason after the relay yielded the upload's END (or after HEADERS): the upstream may have the request (`detail` = the original reason) | `detail`'s row. Never retried, so the upstream is not called twice. |
+| `relay_source` | error | request source read failed, returned a short count or changed between passes | Check the embedding application’s source lifetime and storage. |
 
 **Outer (codes 0x10–0x1f)**
 

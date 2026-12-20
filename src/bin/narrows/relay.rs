@@ -213,7 +213,7 @@ impl Proxy {
             headers: parts.headers,
             tenant,
             session,
-            chunks,
+            body: Arc::new(chunks),
         };
         let deadline = Instant::now() + relay::DEFAULT_DEADLINE;
         // Link accounting can finish on either side of the HTTP body. Log

@@ -610,3 +610,72 @@ async fn restored_events_reach_the_caller_before_a_cooperative_yield() {
     }
     assert_eq!(received, expected);
 }
+
+#[tokio::test]
+async fn a_stopped_attempt_keeps_credit_through_the_last_blocking_read() {
+    struct Paused {
+        data: Bytes,
+        entered: tokio::sync::Notify,
+        resume: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Source for Paused {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            if offset == 0 {
+                self.entered.notify_one();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("resume read");
+            }
+            self.data.read_at(offset, buf)
+        }
+    }
+    let mut peer = Peer::new().await;
+    let (resume, receiver) = std::sync::mpsc::channel();
+    let source = Arc::new(Paused {
+        data: peer.data.clone(),
+        entered: Default::default(),
+        resume: Mutex::new(receiver),
+    });
+    let hold = Arc::new(());
+    let (uplink, counter) = Uplink::new(Arc::new(()));
+    let task = peer.send_source(1, hold.clone(), Some(uplink), source.clone());
+    source.entered.notified().within("first pass read").await;
+    // The same scatter scan as no_work_credit_before_scan..., plus
+    // one read buffer and two full prefix digests.
+    let budget = peer.relay.shared.budget.clone();
+    assert_eq!(peer.data.len(), 100004);
+    assert_eq!(budget.work.used(), 216704 + (64 << 10) + 2 * 32);
+    resume.send(()).unwrap();
+    let (ask, open, _) = peer.next().await;
+    peer.reply(BASE, ask, Bytes::new());
+    let reserve = peer.open.recv().within("RESERVE").await.unwrap();
+    peer.reply(ADMIT, reserve[0].1, Bytes::new());
+    source.entered.notified().within("second pass read").await;
+    let frozen = counter.stop();
+    assert_eq!(
+        task.within("stopped attempt")
+            .await
+            .unwrap()
+            .unwrap_err()
+            .outcome(),
+        Outcome::Cancelled
+    );
+    // The one-op literal plan has the same OPEN length as ASK.
+    let plan = 2048 + size_of::<crate::dedup::Op>();
+    let codec = (256 << 10) + 4 * open.encoded_len().unwrap() + 2 * crate::queue::UPLOAD_BLOCK;
+    assert_eq!(budget.work.used(), plan + codec + (96 << 10));
+    assert!(budget.metadata.used() > 0);
+    assert!(Arc::strong_count(&hold) > 1);
+    resume.send(()).unwrap();
+    wait_while("last encoder and source credit", || {
+        budget.work.used() + budget.metadata.used() + budget.encoded.used() > 0
+            || Arc::strong_count(&hold) > 1
+    })
+    .await;
+    assert_eq!(counter.bytes(), frozen);
+}
