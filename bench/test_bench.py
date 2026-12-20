@@ -1,16 +1,92 @@
 """Small counter-examples for the accounting boundaries."""
 
+import io
 import json
 import struct
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 from itertools import islice
 from pathlib import Path
+from unittest.mock import patch
 
 import machine
 import run
 import wire
 from corpus import TOKENS, Case, session
+
+
+class BaselineTests(unittest.TestCase):
+    def setUp(self):
+        # Replay a checked-in serial capture as both arms, varying only live measurements.
+        fixture = run.HERE / "results" / "2026-12-20-6aed03314645.jsonl"
+        self.facts = json.loads(fixture.read_text().splitlines()[0])
+        (b,) = self.facts["cases"]
+        self.facts["cases"].insert(0, dict(deepcopy(b), variant="A"))
+        b["live_down_B_tok"]["wan"] += 1
+        b["rounds"][0]["live_disk_B_req"] += 1
+        self.b = b["counters"]
+
+    def compare(self, *options):
+        # Keep argument parsing, JSON output, summary and exit status on the real path.
+        output = io.StringIO()
+        errors = io.StringIO()
+        machine.SCRATCH.mkdir(exist_ok=True, mode=0o700)
+        with (
+            tempfile.TemporaryDirectory(dir=machine.SCRATCH) as tmp,
+            patch.object(run, "HERE", Path(tmp)),
+            patch.object(run, "command", return_value=json.dumps({"target_directory": tmp})),
+            patch.object(machine, "placement", return_value=({}, [])),
+            patch.object(run, "bench", return_value=self.facts),
+            patch("sys.argv", ["run.py", "quick", "--baseline", tmp, *options]),
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            try:
+                status = run.main()
+            except SystemExit as error:
+                return error.code, errors.getvalue()
+        _, report = output.getvalue().split("\n", 1)
+        return status, report
+
+    def test_lost_hit(self):
+        for hop in ("relay", "wan"):
+            self.b[hop]["hits"] -= 1
+        self.b["logs"][0]["hits"] -= 1
+        status, report = self.compare()
+        self.assertEqual(status, 1)
+        self.assertIn("unexpected hits: 93 -> 92", report)
+
+    def test_only_declared_fields_pass(self):
+        self.b["wan"]["ir_bytes"] += 1
+        self.b["wan"]["up_bytes"] += 1
+        self.b["wan"]["ir_B_tok"] = self.b["wan"]["ir_bytes"] / self.b["tokens"]
+        self.b["wan"]["up_B_req"] = self.b["wan"]["up_bytes"] / self.b["requests"]
+        status, report = self.compare("--expect-change", "wan.ir_bytes")
+        self.assertEqual(status, 1)
+        self.assertIn("unexpected wan.up_bytes: 2000110 -> 2000111", report)
+        status, report = self.compare("--expect-change", "wan.ir_bytes,wan.up_bytes")
+        self.assertEqual(status, 0)
+        self.assertIn("A/B equal counters False", report)
+        self.assertIn("expected wan.ir_bytes: 79402 -> 79403", report)
+        self.assertIn("expected wan.up_bytes: 2000110 -> 2000111", report)
+
+    def test_live_noise_and_strict_bytes(self):
+        self.assertEqual(self.compare()[0], 0)
+        self.b["disk_bytes"] += 1
+        self.b["relay"]["plain_bytes"] += 1
+        self.b["disk_B_req"] = self.b["disk_bytes"] / self.b["requests"]
+        self.b["relay"]["plain_B_tok"] = self.b["relay"]["plain_bytes"] / self.b["tokens"]
+        status, report = self.compare("--expect-change", "wan.plain_bytes")
+        self.assertEqual(status, 1)
+        self.assertIn("unexpected disk_bytes", report)
+        self.assertIn("unexpected relay.plain_bytes", report)
+
+    def test_unknown_field(self):
+        status, report = self.compare("--expect-change", "wan.*")
+        self.assertEqual(status, 2)
+        self.assertIn("unknown --expect-change field", report)
 
 
 class BenchTests(unittest.TestCase):

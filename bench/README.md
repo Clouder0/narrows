@@ -5,10 +5,28 @@ Each run prints JSON and a table, appending the JSON to `bench/results/<UTC-date
 Use `--seed 335`, `--rpm N` per relay or repeated `--cores driver=8,10 --cores inner=12 --cores relay0=14`. Other roles are upstream, outer and relay1–3.
 Allow five physical cores (eight for scale). On shared hosts run the entire command under the host load lock. The driver checks physical cores within its inherited CPU affinity. Set `NARROWS_LOAD_FD` to an inherited lock descriptor to pass it to child services. Set `NARROWS_TEST_DIR` to choose scratch space (default `/var/tmp`). Busy rows give Unix time and CPU % in busy_cpus order including siblings.
 
-* **quick** runs three timed rounds on fresh stacks. Add `--baseline DIR` for ABABAB with a compatible `narrows` executable in DIR as A and this build as B. Compare counters exactly and paired timings against within-build spread.
+* **quick** runs three timed rounds on fresh stacks. Add `--baseline DIR` for ABABAB with a compatible `narrows` executable in DIR as A and this build as B. Compare paired timings against within-build spread. The [counter check](#baseline-counters) runs after the timed rounds.
 * **scale** offers 3,600 RPM each to 1/2/4 independent relays on one tenant and one outer/inner. Sessions stay on one relay. The shared tenant routes all requests to one WAN lane.
 * **link** runs inner and its upstream in a separate [netlab](netlab.py) host, across a 50 ms RTT, 30 Mbps link shaped by kernel netem on a router namespace, with BBR and the production TCP settings on both ends. Rows list netlab's link checks per pass; a failed check is a `profile_mismatch` and the run exits 1. Without unprivileged user namespaces it says which sysctl to change and falls back to an asyncio byte pacer (`shaping=pacer`), which shows behaviour but cannot judge link targets. Other scenarios use loopback with a 1 Gbps outer cap.
 * **protocols** compares Chat, Messages and Responses with identical generated text, each against plain zstd on its own SSE. Responses uses the larger Codex requests, so compare only response bytes across protocols.
+
+### Baseline counters
+
+With `--baseline`, any unexpected change in the serial replay exits 1 after the report is saved.
+For example, `just bench quick --baseline /path/to/base --expect-change relay.up_bytes,wan.up_bytes`
+allows the two uplink totals to change. A lost hit or a different disk total still fails.
+The table lists each changed field with both values and whether it was expected.
+JSON records the same differences in `counter_changes` and keeps `equal_counters` false even for expected changes.
+
+Use exact field names. Byte counts use integer totals before division by requests or tokens.
+
+* `relay.up_bytes`, `relay.ir_bytes`, `relay.plain_bytes`, `wan.up_bytes`, `wan.ir_bytes`, `wan.plain_bytes`
+* `hits`, `base`, `miss`, `full_resends`, `delta_tokens` (shared across hops), `disk_bytes`
+
+The workload must match. Each arm must independently pass the hop, log and content checks.
+Live downlink and disk measurements, timings and process samples can vary.
+
+### Workload and measurements
 
 The [generator](corpus/__init__.py) uses no captures. Target means are 471/1437/1103 KiB per request and 7/27.6/43 KiB growth for CC, Codex and CC with images.
 Each session starts mid-context, grows for 32 calls with read tools, generated code and optional base64 PNGs. One synthetic token is four characters. Each SSE has 512 text deltas in four bursts spaced 4 ms apart.

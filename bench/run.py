@@ -27,6 +27,27 @@ from machine import HOST
 from stack import HERE, manifest, running
 from wire import measure, require
 
+# Both hops and the relay logs are checked against each other during capture.
+# Compare each independent count once, using totals before division or rounding.
+SHARED_COUNTS = ("hits", "full_resends", "base", "miss", "delta_tokens")
+HOP_BYTES = {
+    f"{hop}.{key}": (hop, key)
+    for hop in ("relay", "wan")
+    for key in ("up_bytes", "ir_bytes", "plain_bytes")
+}
+CHANGEABLE = (*SHARED_COUNTS, *HOP_BYTES, "disk_bytes")
+
+
+def strict_counters(counters):
+    return {
+        **{key: counters["relay"][key] for key in SHARED_COUNTS},
+        **{name: counters[hop][key] for name, (hop, key) in HOP_BYTES.items()},
+        **{
+            key: counters[key]
+            for key in ("disk_bytes", "requests", "request_bytes", "tokens", "plan_sha256")
+        },
+    }
+
 
 def now():
     return datetime.now(UTC).isoformat(timespec="milliseconds")
@@ -167,7 +188,7 @@ async def capture(stack, sessions, rpm, plan):
         require(
             stable["relay"][metric] == sum(r[metric] for r in logs), f"relay log mismatch: {metric}"
         )
-    for metric in ("hits", "full_resends", "base", "miss", "delta_tokens"):
+    for metric in SHARED_COUNTS:
         require(stable["relay"][metric] == stable["wan"][metric], f"hop mismatch: {metric}")
     stable.update(
         logs=logs,
@@ -276,9 +297,6 @@ async def bench(args, cores, cpus, bins, shaping, lab):
     finally:
         done.set()
         await sampler
-    if args.baseline:
-        a, b = facts["cases"]
-        facts["equal_counters"] = a["counters"] == b["counters"]
     # A pass on a link that failed netlab's checks measured another network.
     facts["profile_mismatch"] = [
         problem
@@ -296,6 +314,9 @@ def summary(facts):
         print("PROFILE MISMATCH", problem)
     if "equal_counters" in facts:
         print("A/B equal counters", facts["equal_counters"])
+        for name, change in facts["counter_changes"].items():
+            label = "expected" if change["expected"] else "unexpected"
+            print(f"  {label} {name}: {change['A']} -> {change['B']}")
     print(
         "variant shape relays RPM/relay hits%  ↑B/req(relay WAN) ↓IR B/tok(relay WAN) ↓plain(relay WAN) disk B/req BASE MISS resend"
     )
@@ -334,6 +355,11 @@ def main():
     parser.add_argument(
         "--baseline", type=Path, help="quick only, directory with a compatible narrows executable"
     )
+    parser.add_argument(
+        "--expect-change",
+        metavar="FIELD[,FIELD]",
+        help="allow these A/B differences only: " + ", ".join(CHANGEABLE),
+    )
     parser.add_argument("--seed", type=int, default=335)
     parser.add_argument("--rpm", type=int)
     parser.add_argument(
@@ -344,6 +370,13 @@ def main():
         help="driver, upstream, outer, inner or relay0..3",
     )
     args = parser.parse_args()
+    expected = set()
+    if args.expect_change is not None:
+        if not args.baseline:
+            parser.error("--expect-change requires --baseline")
+        expected = set(args.expect_change.split(","))
+        if unknown := expected.difference(CHANGEABLE):
+            parser.error(f"unknown --expect-change field(s): {sorted(unknown)}")
     require(args.rpm is None or args.rpm > 0, "invalid RPM")
     args.scratch = machine.SCRATCH
     args.scratch.mkdir(mode=0o700, exist_ok=True)
@@ -362,6 +395,15 @@ def main():
             lab, shaping = wan(scope)
         with lab.inside("edge") if lab else contextlib.nullcontext():
             facts = asyncio.run(bench(args, cores, cpus, bins, shaping, lab))
+    if args.baseline:
+        a, b = (strict_counters(case["counters"]) for case in facts["cases"])
+        changes = {
+            name: {"A": value, "B": b[name], "expected": name in expected}
+            for name, value in a.items()
+            if value != b[name]
+        }
+        facts["equal_counters"] = not changes
+        facts["counter_changes"] = changes
     path = HERE / "results" / (facts["utc"][:10] + "-" + facts["git"][:12] + ".jsonl")
     path.parent.mkdir(exist_ok=True)
     row = json.dumps(facts, separators=(",", ":"), allow_nan=False)
@@ -370,7 +412,8 @@ def main():
     print(row)
     summary(facts)
     print(f"{path}  {facts['utc']} – {facts['end_utc']}", file=sys.stderr)
-    return 1 if facts["profile_mismatch"] else 0
+    unexpected = any(not change["expected"] for change in facts.get("counter_changes", {}).values())
+    return 1 if facts["profile_mismatch"] or unexpected else 0
 
 
 def wan(scope):
