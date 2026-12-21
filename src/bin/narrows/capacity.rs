@@ -6,8 +6,9 @@
 //! into pools and sizes the outer's handshake pool from it and the open
 //! file limit. A top-level `memory_bytes` in the TOML overrides the limit
 //! (tests, unusual hosts). With neither, the role refuses to start and
-//! names both. Unlike badjack's gateway, host memory (/proc/meminfo) is
-//! not a fallback: the roles share hosts, and each would take all of it.
+//! names both. As in badjack's gateway, the host's memory (/proc/meminfo)
+//! bounds a cgroup limit wider than the machine; unlike there, it is not a
+//! limit on its own: the roles share hosts, and each would take all of it.
 use std::{fmt, path::Path};
 
 const MIB: usize = 1 << 20;
@@ -108,8 +109,28 @@ pub fn limit() -> Option<usize> {
     #[cfg_attr(fuzzing, allow(unreachable_code))]
     {
         let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-        limit_in(Path::new("/sys/fs/cgroup"), &groups)
+        let host = std::fs::read_to_string("/proc/meminfo").ok();
+        bounded(
+            limit_in(Path::new("/sys/fs/cgroup"), &groups),
+            host.as_deref().and_then(mem_total),
+        )
     }
+}
+
+// A cgroup limit, at most the host's memory. ProcSubset=pid can hide
+// /proc/meminfo; the cgroup limit then stands alone.
+fn bounded(cgroup: Option<usize>, host: Option<usize>) -> Option<usize> {
+    Some(cgroup?.min(host.unwrap_or(usize::MAX)))
+}
+
+fn mem_total(meminfo: &str) -> Option<usize> {
+    let kib = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+    kib.trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<usize>()
+        .ok()?
+        .checked_mul(1024)
 }
 
 // cgroup v2 only: its line is "0::<path>". "max" and unreadable files set
@@ -135,9 +156,6 @@ pub fn files_and_cores() -> (Option<u64>, usize) {
 /// `narrows <role> capacity FILE`: what this unit's limits give the role,
 /// as JSON, without binding a socket, dialing or opening the store.
 pub fn print(role: &str, path: &str) -> Result<(), crate::Error> {
-    if role == "outer" {
-        crate::raise_files()?;
-    }
     let text = std::fs::read_to_string(path).map_err(|e| format!("read config: {}", e.kind()))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

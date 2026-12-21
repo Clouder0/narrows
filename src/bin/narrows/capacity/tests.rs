@@ -92,3 +92,17 @@ fn generations_that_coexist_share_the_limit() {
     assert_eq!(beijing.bytes, 755 * MIB);
     assert!(beijing.refused("x").contains("2 times the difference"));
 }
+
+// T-480 review N1, as the gateway's total_memory: a MemoryHigh or slice
+// limit wider than the machine yields the machine; no cgroup limit is
+// still no limit.
+#[test]
+fn the_host_bounds_a_wider_cgroup_limit() {
+    let host = mem_total("MemTotal:        2097152 kB\nMemFree: 1 kB\n");
+    assert_eq!(host, Some(2048 * MIB));
+    assert_eq!(bounded(Some(8192 * MIB), host), Some(2048 * MIB));
+    assert_eq!(bounded(Some(384 * MIB), host), Some(384 * MIB));
+    assert_eq!(bounded(Some(384 * MIB), None), Some(384 * MIB));
+    assert_eq!(bounded(None, host), None);
+    assert_eq!(mem_total("MemFree: 1 kB\n"), None);
+}

@@ -171,39 +171,54 @@ async fn status_prints_the_admin_json_and_fails_on_an_error_status() {
 
 // T-434 review n1: the outer's handshake pool is half the soft open file
 // limit, so the outer raises the soft limit to the hard one at start.
+// T-480 review N2: every role does, so LimitNOFILE is the one number; the
+// relay stands for the relay and inner, which share the start path.
 #[test]
-fn the_outer_raises_its_open_file_limit_to_the_hard_limit() {
+fn each_role_raises_its_open_file_limit_to_the_hard_limit() {
     let dir = support::Temp::create();
     let root = &dir.0;
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     std::fs::write(root.join("node.pem"), cert.cert.pem()).unwrap();
     std::fs::write(root.join("node.key"), cert.signing_key.serialize_pem()).unwrap();
+    let tls = "[tls]\ncert='node.pem'\nkey='node.key'\nca='node.pem'\n";
     std::fs::write(
         root.join("outer.toml"),
-        "listen='127.0.0.1:0'\nwan_listen='127.0.0.1:0'\nmemory_bytes=1073741824\ntunnel=true\n\
-         [tls]\ncert='node.pem'\nkey='node.key'\nca='node.pem'\n",
+        format!("listen='127.0.0.1:0'\nwan_listen='127.0.0.1:0'\nmemory_bytes=1073741824\ntunnel=true\n{tls}"),
     )
     .unwrap();
-    let mut child = support::spawn(
-        Command::new("sh")
-            .args(["-c", "ulimit -Sn 256 && exec \"$0\" outer outer.toml", BIN])
-            .current_dir(root)
-            .stdout(std::process::Stdio::piped()),
-    );
-    let lines = support::Lines::new(child.stdout.take().unwrap(), |_| {});
-    lines.next("the outer's relay address");
-    lines.next("the outer's WAN address");
-    let limits = std::fs::read_to_string(format!("/proc/{}/limits", child.id())).unwrap();
-    let files: Vec<&str> = limits
-        .lines()
-        .find(|l| l.starts_with("Max open files"))
-        .unwrap()
-        .split_whitespace()
-        .skip(3)
-        .take(2)
-        .collect();
-    assert_eq!(
-        files[0], files[1],
-        "soft and hard open file limits: {files:?}"
-    );
+    std::fs::write(
+        root.join("relay.toml"),
+        format!("listen='127.0.0.1:0'\nouter='127.0.0.1:1'\nmemory_bytes=268435456\nmax_body_bytes=1024\n{tls}[[routes]]\nprefix='/'\ntarget='http://127.0.0.1:2'\n"),
+    )
+    .unwrap();
+    for (role, addresses) in [("outer", 2), ("relay", 1)] {
+        let mut child = support::spawn(
+            Command::new("sh")
+                .args([
+                    "-c",
+                    "ulimit -Sn 256 && exec \"$0\" \"$1\" \"$1.toml\"",
+                    BIN,
+                    role,
+                ])
+                .current_dir(root)
+                .stdout(std::process::Stdio::piped()),
+        );
+        let lines = support::Lines::new(child.stdout.take().unwrap(), |_| {});
+        for _ in 0..addresses {
+            lines.next(&format!("the {role}'s address"));
+        }
+        let limits = std::fs::read_to_string(format!("/proc/{}/limits", child.id())).unwrap();
+        let files: Vec<&str> = limits
+            .lines()
+            .find(|l| l.starts_with("Max open files"))
+            .unwrap()
+            .split_whitespace()
+            .skip(3)
+            .take(2)
+            .collect();
+        assert_eq!(
+            files[0], files[1],
+            "{role}: soft and hard open file limits: {files:?}"
+        );
+    }
 }

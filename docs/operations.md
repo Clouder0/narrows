@@ -63,7 +63,7 @@ closes the connection. Each place then costs at most 64 KiB, and
 ([Run under systemd](#run-under-systemd)).
 `narrows_outer_handshakes` shows the pool, `narrows_outer_handshakes_limit`
 its places and `narrows_outer_handshakes_evicted_total` the evictions. The
-outer raises its soft open file limit to the hard one at start. If you know
+outer, like every role, raises its soft open file limit to the hard one at start. If you know
 your relays' and inner's addresses, also allow only those at a firewall in
 front of both ports.
 
@@ -146,15 +146,16 @@ Each process logs to stderr, which journald collects.
 `Restart=on-failure` matters for the inner: if its worker dies, the parent
 exits with an error and systemd starts it again.
 
-Set `MemoryHigh` on each unit; that is the one number per role. Set
-`LimitNOFILE` for the sockets the role needs (as above); the outer raises
-its soft open file limit to the hard one, and its handshake pool follows
-from that and its memory. Each role sizes itself from these limits when it
-starts:
+Set `MemoryHigh` on each unit; that is the one number per role for
+memory. `LimitNOFILE` is the one for sockets: every role raises its soft
+open file limit to the hard one at start, and the outer's handshake pool
+follows from it and from memory. Each role sizes itself from these limits
+when it starts:
 
 - The memory limit L is the lowest `memory.high` or `memory.max` of the
   unit's cgroup and every slice above it (systemd's `MemoryHigh` and
-  `MemoryMax`). `memory_bytes` = L − 128 MiB on the outer and relay, and
+  `MemoryMax`), and at most the host's memory (`MemTotal`, as badjack's
+  gateway reads it). `memory_bytes` = L − 128 MiB on the outer and relay, and
   (L − 128 MiB) / 2 on the inner, whose old worker keeps its budget beside
   the new one's during a handover: everything that can run at once fits L.
   The 128 MiB is what the
@@ -164,7 +165,7 @@ starts:
   charges it to the unit) and, on the inner, the store index and page
   cache. A top-level `memory_bytes` in the TOML overrides the limit. With
   neither, the role refuses to start and says what to set.
-- The outer's handshake pool has half the soft open file limit in places,
+- The outer's handshake pool has half the open file limit in places,
   at most a quarter of `memory_bytes` at 64 KiB each, and at most 4096; at
   least 16. `memory_bytes` reserves 64 KiB for each place, so a
   handshake flood and full transfer pools together stay within

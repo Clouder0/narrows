@@ -71,13 +71,17 @@ fn main() -> Result<(), Error> {
             return worker(config);
         }
         (role @ ("inner" | "outer" | "relay"), [command, path]) if command == "capacity" => {
+            raise_files()?;
             return capacity::print(role, path);
         }
-        (role @ ("inner" | "outer" | "relay"), [path]) if !path.starts_with('-') => match role {
-            "relay" => return relay::run(path),
-            "outer" => return outer(path),
-            _ => return inner(path),
-        },
+        (role @ ("inner" | "outer" | "relay"), [path]) if !path.starts_with('-') => {
+            raise_files()?;
+            return match role {
+                "relay" => relay::run(path),
+                "outer" => outer(path),
+                _ => inner(path),
+            };
+        }
         _ => return Err(help.into()),
     }
     Ok(())
@@ -86,7 +90,6 @@ fn main() -> Result<(), Error> {
 #[tokio::main(flavor = "current_thread")]
 async fn outer(path: &str) -> Result<(), Error> {
     use tokio::net::TcpListener;
-    raise_files()?;
     let (control, config) = admin::Control::open("outer", path, config::outer::parse).await?;
     let relay = TcpListener::bind(config.listen).await?;
     let wan = TcpListener::bind(config.wan_listen).await?;
@@ -124,7 +127,9 @@ async fn worker(config: narrows::WorkerConfig) -> Result<(), Error> {
     Ok(narrows::inner_worker(config).await?)
 }
 
-/// The outer's handshake pool is half the soft open file limit: use the hard one.
+/// Every role takes the hard open file limit as its soft one: the unit's
+/// LimitNOFILE is then the one number (and the outer's handshake pool is
+/// half of it).
 fn raise_files() -> Result<(), Error> {
     use rustix::process::{Resource, getrlimit, setrlimit};
     let files = getrlimit(Resource::Nofile);

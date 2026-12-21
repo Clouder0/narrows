@@ -181,15 +181,16 @@ async fn an_empty_request_needs_a_bare_end_before_any_upstream() {
     }
 }
 
-// T-480: the outer may send a granted byte at once, so a GRANT returns only
-// window credit already released. The GRANT that crosses the threshold
-// waits on a full control channel; the piece that triggered it must not
-// hold its charge meanwhile (a descheduled rebuild failed uploads with
-// inner_uploads in tests/source.rs).
+// T-480: the outer may send a granted byte at once, so a piece returns to
+// the window only after its work, when its charge is released (a
+// descheduled rebuild failed uploads with inner_uploads in tests/source.rs).
+// The piece that crosses a quarter of the window fails its work here: the
+// rebuild ends with MISS, and no GRANT may precede it. The finished rebuild
+// is the end of the exchange, so a single look at the replies decides.
 #[tokio::test(start_paused = true)]
-async fn a_grant_returns_only_window_credit_already_released() {
+async fn a_piece_returns_to_the_window_only_after_its_work() {
     let inner = Arc::new(Inner::new(vec![]));
-    let (mut receiver, _data, mut replies) = crate::test_support::receiver(inner, 1);
+    let (mut receiver, _data, mut replies) = crate::test_support::receiver(inner, 8);
     let body = vec![b'a'; DIRECT_UPLOAD];
     let id = 3;
     receiver
@@ -200,25 +201,25 @@ async fn a_grant_returns_only_window_credit_already_released() {
         ))
         .await
         .unwrap();
-    let window = receiver.uploads[&id].window.clone();
-    assert_eq!(window.size, INITIAL_WINDOW);
-    receiver
-        .control_tx
-        .try_send(Frame(READY, 99, Bytes::new()))
-        .unwrap();
+    assert_eq!(receiver.uploads[&id].window.size, INITIAL_WINDOW);
+    let chunks: Vec<_> = body.chunks(crate::dedup::MAX_LITERAL).collect();
+    let (last, valid) = chunks.split_last().unwrap();
     let mut cost = 0;
-    for b in body.chunks(crate::dedup::MAX_LITERAL) {
-        let data = Bytes::from([&[0], b].concat());
+    for b in valid {
+        let data = Bytes::from([&[0], *b].concat());
         cost += crate::upload::piece_cost(&data);
         receiver.receive(Frame(BODY, id, data)).await.unwrap();
     }
-    assert!(cost >= INITIAL_WINDOW / 4);
-    crate::test_support::wait_while("the pieces' window credit to be released", || {
-        window.credit.used() != 0
-    })
-    .await;
-    assert_eq!(replies.recv().within("the filler").await.unwrap().0, READY);
-    let Frame(tag, grant_id, more) = replies.recv().within("the GRANT").await.unwrap();
-    assert_eq!((tag, grant_id), (GRANT, id));
-    assert_eq!(more[..], (cost as u32).to_le_bytes());
+    // Not an opcode: its work fails.
+    let bad = Bytes::from([&[0xff], *last].concat());
+    assert!(
+        cost < INITIAL_WINDOW / 4 && cost + crate::upload::piece_cost(&bad) >= INITIAL_WINDOW / 4
+    );
+    receiver.receive(Frame(BODY, id, bad)).await.unwrap();
+    let Frame(tag, reply_id, _) = replies.recv().within("the rebuild's end").await.unwrap();
+    assert_eq!(
+        (tag, reply_id),
+        (MISS, id),
+        "a GRANT came before the piece's work"
+    );
 }
