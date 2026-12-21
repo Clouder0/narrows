@@ -44,23 +44,19 @@ tenant at 20 MB/s). It passes there with the old 4 MiB connection window and
 stalls again with 24 uploads, so the deadlock existed in cc58a65 and 42b6fe0
 only made it reachable.
 
-**WAN writes.** With no small backlog and a full send window, the outer
-packs ready large turns on one lane into the same h2 write. Each turn still
-uses its own deficit and upload credit. It stops at an OPEN or END, the
-existing flush deadline or the first poll without another ready turn. The
-guaranteed share under contention still takes one turn at a time.
+**WAN writes.** The outer packs consecutive ready large turns into one
+h2 write. If uploads are still on a fallback lane after recovery, the
+batch ends before changing lanes. Skipping a tenant to fill the current
+lane would give other tenants another quantum ahead of it. A small
+upload waiting for its body prevents batching so that it can take the
+next turn as soon as its body arrives. Nothing waits to fill a batch.
 
-The scheduler checks the space before polling another turn. Of the 96 KiB
-send window it leaves 16 KiB for priority traffic and allows for a final
-64 KiB OPEN plus 26 bytes for the widest header and an immediate CANCEL.
-This bounds the batch at 80 KiB with one timing mark, inside the existing
-window. There is no separate queue or change to the relay credits in §8.
-Pacing charges the entire batch, so a small upload arriving just after the
-write can wait for more bytes than with single-frame writes.
-
-On five alternating pairs of the loopback `bench/profile/profile.py upload`
-workload the outer's median CPU fell from 0.835 to 0.599 core-ms per MB.
-The peer's h2 frame size can still split a batch into several writes.
+The batch fits inside the existing send window with a priority quantum
+left even after a maximum OPEN and CANCEL (see
+`large_batch_leaves_priority_credit_after_a_maximum_open_and_cancel`).
+The relay credits in §8 are unchanged. Pacing charges the entire batch,
+so a small upload arriving just after the write can wait for more bytes
+than with single-frame writes.
 
 ## 2 · Admission counts turns, and shares the deadline budget
 

@@ -575,3 +575,40 @@ async fn large_batch_leaves_priority_credit_after_a_maximum_open_and_cancel() {
         assert_eq!((end[0].0, end[1].0), (OPEN, CANCEL));
     }
 }
+
+fn ready_body(id: u64, lane: usize, payload: usize) -> Job {
+    let mut upload = job(id, lane, 1);
+    upload.open = None;
+    upload.remaining = 8 << 20;
+    let data = Bytes::from(vec![1; payload]);
+    upload.stream = stream::repeat_with(move || Ok(Frame(BODY, id, data.clone()))).boxed();
+    upload
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_batches_preserve_byte_shares_after_lane_recovery() {
+    // An earlier upload is still on the fallback lane.
+    let mut q = Queue::default();
+    q.submit(1, ready_body(1, 1, 1000));
+    q.submit(2, ready_body(2, 0, MAX_BODY_FRAME - 4));
+    let mut served = [0usize; 2];
+    for _ in 0..64 {
+        for frame in batch(&mut q, [true; 2]) {
+            served[frame.1 as usize - 1] += frame.len();
+        }
+    }
+    assert!(served[0].abs_diff(served[1]) <= 2 * QUANTUM, "{served:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_small_body_limits_a_large_batch_to_one_turn() {
+    let mut q = Queue::default();
+    q.submit(1, ready_body(1, 1, 4000));
+    let mut small = job(2, 0, 500);
+    small.open = None;
+    small.stream = stream::pending().boxed();
+    q.submit(2, small);
+    let sent = batch(&mut q, [true; 2]);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1, 1);
+}
