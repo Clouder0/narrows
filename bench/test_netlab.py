@@ -125,12 +125,12 @@ class Counters(unittest.TestCase):
         self.old = snapshot((0, 0), (0, 0))["there"]
         self.new = snapshot(PACKETS, (153, 62))["there"]
 
-    def check(self, *missing):
+    def check(self, *missing, loss=LOSS):
         for snap in (self.old, self.new):
             for band in snap["router"]:
                 for key in missing:
                     del band[key]
-        return netlab._check(self.old, self.new, netlab.Way(loss=LOSS), 1, 2)
+        return netlab._check(self.old, self.new, netlab.Way(loss=loss), 1, 2)
 
     def test_generic_stats(self):
         # Older tc reports only qdisc totals. Count queued packets and both
@@ -158,6 +158,16 @@ class Counters(unittest.TestCase):
         self.new["router"][0]["drops"] += 1
         _, problems = self.check("delayed")
         self.assertIn("1 packets overflowed the netem queue", problems)
+
+    def test_lossless_link_rejects_any_drop(self):
+        del self.new["router"][0]["options"]["loss-random"]
+        _, problems = self.check("delayed", "dropped", loss=0)
+        self.assertEqual(problems, ["153 drops on a lossless link"])
+
+    def test_aggregation_needs_only_delayed(self):
+        self.new["router"][0]["delayed"] -= 1000
+        _, problems = self.check("dropped")
+        self.assertTrue(any("skbs but sent" in p for p in problems), problems)
 
     def test_full_stats(self):
         rows, problems = self.check()
@@ -260,8 +270,16 @@ class Netlab(unittest.TestCase):
         report = lab.verify()
         self.assertEqual(report["mismatch"], [])
         there = report["ab"]["there"]
-        self.assertGreater(there["dropped"], 0)
-        self.assertEqual(there["ingress_packets"], there["delayed"] + there["dropped"])
+        if "skipped" in there:
+            self.assertIn("random loss", " ".join(there["skipped"]))
+            self.assertGreater(there["drops"], 0)
+            self.assertEqual(
+                there["ingress_packets"],
+                there["sent_packets"] + there["backlog_packets"] + there["drops"],
+            )
+        else:
+            self.assertGreater(there["dropped"], 0)
+            self.assertEqual(there["ingress_packets"], there["delayed"] + there["dropped"])
 
     def test_sender_shaping_is_a_mismatch(self):
         # Counter-example: the old placement, netem on the sender's interface.
@@ -302,9 +320,13 @@ class Netlab(unittest.TestCase):
             str(netlab.LIMIT),
         )
         transfer(lab, "ab")
-        mismatch = lab.verify()["mismatch"]
+        report = lab.verify()
+        mismatch = report["mismatch"]
         self.assertIn("ab there: netem on the sending host's interface", mismatch)
-        self.assertTrue(any(p.startswith("ab there: loss 0/") for p in mismatch), mismatch)
+        if "skipped" in report["ab"]["there"]:
+            self.assertIn("ab there: netem loss reads 0, profile 0.01", mismatch)
+        else:
+            self.assertTrue(any(p.startswith("ab there: loss 0/") for p in mismatch), mismatch)
 
     def test_changed_loss_is_a_mismatch_without_traffic(self):
         # Even with no draws, tc read-back must catch disabled or doubled loss.
@@ -348,10 +370,15 @@ class Netlab(unittest.TestCase):
         lab.run("ab", "ethtool", "-K", "a", "gro", "on")
         lab.run("a", "ethtool", "-K", "ab", "tso", "on", "gso", "on")
         transfer(lab, "ab")
-        mismatch = lab.verify()["mismatch"]
+        report = lab.verify()
+        mismatch = report["mismatch"]
         self.assertIn("ab: ab/a generic-receive-offload on", mismatch)
         self.assertIn("ab: a/ab generic-segmentation-offload on", mismatch)
-        self.assertTrue(any("skbs but sent" in p for p in mismatch), mismatch)
+        there = report["ab"]["there"]
+        if there["delayed"] is None:
+            self.assertIn("aggregation", " ".join(there["skipped"]))
+        else:
+            self.assertTrue(any("skbs but sent" in p for p in mismatch), mismatch)
 
     def test_drop_after_the_router_is_a_mismatch(self):
         # Counter-example: a packet lost on a veth behind netem is loss the
@@ -388,8 +415,13 @@ class Netlab(unittest.TestCase):
         netlab.LIMIT = 20
         lab = self.lab(symmetric("t", 20, 0, 10))
         transfer(lab, "ab", "2M")
-        mismatch = lab.verify()["mismatch"]
-        self.assertTrue(any("overflowed the netem queue" in p for p in mismatch), mismatch)
+        report = lab.verify()
+        expected = (
+            "drops on a lossless link"
+            if report["ab"]["there"]["overflow"] is None
+            else "overflowed the netem queue"
+        )
+        self.assertTrue(any(expected in p for p in report["mismatch"]), report)
 
     def test_blackhole_drops_only_its_connection(self):
         # Both connections share the server port: only the 4-tuple tells
