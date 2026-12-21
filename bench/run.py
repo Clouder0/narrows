@@ -53,8 +53,8 @@ def now():
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
-def call(port, case, host=HOST):
-    conn = HTTPConnection(host, port, timeout=20)
+def call(port, case, host=HOST, *, connection=None, extra=None):
+    conn = connection or HTTPConnection(host, port, timeout=20)
     headers = {
         "Host": HOST,
         "Connection": "close",
@@ -62,13 +62,14 @@ def call(port, case, host=HOST):
         "x-tenant": "test",
         "x-session": case.session,
         "x-bench": case.key,
+        **(extra or {}),
     }
     try:
         start = time.monotonic()
         conn.request("POST", case.path, case.body, headers)
         response = conn.getresponse()
         require(
-            response.status == 200 and response.getheader("Content-Type") == "text/event-stream",
+            response.status == 200 and response.headers.get_content_type() == "text/event-stream",
             f"{case.key}: HTTP {response.status}",
         )
         first = response.read(1)
@@ -81,7 +82,7 @@ def call(port, case, host=HOST):
         conn.close()
 
 
-async def drive(ports, sessions, rpm, replay=None, *, host=HOST):
+async def drive(ports, sessions, rpm, replay=None, *, host=HOST, client=call):
     # Fixed offer times. A dependent turn must wait for its own predecessor.
     epoch = time.monotonic()
     if replay:
@@ -95,7 +96,10 @@ async def drive(ports, sessions, rpm, replay=None, *, host=HOST):
             if replay:
                 due = epoch + (replay[index][i][0] - first)
             await asyncio.sleep(max(0, due - time.monotonic()))
-            samples.append(await asyncio.to_thread(call, ports[relay], case, host))
+            sample = await asyncio.to_thread(client, ports[relay], case, host)
+            if sample is None:
+                break
+            samples.append(sample)
         return samples
 
     async with asyncio.TaskGroup() as group:

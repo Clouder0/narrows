@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 ADDR = HOST + ":0"
 
 
-def credentials(root, wan_host):
+def credentials(root, wan_host, extra_san=""):
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=root, check=True, capture_output=True)
 
@@ -53,7 +53,7 @@ def credentials(root, wan_host):
     )
     openssl("req", "-new", "-key", "node.key", "-subj", "/CN=bench", "-out", "node.csr")
     (root / "ext").write_text(
-        f"basicConstraints=critical,CA:FALSE\nauthorityKeyIdentifier=keyid:always\nsubjectAltName=IP:127.0.0.1,IP:{wan_host}\nextendedKeyUsage=serverAuth,clientAuth\n"
+        f"basicConstraints=critical,CA:FALSE\nauthorityKeyIdentifier=keyid:always\nsubjectAltName=IP:127.0.0.1,IP:{wan_host}{extra_san}\nextendedKeyUsage=serverAuth,clientAuth\n"
     )
     openssl(
         "x509",
