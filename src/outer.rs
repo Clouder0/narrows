@@ -382,10 +382,17 @@ pub struct Outer {
     packed: WaitingPool,
 }
 impl Outer {
+    /// Size the handshake pool at this process's open file limit.
+    #[cfg(any(test, fuzzing))]
     pub fn new(settings: OuterLimits) -> Self {
-        // Validated: memory_bytes holds the handshake reserve and the
+        Self::sized(settings, handshakes::places(settings.memory_bytes))
+    }
+
+    /// `places` is what validating `settings` returned.
+    pub fn sized(settings: OuterLimits, places: usize) -> Self {
+        // Validated: memory_bytes holds the reserve of `places` and the
         // smallest transfer budget.
-        let handshakes = handshakes::Handshakes::new(settings.memory_bytes);
+        let handshakes = handshakes::Handshakes::with_capacity(places);
         let memory = Memory::new(settings.memory_bytes - handshakes::reserve(handshakes.capacity));
         Self {
             memory,

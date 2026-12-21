@@ -284,6 +284,8 @@ pub struct OuterConfig {
     relay: TlsAcceptor,
     wan: Option<TlsAcceptor>,
     limits: OuterLimits,
+    /// Handshake pool places, fixed when the limits were validated.
+    places: usize,
     compression: Compression,
 }
 impl OuterConfig {
@@ -295,11 +297,12 @@ impl OuterConfig {
         limits: OuterLimits,
         compression: Compression,
     ) -> io::Result<Self> {
-        limits.validate()?;
+        let places = limits.validate()?;
         Ok(Self {
             relay: relay.server()?,
             wan: wan.map(Tls::server).transpose()?,
             limits,
+            places,
             compression,
         })
     }
@@ -321,7 +324,7 @@ pub struct OuterService(Arc<Outer>);
 impl OuterService {
     /// Install an initial validated configuration.
     pub fn new(config: OuterConfig) -> Self {
-        let outer = Outer::new(config.limits);
+        let outer = Outer::sized(config.limits, config.places);
         outer.state.lock().unwrap().config = Some(config);
         Self(Arc::new(outer))
     }

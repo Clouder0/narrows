@@ -52,11 +52,6 @@ pub(crate) struct Handshakes {
 }
 
 impl Handshakes {
-    /// Size the pool from the process's limits ([`places`]).
-    pub(crate) fn new(memory_bytes: usize) -> Self {
-        Self::with_capacity(places(memory_bytes))
-    }
-
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             capacity,

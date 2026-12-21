@@ -57,9 +57,15 @@ pub(crate) fn min_memory() -> usize {
 }
 
 impl OuterLimits {
-    /// Check the limits once before serving.
-    pub(crate) fn validate(&self) -> io::Result<()> {
-        if !(transfer(self.memory_bytes) >= crate::budget::OuterMemory::MIN
+    /// Check the limits once before serving. Returns the handshake pool's
+    /// places at this open file limit: the outer starts with this pool, so
+    /// a limit raised later cannot shrink the transfer budget checked here.
+    pub(crate) fn validate(&self) -> io::Result<usize> {
+        let places = super::handshakes::places(self.memory_bytes);
+        let transfer = self
+            .memory_bytes
+            .saturating_sub(super::handshakes::reserve(places));
+        if !(transfer >= crate::budget::OuterMemory::MIN
             && self.memory_bytes <= tokio::sync::Semaphore::MAX_PERMITS)
         {
             let min = min_memory();
@@ -75,6 +81,7 @@ impl OuterLimits {
                 && (1..100).contains(&self.large_share_percent)
                 && self.cancel_ms <= 120_000,
             "invalid outer rate, wait, share or cancellation limit",
-        )
+        )?;
+        Ok(places)
     }
 }
