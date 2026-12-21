@@ -97,6 +97,7 @@ class Peers:
         self.remote = stack.lab.addr("wan", "inner")
         self.token = secrets.token_hex(32)
         self.context = None
+        self.max_body = None
         self.dirs = {}
         self.env = {}
         self.key = None
@@ -224,6 +225,8 @@ class Peers:
                 "--admin-listen",
                 f"{HOST}:{ADMIN}",
             ]
+            if self.max_body:
+                args += ["--max-body-mb", str(self.max_body)]
             args += ["--upstream-url", origin] if far else ["--receiver-url", f"http://{remote}"]
         elif exe == "claude-tx-saver":
             args = ["server" if far else "client", "--port", str(port), "--token-file", "token"]

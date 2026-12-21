@@ -67,7 +67,7 @@ async def measure(stack, peer, plan, phases, linear):
             if peer:
                 await peer.start(plan)
             else:
-                await stack.start(plan)
+                await stack.start(plan, wan_tls=True)
         lab = stack.lab
         link = lab.links["wan"]
         before = lab.snapshot(link)
@@ -89,6 +89,7 @@ async def measure(stack, peer, plan, phases, linear):
                     return None
                 extra = {
                     "Host": DOMAIN,
+                    "Accept-Encoding": "gzip",
                     "x-session-id": case.session,
                     "Authorization": "Bearer fixture",
                 }
@@ -204,6 +205,8 @@ def one(name, profile, arm):
             lab,
             dict(rate_bytes_per_second=shape.there.rate_mbit * 125_000),
         )
+        if arm != "narrows":
+            cores["relay0"] += cores.pop("outer")
         peer = None if arm == "narrows" else Peers(stack, arm, external)
         done = threading.Event()
         busy = []
@@ -284,8 +287,24 @@ def run(name, profile):
     fingerprints = builds()
     fd = os.environ.get("NARROWS_LOAD_FD")
     failed = False
+    saved = list(map(json.loads, path.read_text().splitlines())) if path.exists() else []
     for r in range(1, 4):
         for arm in PROJECTS:
+            i = (r - 1) * len(PROJECTS) + PROJECTS.index(arm)
+            if i < len(saved):
+                old = saved[i]
+                require(
+                    (old["git"], old["round"], old["arm"], old["binary_sha256"])
+                    == (git, r, arm, fingerprints[arm]),
+                    "incompatible unfinished comparison",
+                )
+                failed |= not old["passed"]
+                continue
+            if "BENCH_FREE_GIB" in os.environ:
+                require(
+                    shutil.disk_usage(HERE).free >= int(os.environ["BENCH_FREE_GIB"]) * 2**30,
+                    "disk below requested free space",
+                )
             start = now()
             print(start, r, name, profile, arm, file=sys.stderr, flush=True)
             data = subprocess.check_output(

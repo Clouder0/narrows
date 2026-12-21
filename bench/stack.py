@@ -174,7 +174,7 @@ class Stack:
 
         return port
 
-    async def start(self, manifest):
+    async def start(self, manifest, *, wan_tls=False):
         self.store.mkdir(mode=0o700)
         credentials(self.root, self.wan_host)
         serve = (sys.executable, "-B", HERE / "upstream.py", manifest)
@@ -211,14 +211,14 @@ class Stack:
             value = settings[key]
             return "" if value is None else f"memory_bytes = {value}\n"
 
+        tunnel = "" if wan_tls else "tunnel = true\n"
+        certs = 'ca = "ca.pem"\ncert = "node.pem"\nkey = "node.key"\n'
+        wan_certs = "[wan_tls]\n" + certs if wan_tls else ""
+        name = f'server_name = "{self.wan_host}"\n' if wan_tls else ""
         (self.root / "outer.toml").write_text(f'''listen = "{ADDR}"
 wan_listen = "{self.wan_host}:0"
-{memory("outer_memory_bytes")}tunnel = true
-[tls]
-ca = "ca.pem"
-cert = "node.pem"
-key = "node.key"
-[limits]
+{memory("outer_memory_bytes")}{tunnel}[tls]
+{certs}{wan_certs}[limits]
 {limits}''')
         outer = await self.launch("outer", binary, "outer", "outer.toml")
         relay_port, wan = await outer(), await outer()
@@ -233,11 +233,10 @@ key = "node.key"
             )
         self.relay_port, self.target = relay_port, target
         (self.root / "inner.toml").write_text(f'''outer = "{self.wan_host}:{wan}"
-{memory("inner_memory_bytes")}tunnel = true
-[worker]
+{memory("inner_memory_bytes")}{tunnel}{name}[worker]
 store = "store"
 allowlist = ["{HOST}:{target}"]
-''')
+{wan_certs}''')
         await self.launch("inner", binary, "inner", "inner.toml", inner=True)
         while (self.root / "outer").read_text().count(" online") < 2 or "ready in" not in (
             self.root / "inner"

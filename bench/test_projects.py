@@ -34,10 +34,14 @@ class ProjectTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_origin_rejects_changed_chunk_even_without_bench_header(self):
         digest = hashlib.sha256(b"abc").hexdigest()
-        for content, code in ((b"abc", 200), (b"abd", 422)):
+        for content, code, key in (
+            (b"abc", 200, b""),
+            (b"abd", 422, b""),
+            (b"abd", 422, b"x-bench: test\r\n"),
+        ):
             request = asyncio.StreamReader()
             request.feed_data(
-                b"POST /v1/messages HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                b"POST /v1/messages HTTP/1.1\r\n" + key + b"Transfer-Encoding: chunked\r\n\r\n"
                 b"1\r\na\r\n2\r\n" + content[1:] + b"\r\n0\r\n\r\n"
             )
             request.feed_eof()

@@ -122,6 +122,7 @@ async def measure(stack, peer, arm, groups, plan, rpm):
     def send(case, due, epoch):
         headers = {
             "Host": DOMAIN,
+            "Accept-Encoding": "gzip",
             "x-session-id": case.session,
             "x-tenant": case.session,
             "Authorization": "Bearer fixture-" + case.session,
@@ -142,8 +143,13 @@ async def measure(stack, peer, arm, groups, plan, rpm):
     async with AsyncExitStack() as stack.cleanup:
         async with asyncio.timeout(45):
             if peer:
+                if arm == "ctx-delta-relay" and len(groups[0]) == 1:
+                    peer.max_body = 20
                 await peer.start(plan)
                 host, port = machine.HOST, EDGE
+            elif arm == "narrows":
+                await stack.start(plan, wan_tls=True)
+                host, port = machine.HOST, stack.relays[0]
             else:
                 host, port = await start(stack, plan, arm)
         asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=len(groups)))
@@ -230,6 +236,8 @@ def point(arm, link, width, rpm):
             lab,
             dict(rate_bytes_per_second=shape.there.rate_mbit * 125_000),
         )
+        if arm not in ("direct", "narrows"):
+            cores["relay0"] += cores.pop("outer")
         peer = Peers(stack, arm, Path(os.environ["RELAY_SOURCES"])) if arm in PROJECTS[1:] else None
         with lab.inside("edge"):
             done = threading.Event()

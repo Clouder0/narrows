@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from compression import zstd
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -72,9 +73,20 @@ def call(port, case, host=HOST, *, connection=None, extra=None):
             response.status == 200 and response.headers.get_content_type() == "text/event-stream",
             f"{case.key}: HTTP {response.status}",
         )
-        first = response.read(1)
-        head = time.monotonic()
-        data = response.read()
+        if response.getheader("Content-Encoding") == "gzip":
+            # read1 returns available HTTP data without waiting to fill
+            # an 8 KiB gzip input buffer before exposing the first event.
+            codec = zlib.decompressobj(31)
+            first = b""
+            while not first and (chunk := response.read1()):
+                first = codec.decompress(chunk)
+            head = time.monotonic()
+            data = codec.decompress(response.read()) + codec.flush()
+            require(codec.eof and not codec.unused_data, f"{case.key}: wrong response")
+        else:
+            first = response.read(1)
+            head = time.monotonic()
+            data = response.read()
         end = time.monotonic()
         require(first + data == b"".join(case.bursts), f"{case.key}: wrong response")
         return start, head - start, end - start, end
