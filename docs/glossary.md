@@ -17,13 +17,16 @@ side opened the TCP connection.
 | upstream | HTTP service that processes a complete request. Its scheme and authority form the target. |
 | relay hop | One mTLS h2 connection between a relay and the outer. Carries a control stream and upload streams. |
 | WAN hop | The pair of connections between the outer and inner. Uses mTLS or runs inside an authenticated encrypted tunnel. |
-| lane | One WAN connection with one bidirectional h2 stream. An admitted upload stays on its lane. |
-| worker | Owns the inner store and upstream connections. The inner parent owns the lanes. |
+| lane | One WAN connection with one bidirectional h2 stream. Small uploads use lane 0 and large ones lane 1; while one lane is down, both use the other. An admitted upload stays on its lane. |
+| worker | The inner's child process. Owns the store and upstream connections. The inner parent owns the lanes. |
+| bridge | The part of the inner parent that connects the lanes to the worker. |
+| reader | A worker slot for rebuilding one upload from the store, 32 per worker. A large upload holds its reader for its whole WAN transfer. |
 | generation | One worker lifetime. During handover a draining generation can finish responses while the next takes new uploads. |
-| tenant | Isolation key for base lookup and unit of scheduling fairness. The caller must assign it consistently. |
+| tenant | Isolation key for base lookup and unit of scheduling fairness. A program that embeds the relay must assign it by a consistent rule; the standalone relay derives it from request headers ([Tenants](configuration.md#tenants)). |
 | session | Optional opaque OPEN field. Base selection uses content within a tenant, independently of session. |
-| attempt | One call to the relay. A BASE reply or MISS can cause another upload within that attempt. |
-| stream | A logical exchange identified by a hop-local ID. Several streams can share one lane. |
+| attempt | One call to the relay; for the standalone relay, one HTTP request. A BASE reply or MISS can cause another upload within that attempt. |
+| producer | The task that yields an attempt's upload frames to h2. After a cancellation it can outlive the caller while it finishes a bounded tail (see CANCEL). |
+| stream | A logical exchange identified by a hop-local ID; not an h2 stream. Several streams can share one lane. |
 
 ## Request data
 
@@ -49,9 +52,10 @@ side opened the TCP connection.
 | OPEN / BODY / END | Describe a request, supply reconstruction operations and terminate the upload. An OPEN can also ask for a base. |
 | BASE | The inner suggests a base and its parts, or reports none. The relay replans once. |
 | MISS | Reconstruction failed. The relay can resend once using only LIT. |
-| FULL | Capacity refusal. The outer sends REFUSED on the relay hop. The inner reports FULL or RECOVERING in a WAN CLOSE. The standalone relay returns HTTP 503. |
-| READY / STORED | READY ends the resend window, as does HEADERS. STORED separately reports a saved name or no new base. |
+| FULL | Capacity refusal. The outer sends REFUSED, with the reason, on the relay hop. The inner reports FULL, or RECOVERING while its worker starts or hands over, in a WAN CLOSE. The standalone relay returns HTTP 503. |
+| GRANT | The inner widens or refills an upload's window, so the outer may send more of that upload. |
+| READY / STORED | READY ends the resend window, as does HEADERS: after it the relay no longer resends the body. STORED separately reports a saved name or no new base. |
 | HEADERS / EVENT / CLOSE | Response status and headers, numbered response records, then terminal status. |
 | IR | Lossless response representation for SSE and raw bytes. DELTAS packs runs of short delta records on the downlink. |
 | LOAD / STALL | LOAD reports inner pressure. STALL tells relays that pending uploads have stopped making progress across the WAN. |
-| CANCEL | Stop work for a stream. A bounded tail can still complete storage. |
+| CANCEL | Stop work for a stream. If little of the upload is left (`cancel_bytes`, `cancel_ms`), the outer can still send it so the inner stores the body. |

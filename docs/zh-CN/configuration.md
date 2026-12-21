@@ -43,7 +43,7 @@ relay 按文件中的顺序检查路由，用第一条匹配的。没有路由�
 | --- | --- | --- | --- | --- |
 | `host` | host name | 无 | live | 匹配请求的 host（取自 URI 或 `Host` 头），不区分大小写，忽略端口。写 host 时不带端口。把 relay 当作 base URL 的客户端，发来的 host 是 relay 自己的主机名，所以多数部署按 `prefix` 路由。 |
 | `prefix` | string | 无 | live | 请求路径以这个字符串开头时匹配；它必须以 `/` 开头。这是纯字符串匹配：`/v1` 也匹配 `/v10`。路径原样转发。 |
-| `target` | URL | 必填 | live | 接收请求的上游，写成 inner 看到的样子：`http://host[:port]`、`https://host[:port]`，或者明文 HTTP 的 `IP:port`。不带路径。inner 的 `allowlist` 必须允许它。 |
+| `target` | URL | 必填 | live | 接收请求的上游，写成 inner 看到的样子：`http://host[:port]`、`https://host[:port]`，或者 `IP:port`，它是 `http://IP:port` 的简写。不带路径。inner 的 `allowlist` 必须允许它：host 是 IP 地址的 target，与地址和端口都相同的条目匹配；主机名只匹配 `["*"]`。 |
 
 inner 对上游讲 HTTP/1.1，每个请求开一条新连接。它把 `Host` 头设为 target 的 host 和端口，并按 body 设置 `Content-Length`。逐跳头（`Connection` 及其列出的头、`Keep-Alive`、`Proxy-Connection`、`Proxy-Authenticate`、`Proxy-Authorization`、`TE`、`Trailer`、`Transfer-Encoding`、`Upgrade`）和 `Expect` 在途中被去掉。其他头，包括凭据，原样通过。对 `https`，它用内置的 Mozilla 根证书库验证上游的证书。
 
@@ -71,7 +71,7 @@ outer 在 `listen` 上接受 relay，在 `wan_listen` 上接受 inner 的两条 
 | --- | --- | --- | --- | --- |
 | `listen` | IP:port | 必填 | restart | 给 relay 的 mTLS 监听。 |
 | `wan_listen` | IP:port | 必填 | restart | 给 inner 的监听。必须是具体的地址和端口，不能是 `0.0.0.0`、`::` 或端口 0。`tunnel = true` 时还必须是私有地址（RFC 1918、100.64.0.0/10、link-local、loopback，或 IPv6 unique-local）。 |
-| `memory_bytes` | integer | unit 的内存限额减 128 MiB | restart | 整个 outer 的内存预算。其中为握手池的每个位置（一条尚未完成认证的连接）预留 64 KiB。只有要覆盖 outer 从 unit 限额推算出的值时才设它（[在 systemd 下运行](operations.md#在-systemd-下运行)）。低于 outer 算出的最小值（约 71 MiB）时，它拒绝启动并给出这个值。见[内存预算](#内存预算)。 |
+| `memory_bytes` | integer | unit 的内存限额减 128 MiB | restart | 整个 outer 的内存预算。其中为握手池的每个位置预留 64 KiB；握手池里是还没完成认证的连接。只有要覆盖 outer 从 unit 限额推算出的值时才设它（[在 systemd 下运行](operations.md#在-systemd-下运行)）。低于 outer 算出的最小值（约 71 MiB）时，它拒绝启动并给出这个值。见[内存预算](#内存预算)。 |
 | `tunnel` | boolean | false | restart | 只有当 WAN 路径本身已经是认证过、加密的隧道时才设为 true；这时 WAN hop 不用 TLS。`tunnel = true` 和 `[wan_tls]` 二选一，不能都设。 |
 | `[tls]` | table | 必填 | live | outer 向 relay 出示的服务端证书，以及签发 relay 客户端证书的 CA。 |
 | `[wan_tls]` | table | 无 | live | outer 向 inner 出示的服务端证书，以及签发 inner 客户端证书的 CA。添加或删除这张表需要重启。 |
@@ -87,7 +87,7 @@ outer 在 `listen` 上接受 relay，在 `wan_listen` 上接受 inner 的两条 
 | 键 | 类型 | 默认值 | 重载 | 含义 |
 | --- | --- | --- | --- | --- |
 | `rate_bytes_per_second` | integer | 3750000（30 Mbit/s） | live | narrows 可以使用的 WAN 上行容量，取值 125000 到 1250000000。设成链路的容量；如果链路上还有别的流量，设成 narrows 分到的那一份。outer 也会测量链路，并按测量值和本值中较小者的 90 % 发送。 |
-| `max_wait_ms` | integer | 100 | live | 最大 1000。当小上传队列发完需要的时间超过这个值时，outer 拒绝新的上传。值越大，排队越多，拒绝越少。 |
+| `max_wait_ms` | integer | 100 | live | 最大 1000。当小上传队列发完需要的时间超过这个值时，outer 拒绝新的上传，小上传和大上传都拒绝。值越大，排队越多，拒绝越少。 |
 | `large_share_percent` | integer | 30 | live | 取值 1 到 99。小上传和大上传争用时，大上传保底能用的 WAN 速率份额。准入大上传时只按这一份计算，所以它也决定了能按时送达的最大上传。 |
 | `cancel_bytes` | integer | 1048576（1 MiB） | live | 客户端取消请求时，outer 仍可能把它的上传发完，让 inner 存下这个 body。上传剩下的部分不超过 `cancel_bytes` 时它会这样做。 |
 | `cancel_ms` | integer | 1000 | live | 最大 120000。上传剩下的部分按当前速度能在这个时间内发完时，outer 也会把被取消的上传发完。 |
@@ -172,7 +172,7 @@ inner 主动连接 outer，用它的 store 和上传来的字节重建每个请�
 
 ## 内存预算
 
-每个角色在启动时把它的 `memory_bytes` 分成固定的几个池（relay 在重载时也会重新分）。TOML 没有设 `memory_bytes` 时，它等于 unit 的内存限额减 128 MiB（[在 systemd 下运行](operations.md#在-systemd-下运行)）。在池里拿不到空间的工作被拒绝或等待；没有哪个池会超出它的份额。这些池只计 narrows 为请求分配的内存，不是整个进程：RSS 会更高，多出的是分配器留着的内存、线程栈、TLS 状态和 inner 的 store 索引，那 128 MiB 就是给它们的。*名字*一列是池在 `/status` 里的名字，也是 `narrows_<role>_<name>_limit_bytes` 和 `_used_bytes` 这两个 metric 里的名字。各表最后一列的数值按 relay 预算 1 GiB、outer 传输预算（`memory_bytes` 减去握手池，见下）768 MiB、inner 532 MiB 计算。
+每个角色在启动时把它的 `memory_bytes` 分成固定的几个池（relay 在重载时也会重新分）。TOML 没有设 `memory_bytes` 时，它等于 unit 的内存限额减 128 MiB（[在 systemd 下运行](operations.md#在-systemd-下运行)）。在池里拿不到空间的工作被拒绝或等待；没有哪个池会超出它的份额。这些池只计 narrows 为请求分配的内存，不是整个进程：RSS 会更高，多出的是分配器留着的内存、线程栈、TLS 状态和 inner 的 store 索引，那 128 MiB 就是给它们的。*名字*一列是池在 `/status` 里的名字，也是 `narrows_<role>_<name>_limit_bytes` 和 `_used_bytes` 这两个 metric 里的名字。各表最后一列的数值按 relay 预算 1 GiB、outer 传输预算（`memory_bytes` 减去握手池，见下）768 MiB、inner 532 MiB（这时每份正好 16 MiB）计算。
 
 **Relay**
 
@@ -191,7 +191,7 @@ inner 主动连接 outer，用它的 store 和上传来的字节重建每个请�
 
 relay 一边发送大 body，一边逐块编码它；每块只在写出之前占用 `encoded` 里的空间，所以这个池不限制 body 的大小。多个上传等待空间时，每个租户分到相等的一份（[uplink.md §8](../design/uplink.md)）。`metadata` 也按同样方式分配，每个 attempt 从开始到结束一直占着它的那份：超出本租户份额的 attempt 以 `relay_metadata` 被拒绝。大上传还受 WAN 时间限制，见 [Outer `[limits]`](#outer-limits)。
 
-**Outer**。握手池里是还没完成认证的连接（见[网络](operations.md#网络)），每个位置预留 64 KiB；1 GiB 时是 4096 个位置、256 MiB。剩下的部分是传输预算，分成 24 份。传输预算低于 256 MiB 时，两条 WAN 连接保留它们的 32 MiB，其他池按同样比例分剩下的部分。
+**Outer**。握手池里是还没完成认证的连接（见[网络](operations.md#网络)），每个位置预留 64 KiB；1 GiB 时是 4096 个位置、256 MiB。剩下的部分是传输预算，分成 24 份：下表的池占 23 份，最后 1 份是余量。传输预算低于 256 MiB 时，两条 WAN 连接保留它们的 32 MiB，其他池按同样比例分剩下的部分。
 
 | 池 | 名字 | 占传输预算的份额 | 768 MiB 时 |
 | --- | --- | --- | --- |
@@ -204,20 +204,20 @@ relay 一边发送大 body，一边逐块编码它；每块只在写出之前占
 
 outer 最多接受 64 条 relay 连接；这个数是固定的。`window_log` 很大或 `memory_bytes` 很小时，`connections` 池能容纳的连接会更少。超出限制的 relay 连接在 TLS 握手时失败。
 
-**Inner**。留出 4 MiB 给 store 的维护；其余分成 33 份。只有部分池有名字可查。
+**Inner**。留出 4 MiB 给 store 的维护；其余分成 33 份。
 
 | 池 | 名字 | 份数 | 532 MiB 时 |
 | --- | --- | --- | --- |
-| 重建请求、响应的临时空间 | — | 20 | 320 MiB |
-| 带 base 建议的回复 | — | 1 | 16 MiB |
+| 重建请求、响应的临时空间 | `rebuild` | 20 | 320 MiB |
+| 带 base 建议的回复 | `replies` | 1 | 16 MiB |
 | 等待 worker 处理的上传 | `uploads` | 2 | 32 MiB |
 | 等待 WAN 发送的响应 | `downlink_queue` | 4 | 64 MiB |
 | 父进程到 worker | `ipc` | 2 | 32 MiB |
-| 每条 WAN 连接，其中 1/16 份给控制帧 | `lane_queues` | 2 | 32 MiB |
+| 两条 WAN 连接各一份，每份的 1/16 给控制帧 | `lane_queues` | 每条 2 | 两条共 64 MiB |
 
-在 inner 上，超过约 33 GiB 的内存用不上。
+`lane_queues` 只计在线的 lane。每份最多 1 GiB，所以在 inner 上，超过约 33 GiB 的内存用不上。
 
-inner 交接期间，旧 worker 在新 worker 之外继续占着自己的内存，直到它的最后一个响应结束。因此推算出的 `memory_bytes` 是限额减 128 MiB 后的一半；TOML 里设的值是每个 worker 的，所以要留出两倍的空间。
+inner 交接期间，旧 worker 在新 worker 之外继续占着自己的内存，直到它的最后一个响应结束。因此推算出的 `memory_bytes` 是限额减 128 MiB 后的一半；TOML 里设的值包括父进程和一个 worker，所以要留出两倍的空间。
 
 ## 磁盘
 

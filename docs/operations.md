@@ -71,9 +71,11 @@ front of both ports.
 
 Whoever holds a relay certificate can name any tenant in its requests: the
 tenant is what the relay says it is. Such a certificate can read the stored
-requests of every tenant, by sending a request whose start matches one
-(the first 4 KiB or more) to an upstream that the inner's `allowlist`
-permits. Treat relay keys like credentials to all tenants' traffic.
+requests of every tenant: it sends, as that tenant, a request whose start
+matches a stored one (the first 4 KiB or more); the inner offers the stored
+body as a base, and its bytes can then be copied into a request to any
+upstream that the inner's `allowlist` permits, including one the
+certificate holder runs. Treat relay keys like credentials to all tenants' traffic.
 
 ### Connect clients
 
@@ -165,8 +167,10 @@ when it starts:
   idle), allocator retained memory, thread stacks, TLS state of
   authenticated connections, the kernel's socket memory (cgroup v2
   charges it to the unit) and, on the inner, the store index and page
-  cache. A top-level `memory_bytes` in the TOML overrides the limit. With
-  neither, the role refuses to start and says what to set.
+  cache. `MemTotal` only caps a cgroup limit: it is not a
+  fallback. A top-level `memory_bytes` in the TOML replaces the derived
+  value. Without a cgroup limit and without `memory_bytes`, the role refuses
+  to start and says what to set.
 - The outer's handshake pool has half the open file limit in places,
   at most a quarter of `memory_bytes` at 64 KiB each, and at most 4096; at
   least 16. `memory_bytes` reserves 64 KiB for each place, so a
@@ -225,7 +229,8 @@ After starting all three:
    `narrows check relay OUTER:PORT CA.pem CLIENT.pem CLIENT.key IP:PORT`
    with the relay's certificate files. It connects to the outer as a relay
    of its own (the relay process is not involved) and sends 20 turns of a
-   synthetic conversation. Exit code 0 means every answer matched and
+   synthetic conversation, one a second; two optional arguments after
+   `IP:PORT` set the number of turns and the interval in ms. Exit code 0 means every answer matched and
    later turns reused earlier ones. `narrows check --help` explains the
    arguments and exit codes. If you added a test entry, remove it and
    reload again.
@@ -307,8 +312,11 @@ Upgrade all roles at once:
 
 To roll back, do the same with the old binary.
 
-The store format changed after 0.1.0, from NR1 to NR2: the journal now
-keeps the relay's compressed literals. Across a store-format change:
+The store format changed after 0.1.0 was tagged, from NR1 to NR2: the
+journal now keeps the relay's compressed literals. Binaries on both sides
+of the change report version 0.1.0 and speak the same wire format; only the
+inner's store differs. So across this change only the inner restarts; the
+relays and the outer keep running:
 
 - Upgrade the inner by restarting it on the new binary. It empties an NR1
   store itself when it starts, and logs `store format NR1 replaced by
@@ -366,12 +374,12 @@ Prometheus `rule_files`. Scrape each admin endpoint separately. Start with
 these thresholds and adjust for local traffic. Also monitor scrape failures
 with Prometheus `up` because a stopped process cannot report readiness.
 
-| Alert | First checks |
+| Alert | When it fires, and what to check first |
 | --- | --- |
 | `NarrowsFailures` | One reason exceeds 2% of all attempts for 5 minutes. Look up the reason below and compare the outer and inner failure counters. |
 | `NarrowsRestart` | Uptime fell in the last 15 minutes. Check the exit status and the inner's `worker lost` line. |
 | `NarrowsDown` | A role or WAN lane was unready for 2 minutes. Check `/status` and `connect failed` lines. |
-| `NarrowsPeerVersion` | A dial failed in the last 5 minutes. Compare `local` and `remote` fingerprints and [upgrade](#upgrade) together. |
+| `NarrowsPeerVersion` | A relay or the inner failed to connect in the last 5 minutes because the outer speaks another wire format. Compare `local=` and `remote=` in the `connect failed ... step=version` line and [upgrade](#upgrade) together. |
 | `NarrowsStore` | Check the last 10 minutes of errors by `op` and `kind`. A full disk or store limit can stop reuse while requests still succeed. |
 
 The [Grafana dashboard](../examples/grafana.json) shows failures by reason
@@ -388,7 +396,7 @@ Rotation and retention are up to journald or your container runtime.
 
 - `[log] level` filters lines: `error`, `warn`, `info` (default),
   `debug`. Errors, start, stop and reload events are logged at every level;
-  warnings only at `warn` and above.
+  warnings when `level` is `warn`, `info` or `debug`.
 - A line of one kind that repeats is logged at most once per ten seconds;
   the next line of that kind says how many were suppressed
   (`suppressed=N`). Count events with metrics, not log lines.
@@ -401,7 +409,8 @@ Rotation and retention are up to journald or your container runtime.
   The relay gives every request an `attempt` id, and the outer and inner
   log the same id, so you can follow one request across the three roles.
   `reason` names the place that decided the failure; the same names label
-  the `narrows_<role>_attempts_total` and `_failures_total` metrics.
+  the relay's `narrows_relay_attempts_total` and the outer's and inner's
+  `_failures_total` metrics.
   `outcome` is `full` (no capacity, try later), `refused` (this request
   will not succeed as it is), `disconnect`, `error` or `cancelled`. The
   [reason registry](design/observability.md#11-registry) in the design
@@ -424,6 +433,9 @@ Rotation and retention are up to journald or your container runtime.
   | `head_us` | Microseconds until response headers (or the relay's own error). |
   | `total_us` | Microseconds until the line was written. |
   | `outcome` | See below. |
+
+  This `outcome` is the access log's own; its values differ from the
+  `failed` line's `outcome` above.
 
   | Outcome | Meaning |
   | --- | --- |
@@ -457,8 +469,10 @@ request reaches the upstream.
   full. Compare each `narrows_relay_<pool>_used_bytes` with its
   `_limit_bytes` (pool names are in
   [Memory budgets](configuration.md#memory-budgets)). A full `bodies` or
-  `h2_windows` pool has no reason line; it shows as
-  `narrows_relay_body_refusals_total`. Raise the unit's `MemoryHigh` or spread
+  `h2_windows` pool has no reason line. A full `bodies` pool answers 503 and
+  shows as `narrows_relay_body_refusals_total`; a full `h2_windows` pool closes
+  new client connections at once, with no 503 and no counter, so compare
+  `narrows_relay_h2_windows_used_bytes` with its limit. Raise the unit's `MemoryHigh` or spread
   clients over more relays.
 - `outer_small_backlog`, `outer_large_backlog`: the WAN uplink is full.
   Check that `rate_bytes_per_second` matches the link
@@ -468,8 +482,8 @@ request reaches the upstream.
 - `outer_deadline_admit`: a large upload could not cross the WAN within
   the request's deadline at the large-upload share of the rate. It happens
   even on an idle link if the body is big for the link; see the time limit
-  in the [README](../README.md#guarantees-and-limits). Retrying will not
-  help.
+  in the [README](../README.md#guarantees-and-limits). Its outcome is
+  `full`, but retrying the same body will not help.
 - `outer_downlink`: responses fill the WAN in the other direction. Only
   more bandwidth or less load helps.
 - `inner_recovering`: the inner's worker is starting or handing over.
@@ -484,7 +498,8 @@ request reaches the upstream.
   inner's `_used_bytes` gauges with their limits and consider raising its
   unit's `MemoryHigh`.
 
-**Will not succeed as sent (`outcome=refused`, access log `DOWN`).**
+**Will not succeed as sent (`outcome=refused`, access log `DOWN`, or
+`REJECT` for `relay_oversize`).**
 
 - `relay_oversize`: one request needs more of a relay pool than the whole
   pool (`detail` names it), and every retry fails the same way, so the
@@ -578,7 +593,7 @@ expect reuse, and `narrows_relay_hits_total` stays flat.
 
 | Status | Cause |
 | --- | --- |
-| 400 | The request path is not a normal absolute path. |
+| 400 | The request target has no path that starts with `/`, for example `OPTIONS *`. |
 | 401 | `allow_anonymous` is false, and the request lacks `tenant_header` (when configured) or has neither `Authorization` nor `x-api-key` (when not). |
 | 404 | No route matches the host and path. |
 | 405 | CONNECT: the client uses the relay as an HTTP proxy instead of a base URL. |

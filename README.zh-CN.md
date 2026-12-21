@@ -57,9 +57,10 @@ new outer -CA ca.pem -CAkey ca.key -addext basicConstraints=CA:FALSE \
 new relay -CA ca.pem -CAkey ca.key -addext basicConstraints=CA:FALSE
 ```
 
-**3. 调整示例配置。** 示例文件基本已经适合这个演示：relay 在 127.0.0.1:8080 上等客户端连接；outer 在 7443 上等 relay，在 7444 上等 inner；relay 的兜底路由把请求发到 127.0.0.1:9000，inner 的 `allowlist` 允许这个地址；outer 和 inner 都设了 `tunnel = true`，所以走 loopback 的 WAN hop 不需要证书。还剩两处要改。示例 inner 把数据存在 `/var/lib/narrows`，改成一个本地目录。再打开 relay 的访问日志，这样能看到每个请求花了多少：
+**3. 调整示例配置。** 示例文件基本已经适合这个演示：relay 在 127.0.0.1:8080 上等客户端连接；outer 在 7443 上等 relay，在 7444 上等 inner；relay 的兜底路由把请求发到 127.0.0.1:9000，inner 的 `allowlist` 允许这个地址；outer 和 inner 都设了 `tunnel = true`，所以走 loopback 的 WAN hop 不需要证书。还剩三处要改。示例配置的内存预算取自运行它们的 systemd unit 的内存限额（见[在 systemd 下运行](docs/zh-CN/operations.md#在-systemd-下运行)）；普通 shell 没有这个限额，而没有限额的角色会拒绝启动，所以给每个角色设 256 MiB 的 `memory_bytes`。示例 inner 把数据存在 `/var/lib/narrows`，改成一个本地目录。再打开 relay 的访问日志，这样能看到每个请求花了多少：
 
 ```sh
+sed -i '1a memory_bytes = 268435456' relay.toml outer.toml inner.toml
 mkdir -m 0700 store
 sed -i 's|"/var/lib/narrows"|"store"|' inner.toml
 sed -i 's|^access = false|access = true|' relay.toml
@@ -114,7 +115,7 @@ cd .. && rm -r narrows-demo
 - **租户之间相互隔离。** 只有凭据相同的请求之间才会复用请求字节（见[租户](docs/zh-CN/configuration.md#租户)）。
 - **内存有上限。** 每个角色把它的 `memory_bytes` 分成固定的几个池，为请求分配内存前先在池里预留空间。池满时，新的工作被拒绝或等待；没有东西会无限增长。这些池只管请求数据，不是整个进程，所以 RSS 比 `memory_bytes` 高。见[内存预算](docs/zh-CN/configuration.md#内存预算)。
 - **磁盘有上限。** 只有 inner 把请求数据写到磁盘。它的 store 最多用到所在文件系统总大小的 70 %，一个 body 在最后一次使用一小时后过期。store 满了，请求照常通过，只是不再存下来供复用。见[磁盘](docs/zh-CN/configuration.md#磁盘)。
-- **body 大小。** 上限是 `max_body_bytes`，最大 256 MiB；更大的 body 得到 413。对于全是新字节的 body，relay 的内存预算给出一个更低的实际上限：relay 内存为示例的 1 GiB 时约 108 MB。
+- **body 大小。** 上限是 `max_body_bytes`，最大 256 MiB；更大的 body 得到 413。relay 的 `memory_bytes` 至少要是 `max_body_bytes` 的四倍；不够时 relay 拒绝启动，并给出最小值（见 [Relay 顶层](docs/zh-CN/configuration.md#relay-顶层)）。
 - **时间。** relay 从客户端读完整个请求 body 之后，请求必须在 120 秒内到达上游并拿到响应头；这个时间是固定的。之后响应要流多久就流多久。对大上传（编码后超过 64 KiB 的上传），outer 先估算它能否按时送完，送不完就以 503 拒绝。估算只算 WAN 保证给大上传的那一份速率：`large_share_percent`，默认是 outer 发送速率（pacing 速率）的 30 %。按默认值，能准入的最大上传在 30 Mbit/s 时约为 120 MB 新字节，10 Mbit/s 时约为 40 MB。
 - **容量不足或连接断开时**，relay 通常回答 503 并带 `Retry-After`（`retry_after_seconds`，默认 5）；它从不无限排队。并非所有失败都是 503：超出 relay socket 池的客户端连接会被立刻关闭；响应头发出后才失败的响应会提前结束。503 也不一定说明上游没见过这个请求：如果上游收到了请求，然后在回答前失败，客户端同样得到 503。只对可以安全重复的请求做自动重试；LLM API 调用通常可以，但会再花一次 token。
 - **日志里没有内容。** 日志和 metric 从不包含请求或响应的内容、头和凭据。inner 的 store 会在磁盘上保存请求 body，直到它们过期。
@@ -145,7 +146,7 @@ just release aarch64-unknown-linux-musl mimalloc
 使用 x86_64 Linux，装好 rustup、C/C++ 工具链、CMake、pkg-config、just 和 cargo-deny。测试需要 loopback、信号、`/proc`，以及支持 `fallocate` 的文件系统。
 
 - `just check` 运行 rustfmt、Clippy 和测试。
-- `just vectors` 只运行 wire format 和磁盘格式的检查。`just vectors-tuned` 用更小的队列再跑一遍。
+- `just vectors` 只运行 wire format 和磁盘格式的检查。`just vectors-tuned` 用更小的队列上限和上传块再跑一遍（测试以 `NARROWS_TEST_SMALL_QUEUES` 构建）。
 - 有意修改格式之后，`just vectors-update` 重写格式 fixture。先审阅 `git diff -- tests/vectors`，再运行一次 `just vectors`。
 - `just audit` 检查依赖的来源、许可证、禁用项和安全公告。
 - `bench/README.md` 介绍 `just bench quick`。

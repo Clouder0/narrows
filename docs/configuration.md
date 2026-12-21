@@ -55,7 +55,7 @@ that matches no route gets 404. Each route needs `host`, `prefix` or both.
 | --- | --- | --- | --- | --- |
 | `host` | host name | none | live | Matches the request's host (from the URI or the `Host` header), ignoring case and port. Write the host without a port. Clients that use the relay as their base URL send the relay's own host name here, so most deployments route by `prefix`. |
 | `prefix` | string | none | live | Matches when the request path starts with this string; it must start with `/`. It is a plain string match: `/v1` also matches `/v10`. The path is forwarded unchanged. |
-| `target` | URL | required | live | Upstream that receives the request, as the inner sees it: `http://host[:port]`, `https://host[:port]`, or `IP:port` for plain HTTP. No path. The inner's `allowlist` must permit it. |
+| `target` | URL | required | live | Upstream that receives the request, as the inner sees it: `http://host[:port]`, `https://host[:port]`, or `IP:port`, short for `http://IP:port`. No path. The inner's `allowlist` must permit it: a target whose host is an IP address matches an entry with the same address and port; a host name matches only `["*"]`. |
 
 The inner speaks HTTP/1.1 to the upstream and opens a new connection for
 every request. It sets the `Host` header to the target's host and port and
@@ -106,7 +106,7 @@ The outer accepts relays on `listen` and the inner's two WAN connections on
 | --- | --- | --- | --- | --- |
 | `listen` | IP:port | required | restart | mTLS listener for relays. |
 | `wan_listen` | IP:port | required | restart | Listener for the inner. Always a specific address and port, never `0.0.0.0`, `::` or port 0. With `tunnel = true` it must also be a private address (RFC 1918, 100.64.0.0/10, link-local, loopback, or IPv6 unique-local). |
-| `memory_bytes` | integer | the unit's memory limit less 128 MiB | restart | Memory budget for the whole outer, 64 KiB of it for each place of the pool of connections that have not authenticated. Set it only to override what the outer derives from its unit's limit ([Run under systemd](operations.md#run-under-systemd)). Below the minimum the outer computes (about 71 MiB) it refuses to start and names it. See [Memory budgets](#memory-budgets). |
+| `memory_bytes` | integer | the unit's memory limit less 128 MiB | restart | Memory budget for the whole outer. It reserves 64 KiB for each place in the handshake pool, which holds connections that have not authenticated yet. Set it only to override what the outer derives from its unit's limit ([Run under systemd](operations.md#run-under-systemd)). Below the minimum the outer computes (about 71 MiB) it refuses to start and names it. See [Memory budgets](#memory-budgets). |
 | `tunnel` | boolean | false | restart | Set to true only if the WAN path is already an authenticated, encrypted tunnel; the WAN hop then runs without TLS. Set either `tunnel = true` or `[wan_tls]`, not both. |
 | `[tls]` | table | required | live | Server certificate for relays, and the CA that signed the relays' client certificates. |
 | `[wan_tls]` | table | none | live | Server certificate for the inner, and the CA that signed the inner's client certificate. Adding or removing the table needs a restart. |
@@ -128,7 +128,7 @@ these keys apply at once, also to uploads already queued.
 | Key | Type | Default | Reload | Meaning |
 | --- | --- | --- | --- | --- |
 | `rate_bytes_per_second` | integer | 3750000 (30 Mbit/s) | live | Uplink capacity of the WAN that narrows may use, from 125000 to 1250000000. Set it to the link's capacity, or to narrows' share if other traffic uses the link. The outer also measures the link, and sends at 90 % of the lower of its measurement and this value. |
-| `max_wait_ms` | integer | 100 | live | At most 1000. The outer refuses new uploads while the queue of small uploads would take longer than this to send. Higher values queue more and refuse less. |
+| `max_wait_ms` | integer | 100 | live | At most 1000. The outer refuses new uploads, small and large, while the queue of small uploads would take longer than this to send. Higher values queue more and refuse less. |
 | `large_share_percent` | integer | 30 | live | From 1 to 99. Share of the WAN rate that large uploads keep when small uploads compete with them. Admission of a large upload counts only this share, so it also sets the largest upload that can cross in time. |
 | `cancel_bytes` | integer | 1048576 (1 MiB) | live | When a client cancels a request, the outer may still finish its upload so the inner can store the body. It does so if the rest of the upload is at most `cancel_bytes`. |
 | `cancel_ms` | integer | 1000 | live | At most 120000. It also finishes a cancelled upload if the rest can be sent within this time at the current pace. |
@@ -233,9 +233,7 @@ for requests, not the whole process: RSS is higher, by the allocator's
 retained memory, thread stacks, TLS state and the inner's store index,
 which the 128 MiB is for. The *Name* column is
 the pool's name in `/status` and in the `narrows_<role>_<name>_limit_bytes`
-and `_used_bytes` metrics. The tables' last column is for a 1 GiB budget
-on the relay, a 768 MiB transfer budget on the outer and 532 MiB on the
-inner.
+and `_used_bytes` metrics. The tables' last column is for a 1 GiB budget on the relay, a 768 MiB transfer budget on the outer and 532 MiB on the inner (where one share is then 16 MiB).
 
 **Relay**
 
@@ -265,7 +263,7 @@ tenant's share is refused with `relay_metadata`. Large uploads are also limited 
 **Outer**. 64 KiB is reserved for each place of the handshake pool, the
 connections that have not authenticated yet (see
 [Network](operations.md#network)); at 1 GiB that is 4096 places and
-256 MiB. The rest, the transfer budget, is split into 24 shares. Below a
+256 MiB. The rest, the transfer budget, is split into 24 shares: the pools below take 23, and the last is slack. Below a
 256 MiB transfer budget the two WAN connections keep their 32 MiB and the
 other pools split what is left in the same proportions.
 
@@ -282,24 +280,22 @@ The outer accepts at most 64 relay connections; this is fixed. With a
 large `window_log` or a small `memory_bytes`, the `connections` pool can
 allow fewer. A relay connection beyond the limit fails its TLS handshake.
 
-**Inner**. 4 MiB is set aside for store maintenance; the
-rest is split into 33 shares. Only some pools are reported by name.
+**Inner**. 4 MiB is set aside for store maintenance; the rest is split into 33 shares.
 
 | Pool | Name | Shares | At 532 MiB |
 | --- | --- | --- | --- |
-| Rebuilding requests, response scratch | — | 20 | 320 MiB |
-| Replies with base suggestions | — | 1 | 16 MiB |
+| Rebuilding requests, response scratch | `rebuild` | 20 | 320 MiB |
+| Replies with base suggestions | `replies` | 1 | 16 MiB |
 | Uploads waiting for the worker | `uploads` | 2 | 32 MiB |
 | Responses waiting for the WAN | `downlink_queue` | 4 | 64 MiB |
 | Parent to worker | `ipc` | 2 | 32 MiB |
-| Each WAN connection, 1/16 share of it for control frames | `lane_queues` | 2 | 32 MiB |
+| Each of the two WAN connections, 1/16 share of each for control frames | `lane_queues` | 2 each | 64 MiB for both |
 
-On the inner, memory beyond about 33 GiB stays unused.
+`lane_queues` reports only the lanes that are online. A share is at most
+1 GiB, so on the inner memory beyond about 33 GiB stays unused.
 
 During an inner handover the old worker keeps its memory until its last
-response ends, on top of the new worker's. A derived `memory_bytes` is half
-of the limit less 128 MiB for that reason; one set in the TOML is per worker,
-so leave room for twice it.
+response ends, on top of the new worker's. A derived `memory_bytes` is half of the limit less 128 MiB for that reason; one set in the TOML covers the parent and one worker, so leave room for twice it.
 
 ## Disk
 

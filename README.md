@@ -87,11 +87,16 @@ relay listens for clients on 127.0.0.1:8080; the outer listens for the
 relay on 7443 and for the inner on 7444; the relay's catch-all route sends
 requests to 127.0.0.1:9000, which the inner's `allowlist` permits; and the
 outer and inner set `tunnel = true`, so the WAN hop on loopback needs no
-certificates. Two changes remain. The example inner stores data in
+certificates. Three changes remain. The examples take their memory budget
+from the memory limit of the systemd unit they run in
+([Run under systemd](docs/operations.md#run-under-systemd)); a plain shell
+has no such limit, and a role without one refuses to start, so give each
+role a `memory_bytes` of 256 MiB. The example inner stores data in
 `/var/lib/narrows`; use a local directory instead. And turn on the relay's
 access log so you can see what each request cost:
 
 ```sh
+sed -i '1a memory_bytes = 268435456' relay.toml outer.toml inner.toml
 mkdir -m 0700 store
 sed -i 's|"/var/lib/narrows"|"store"|' inner.toml
 sed -i 's|^access = false|access = true|' relay.toml
@@ -188,12 +193,13 @@ To deploy for real, read [Operations](docs/operations.md) and the
   after its last use. When the store is full, requests still go through;
   they are just not stored for reuse. See [Disk](docs/configuration.md#disk).
 - **Body size.** `max_body_bytes`, at most 256 MiB. Larger bodies get 413.
-  The relay's memory budget sets a lower practical limit for bodies of new
-  bytes: about 108 MB at the example's 1 GiB of relay memory.
+  The relay's `memory_bytes` must be at least four times
+  `max_body_bytes`; below that the relay refuses to start and names the
+  minimum (see [Relay top level](docs/configuration.md#relay-top-level)).
 - **Time.** Once the relay has read the whole request body from the
   client, the request must reach the upstream and get its response headers
   within 120 seconds; this is fixed. After that the response streams for as
-  long as it takes. The outer admits a large upload only if the share of
+  long as it takes. The outer admits a large upload (over 64 KiB on the wire) only if the share of
   the WAN that large uploads are guaranteed (`large_share_percent`, 30 % by
   default, of the paced rate) can carry it in time, and refuses it with 503
   otherwise. At the defaults that is about 120 MB of new bytes at 30 Mbit/s
@@ -216,7 +222,7 @@ To deploy for real, read [Operations](docs/operations.md) and the
 - [Configuration reference](docs/configuration.md): every key of every role.
 - [Operations](docs/operations.md): deploy, reload, upgrade, monitor,
   troubleshoot.
-- [Metrics](docs/metrics.md): every Prometheus metric.
+- [Metrics reference](docs/metrics.md): every Prometheus metric.
 - [Glossary](docs/glossary.md): wire and storage terms.
 - [Design notes](docs/design/) record why things are the way they are.
 
@@ -247,7 +253,8 @@ supports `fallocate`.
 
 - `just check` runs rustfmt, Clippy and the tests.
 - `just vectors` runs only the wire and disk format checks.
-  `just vectors-tuned` repeats them with smaller queues.
+  `just vectors-tuned` repeats them with smaller queue limits and upload
+  blocks, as the tests build them with `NARROWS_TEST_SMALL_QUEUES`.
 - `just vectors-update` rewrites the format fixtures after an intended
   format change. Review `git diff -- tests/vectors`, then run
   `just vectors` again.

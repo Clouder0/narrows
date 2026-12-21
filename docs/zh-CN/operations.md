@@ -33,7 +33,7 @@ clients → relay ── mTLS ── outer ══ WAN ══ inner → upstream
 
 outer 的两个端口在认证之前就得接受连接，所以没有凭据的对端也能连上来，而且可以随意建立连接。一条连接只有在完成认证后才占用 relay 或 lane 的位置：relay 要完成 TLS 握手，inner 要发完 HELLO。在那之前，它在一个握手池里最多等 3 s；两个端口共用这个池。池的位置数取三者中最小的：outer 打开文件数上限的一半、`memory_bytes` 的四分之一按每个位置 64 KiB 折算的数量、4096。池满时，每条新连接会挤掉等得最久的那条。一个 150 ms RTT 的正常对端完成握手前大约要在池里待 1 s；攻击者要把它挤出去，每秒得建 4000 多条新连接（`LimitNOFILE=4096` 时是 2000 条）。等待中的连接最多读 8 KiB：relay 或 inner 的 ClientHello 和证书必须放得下，P-256 证书链绰绰有余（测试里是 2.4 KiB）；读得更多就关闭连接。这样每个位置最多占 64 KiB，`memory_bytes` 为每个位置都预留了这么多（[在 systemd 下运行](#在-systemd-下运行)）。`narrows_outer_handshakes` 显示池的占用，`narrows_outer_handshakes_limit` 显示位置数，`narrows_outer_handshakes_evicted_total` 显示被挤掉的次数。与每个角色一样，outer 启动时把打开文件数的软上限提到硬上限。如果你知道 relay 和 inner 的地址，再在两个端口前面的防火墙上只放行这些地址。
 
-持有 relay 证书的人可以在请求里自称任何租户：relay 说是哪个租户就是哪个。这样的证书能读到每个租户存下的请求：以某个租户的名义发一个请求，让它的开头（前 4 KiB 或更多）与该租户某个已存的请求相同，目标是 inner 的 `allowlist` 允许的任一上游。要像对待所有租户流量的凭据那样对待 relay 的私钥。
+持有 relay 证书的人可以在请求里自称任何租户：relay 说是哪个租户就是哪个。这样的证书能读到每个租户存下的请求：以某个租户的名义发一个请求，让它的开头（前 4 KiB 或更多）与一个已存的请求相同；inner 会把那个已存的 body 作为 base 推荐出来，它的字节随后就能被复制进一个发往 inner 的 `allowlist` 允许的任一上游的请求，包括证书持有者自己运行的上游。要像对待所有租户流量的凭据那样对待 relay 的私钥。
 
 ### 接入客户端
 
@@ -79,7 +79,7 @@ relay 和 outer 用同样的 unit，把 `ExecStart` 里的角色换成 `relay` �
 
 每个 unit 都设 `MemoryHigh`：内存方面，每个角色只需要这一个数。socket 方面只需要 `LimitNOFILE`：每个角色启动时把打开文件数的软上限提到硬上限，outer 的握手池由它和内存一起决定。每个角色在启动时按这些限额确定自己的大小：
 
-- 内存限额 L 是 unit 所在 cgroup 及其上每一层 slice 的 `memory.high` 或 `memory.max` 中最小的那个（即 systemd 的 `MemoryHigh` 和 `MemoryMax`），并且不超过主机内存（/proc/meminfo 里的 `MemTotal`）。outer 和 relay 的 `memory_bytes` = L − 128 MiB；inner 的是 (L − 128 MiB) / 2，因为交接时旧 worker 在新 worker 旁边保有自己的预算：所有可能同时运行的部分都放得进 L。那 128 MiB 是进程在各个池之外占用的内存：进程本身（空闲时约 20 MiB RSS）、分配器留着的内存、线程栈、已认证连接的 TLS 状态、内核的 socket 内存（cgroup v2 把它算在 unit 头上），以及 inner 的 store 索引和 page cache。TOML 顶层的 `memory_bytes` 会覆盖由这个限额推算出的值。两者都没有时，角色拒绝启动，并说明要设什么。
+- 内存限额 L 是 unit 所在 cgroup 及其上每一层 slice 的 `memory.high` 或 `memory.max` 中最小的那个（即 systemd 的 `MemoryHigh` 和 `MemoryMax`），并且不超过主机内存（/proc/meminfo 里的 `MemTotal`）。outer 和 relay 的 `memory_bytes` = L − 128 MiB；inner 的是 (L − 128 MiB) / 2，因为交接时旧 worker 在新 worker 旁边保有自己的预算：所有可能同时运行的部分都放得进 L。那 128 MiB 是进程在各个池之外占用的内存：进程本身（空闲时约 20 MiB RSS）、分配器留着的内存、线程栈、已认证连接的 TLS 状态、内核的 socket 内存（cgroup v2 把它算在 unit 头上），以及 inner 的 store 索引和 page cache。`MemTotal` 只给 cgroup 限额封顶，不是没有限额时的后备值。TOML 顶层的 `memory_bytes` 会取代推算出的值。既没有 cgroup 限额也没有 `memory_bytes` 时，角色拒绝启动，并说明要设什么。
 - outer 握手池的位置数是打开文件数上限的一半，同时不超过 `memory_bytes` 的四分之一按每个位置 64 KiB 折算的数量，也不超过 4096；至少 16。`memory_bytes` 为每个位置预留 64 KiB，所以握手洪泛和占满的传输池加在一起，也不会超出 `memory_bytes`。剩下的是传输预算 T，按[内存预算](configuration.md#内存预算)里的方式划分。
 - relay 在它能用的每个核上跑一个线程（`CPUQuota` 也算在内）；outer 和 inner 各只跑一个线程。
 - 低于最小值时，角色拒绝启动，并打印最小的 `memory_bytes`：outer 约 71 MiB（两个 WAN 解码器，加一条用最大 `window_log` 的 relay 连接）；inner 每个 worker 37 MiB（对应限额 202 MiB）；relay 是能在 `bodies` 那四分之一里完整放下一个 `max_body_bytes` 大小的 body 并扫描它的最小预算（至少 64 MiB；示例的 body 上限是 64 MiB，对应 256 MiB）。限额要再加 128 MiB。预算高于最小值但不宽裕时，各个池按比例变小，而不是拒绝启动。
@@ -103,7 +103,7 @@ relay 和 outer 用同样的 unit，把 `ExecStart` 里的角色换成 `relay` �
 
 1. outer 和 inner 各自记录 `WAN lane=0 online` 和 `WAN lane=1 online`。inner 记录 `ready in ... generation=1`。relay 记录 `outer connected`。
 2. 如果 relay 有 `[admin]` 表，`curl http://<relay admin address>/readyz` 返回 `ready`。
-3. 可选：用合成数据测一遍整条路径。在 inner 那一侧运行 `narrows check upstream IP:PORT`。如果 inner 的 `allowlist` 还没有允许这个 `IP:PORT`，把它加进列表并重载。在一台 relay 主机上，用 relay 的证书文件运行 `narrows check relay OUTER:PORT CA.pem CLIENT.pem CLIENT.key IP:PORT`。它自己作为一个 relay 连接 outer（不经过 relay 进程），发送 20 轮合成对话。退出码 0 表示每个回答都对得上，并且后面几轮复用了前面的内容。`narrows check --help` 解释各个参数和退出码。如果你加了测试用的条目，删掉它，再重载一次。
+3. 可选：用合成数据测一遍整条路径。在 inner 那一侧运行 `narrows check upstream IP:PORT`。如果 inner 的 `allowlist` 还没有允许这个 `IP:PORT`，把它加进列表并重载。在一台 relay 主机上，用 relay 的证书文件运行 `narrows check relay OUTER:PORT CA.pem CLIENT.pem CLIENT.key IP:PORT`。它自己作为一个 relay 连接 outer（不经过 relay 进程），发送 20 轮合成对话，每秒一轮；`IP:PORT` 后面还可以跟两个可选参数，分别设轮数和间隔（ms）。退出码 0 表示每个回答都对得上，并且后面几轮复用了前面的内容。`narrows check --help` 解释各个参数和退出码。如果你加了测试用的条目，删掉它，再重载一次。
 
 ## 重载
 
@@ -139,7 +139,7 @@ narrows 的不同版本之间不兼容：每个 relay、outer 和 inner 都要�
 
 回滚时，用旧的可执行文件做同样的步骤。
 
-0.1.0 之后，store 格式从 NR1 改成了 NR2：journal 现在会保存 relay 压缩过的 literal。跨越 store 格式变更时：
+0.1.0 打 tag 之后，store 格式从 NR1 改成了 NR2：journal 现在会保存 relay 压缩过的 literal。变更前后的可执行文件都报告版本 0.1.0，wire format 也相同，只有 inner 的 store 不同。所以跨越这次变更时只重启 inner，各 relay 和 outer 继续运行：
 
 - 升级 inner：用新的可执行文件重启它即可。它启动时会自己清空 NR1 的 store，并记录 `store format NR1 replaced by NR2, volume invalidated new_volume=...`；随后各 relay 丢掉旧 volume 的 hint，随着客户端发来请求，复用会恢复。
 - 回滚之前必须先清空 store。旧版本的 inner 拒绝 NR2 的 store：它记录 `store open failed`，并以 `invalid volume record` 退出。停掉 inner，清空它的 store 目录（第 3 步），再启动旧的可执行文件。store 只是 base 的缓存，正确性不依赖其中任何东西。
@@ -175,12 +175,12 @@ inner 每秒报告一次状态，空闲时也一样。三秒收不到报告，ou
 
 通过 Prometheus 的 `rule_files` 加载 [prometheus-rules.yml](../../examples/prometheus-rules.yml)。每个 admin 端点分别抓取。先用下面的阈值，再按本地流量调整。另外用 Prometheus 的 `up` 监控抓取失败，因为停掉的进程报告不了 readiness。
 
-| 告警 | 先查什么 |
+| 告警 | 什么时候触发，先查什么 |
 | --- | --- |
 | `NarrowsFailures` | 某一个 reason 连续 5 分钟超过所有 attempt 的 2%。在下文查这个 reason，并比较 outer 和 inner 的失败计数器。 |
 | `NarrowsRestart` | 最近 15 分钟内运行时间变小了。查进程的退出状态和 inner 的 `worker lost` 日志行。 |
 | `NarrowsDown` | 某个角色或某条 WAN lane 连续 2 分钟不 ready。查 `/status` 和 `connect failed` 日志行。 |
-| `NarrowsPeerVersion` | 最近 5 分钟内有一次连接失败。比较 `local` 和 `remote` 两个指纹，并一起[升级](#升级)。 |
+| `NarrowsPeerVersion` | 最近 5 分钟内，有 relay 或 inner 因为 outer 使用另一种 wire format 而连接失败。比较 `connect failed ... step=version` 那一行里的 `local=` 和 `remote=`，并一起[升级](#升级)。 |
 | `NarrowsStore` | 按 `op` 和 `kind` 查最近 10 分钟的错误。磁盘满或 store 到达上限会让复用停止，但请求仍然成功。 |
 
 [Grafana dashboard](../../examples/grafana.json) 按 reason 显示失败，并显示每个角色的[阶段 p99](metrics.md#各阶段的延迟)。比较时用相同的时间窗口。outer 的 `drain` 要把小上传和大上传分开看。它从在 WAN lane 上写 OPEN 开始，到写 END 为止，包括 pacing、背压和传输时间。即使小上传在队列里的初始等待时间一直很低，它们的 `drain` 上升也可能说明某条 lane 被堵住了。
@@ -189,7 +189,7 @@ inner 每秒报告一次状态，空闲时也一样。三秒收不到报告，ou
 
 每个进程把日志写到 stderr，每个事件一行，前缀是 `narrows:`。轮转和保留交给 journald 或你的容器运行时。
 
-- `[log] level` 过滤日志行：`error`、`warn`、`info`（默认）、`debug`。错误以及启动、停止、重载事件在任何级别下都会记录；警告在级别为 `warn`、`info` 或 `debug` 时记录。
+- `[log] level` 过滤日志行：`error`、`warn`、`info`（默认）、`debug`。错误以及启动、停止、重载事件在任何级别下都会记录；`level` 为 `warn`、`info` 或 `debug` 时记录警告。
 - 同一类日志行重复出现时，每十秒最多记一次；这一类的下一行会写明省略了多少行（`suppressed=N`）。要计数请用 metric，不要数日志行。
 - 每个角色把一个失败的请求记成一行，同样受频率限制：
 
@@ -197,7 +197,7 @@ inner 每秒报告一次状态，空闲时也一样。三秒收不到报告，ou
   narrows: failed attempt=6b925b5700000001 stream=2 lane=0 tenant=6682410349815445784 outcome=error reason=inner_upstream_connect detail="inner_upstream_connect"
   ```
 
-  relay 给每个请求一个 `attempt` id，outer 和 inner 记录同一个 id，所以可以跨三个角色追踪一个请求。`reason` 指出是哪个地方判定了失败；`narrows_<role>_attempts_total` 和 `_failures_total` 这两个 metric 也用同样的名字作标签。`outcome` 是 `full`（没有容量，稍后再试）、`refused`（这个请求照原样不会成功）、`disconnect`、`error` 或 `cancelled`。设计笔记里的 [reason 登记表](../design/observability.md#11-registry)列出了每个 reason 以及该查什么。
+  relay 给每个请求一个 `attempt` id，outer 和 inner 记录同一个 id，所以可以跨三个角色追踪一个请求。`reason` 指出是哪个地方判定了失败；relay 的 `narrows_relay_attempts_total`，以及 outer 和 inner 的 `_failures_total`，也用同样的名字作标签。`outcome` 是 `full`（没有容量，稍后再试）、`refused`（这个请求照原样不会成功）、`disconnect`、`error` 或 `cancelled`。设计笔记里的 [reason 登记表](../design/observability.md#11-registry)列出了每个 reason 以及该查什么。
 - 在 relay 上设 `[log] access = true`，每个 HTTP 请求会多一行：
 
   ```text
@@ -217,7 +217,7 @@ inner 每秒报告一次状态，空闲时也一样。三秒收不到报告，ou
   | `total_us` | 到写这一行为止的微秒数。 |
   | `outcome` | 见下表。 |
 
-  下表是访问日志的 `outcome`，与 `failed` 行里小写的 `outcome` 是两套取值。
+  下表是访问日志自己的 `outcome`，取值与上面 `failed` 行里的 `outcome` 不同。
 
   | Outcome | 含义 |
   | --- | --- |
@@ -242,16 +242,16 @@ inner 每秒报告一次状态，空闲时也一样。三秒收不到报告，ou
 
 **容量不足（`outcome=full`，访问日志 `FULL`）。**
 
-- `relay_*` 这类 reason（`relay_work`、`relay_encoded` 等）：relay 的某个池满了。把每个 `narrows_relay_<pool>_used_bytes` 和对应的 `_limit_bytes` 比较（池的名字见[内存预算](configuration.md#内存预算)）。`bodies` 或 `h2_windows` 池满时没有 reason 日志行，表现为 `narrows_relay_body_refusals_total` 增长。调高 unit 的 `MemoryHigh`，或者把客户端分散到更多 relay 上。
+- `relay_*` 这类 reason（`relay_work`、`relay_encoded` 等）：relay 的某个池满了。把每个 `narrows_relay_<pool>_used_bytes` 和对应的 `_limit_bytes` 比较（池的名字见[内存预算](configuration.md#内存预算)）。`bodies` 或 `h2_windows` 池满时没有 reason 日志行。`bodies` 池满时回答 503，表现为 `narrows_relay_body_refusals_total` 增长；`h2_windows` 池满时新的客户端连接被立刻关闭，没有 503 也没有计数器，所以要把 `narrows_relay_h2_windows_used_bytes` 和它的上限比较。调高 unit 的 `MemoryHigh`，或者把客户端分散到更多 relay 上。
 - `outer_small_backlog`、`outer_large_backlog`：WAN 上行满了。确认 `rate_bytes_per_second` 与链路相符（`narrows_outer_rate_estimate_bytes_per_second` 显示 outer 测到的值）。如果相符，说明链路对这个负载来说太小；调高 `max_wait_ms` 只是用排队延迟换来更少的拒绝。
-- `outer_deadline_admit`：按大上传的速率份额，一个大上传无法在请求的期限内送过 WAN。只要 body 相对链路太大，链路空闲时也会这样；见 [README](../../README.zh-CN.md#保证和限制) 里的时间限制。重试没有用。
+- `outer_deadline_admit`：按大上传的速率份额，一个大上传无法在请求的期限内送过 WAN。只要 body 相对链路太大，链路空闲时也会这样；见 [README](../../README.zh-CN.md#保证和限制) 里的时间限制。它的 outcome 是 `full`，但同一个 body 重试也没有用。
 - `outer_downlink`：响应占满了 WAN 的另一个方向。只有更多带宽或更少负载才有用。
 - `inner_recovering`：inner 的 worker 正在启动或交接。
 - `inner_upstream_stall`：上游停止读取请求 body 的时间超过了 `upstream_write_ms`（默认 1000 ms，对所有上游都一样）。比这短的暂停，例如上游的一次垃圾回收停顿，只会让上传变慢。
 - `inner_readers`：查看 `narrows_inner_readers` 和失败日志行里的租户。单个租户用到 14 个 reader 就会占满它的大上传份额，远低于总数 32。见 [reader 份额](../design/uplink.md#7--readers-of-large-uploads-by-tenant)。
 - 其他 `inner_*` reason：inner 上的某个池或槽位满了；把 inner 的 `_used_bytes` 各 gauge 和对应的上限比较，考虑调高它的 unit 的 `MemoryHigh`。
 
-**照原样不会成功（`outcome=refused`，访问日志 `DOWN`）。**
+**照原样不会成功（`outcome=refused`，访问日志 `DOWN`；`relay_oversize` 是 `REJECT`）。**
 
 - `relay_oversize`：一个请求需要的 relay 池空间比整个池还大（`detail` 给出是哪个池），每次重试都会以同样方式失败，所以客户端得到 413（访问日志 `REJECT`）。调高 relay unit 的 `MemoryHigh`。
 - `inner_target`：路由的 `target` 不在 inner 的 `[worker] allowlist` 里。以 `IP:port` 的形式加进去。带主机名的 target 会被拒绝，除非 allowlist 是 `["*"]`。
@@ -306,7 +306,7 @@ outer 的 `narrows_outer_lane_online` 为 0，inner 记录 `connect failed peer=
 
 | 状态 | 原因 |
 | --- | --- |
-| 400 | 请求路径不是普通的绝对路径。 |
+| 400 | 请求目标里没有以 `/` 开头的路径，例如 `OPTIONS *`。 |
 | 401 | `allow_anonymous` 为 false，并且请求缺少 `tenant_header`（配置了时），或者 `Authorization` 和 `x-api-key` 都没有（没配置时）。 |
 | 404 | 没有路由匹配这个 host 和路径。 |
 | 405 | CONNECT：客户端把 relay 当作 HTTP 代理，而不是 base URL。 |

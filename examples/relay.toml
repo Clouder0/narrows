@@ -5,7 +5,7 @@ outer = "127.0.0.1:7443" # host:port, also used to verify the server certificate
 # memory_bytes is the unit's memory limit (MemoryHigh) less 128 MiB;
 # `narrows relay capacity FILE` prints it. Set it here only to override.
 max_body_bytes = 67108864 # at most 256 MiB
-hints = "relay.hints" # optional, one file per relay, saved every minute and on exit
+hints = "relay.hints" # optional, one file per relay, saved every minute and on exit; absolute in production
 body_idle_timeout_seconds = 30
 retry_after_seconds = 5 # seconds for local 503 responses
 allow_anonymous = false # true shares tenant 0 for unauthenticated requests
