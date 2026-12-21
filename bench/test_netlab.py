@@ -120,6 +120,53 @@ def snapshot(packets, dropped):
     )
 
 
+class Counters(unittest.TestCase):
+    def setUp(self):
+        self.old = snapshot((0, 0), (0, 0))["there"]
+        self.new = snapshot(PACKETS, (153, 62))["there"]
+
+    def check(self, *missing):
+        for snap in (self.old, self.new):
+            for band in snap["router"]:
+                for key in missing:
+                    del band[key]
+        return netlab._check(self.old, self.new, netlab.Way(loss=LOSS), 1, 2)
+
+    def test_generic_stats(self):
+        # Older tc reports only qdisc totals. Count queued packets and both
+        # bands, but do not call every drop a random loss.
+        shaped, fault = self.new["router"]
+        shaped.update(packets=shaped["packets"] - 30, qlen=20)
+        fault["drops"] = 10
+        rows, problems = self.check("delayed", "dropped")
+        self.assertEqual(problems, [])
+        self.assertEqual(rows["blackholed"], 10)
+        self.assertEqual(rows["drops"], 153)
+        for key in ("delayed", "dropped", "overflow"):
+            self.assertIsNone(rows[key])
+        for check in ("aggregation", "overflow", "random loss"):
+            self.assertIn(check, " ".join(rows["skipped"]))
+
+    def test_generic_stats_still_catch_mismatches(self):
+        self.new["router"][0]["packets"] -= 1000
+        self.new["sender"] = [dict(kind="netem", handle="1:", packets=1)]
+        _, problems = self.check("delayed", "dropped")
+        self.assertIn("netem on the sending host's interface", problems)
+        self.assertTrue(any("netem handled" in p for p in problems), problems)
+
+    def test_partial_stats(self):
+        self.new["router"][0]["drops"] += 1
+        _, problems = self.check("delayed")
+        self.assertIn("1 packets overflowed the netem queue", problems)
+
+    def test_full_stats(self):
+        rows, problems = self.check()
+        self.assertEqual(problems, [])
+        self.assertNotIn("skipped", rows)
+        self.assertEqual(rows["dropped"], 153)
+        self.assertEqual(rows["overflow"], 0)
+
+
 class Loss(unittest.TestCase):
     def setUp(self):
         self.lab = Lab()
