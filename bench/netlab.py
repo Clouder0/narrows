@@ -22,7 +22,8 @@ link and direction: netem sits only on the router (not on a host's sending
 interface), its options read back as configured, every packet entering the
 router went through it, no veth dropped a packet (loss netem did not
 decide), netem handled packets one by one (no offload aggregation), random
-loss is within 3 sigma of the set rate, no queue overflow and the data rate
+loss falls inside a binomial interval (at most 1e-4 false rejection risk
+across all directions per verify()), no queue overflow and the data rate
 stays under the set bandwidth. warm() checks the RTT, calibrate() the rate.
 
 Faults act on one connection: blackhole() steers a 4-tuple into a
@@ -503,6 +504,9 @@ class Lab:
         unknown = set(carried) - set(self.links)
         if unknown:
             raise LabError(f"carried names unknown links {sorted(unknown)}")
+        # Bonferroni across both directions of every link in this run.
+        # The union bound holds even if the checks are dependent.
+        checks = 2 * len(self.links)
         report = {}
         for link in self.links.values():
             now = self.snapshot(link)
@@ -510,7 +514,7 @@ class Lab:
             floors = carried.get(link.name, (0, 0))
             for (direction, way, _, egress, sender), floor in zip(link.directions(), floors):
                 rows, problems = _check(
-                    link.base[direction], now[direction], way, now["t"] - link.base["t"]
+                    link.base[direction], now[direction], way, now["t"] - link.base["t"], checks
                 )
                 if rows.get("sent_bytes", 0) < floor:
                     problems.append(f"carried {rows.get('sent_bytes', 0)} bytes, expected {floor}")
@@ -606,7 +610,34 @@ def _delta(new, old, key):
     return new[key] - old[key]
 
 
-def _check(old, new, way, seconds):
+def _loss_tail(n, k, p):
+    """Inclusive binomial tail on the observed side of the mean."""
+    if p in (0, 1):
+        return float(k == n * p)
+    # Above the mean, count survivors so both tails sum downwards.
+    q = 1 - p
+    if k > n * p:
+        k, p, q = n - k, q, p
+    # Start at the observation: starting at zero can underflow on long runs.
+    mass = math.exp(
+        math.lgamma(n + 1)
+        - math.lgamma(k + 1)
+        - math.lgamma(n - k + 1)
+        + k * math.log(p)
+        + (n - k) * math.log(q)
+    )
+    tail = mass
+    # P(X = k-1) / P(X = k) decreases as we move away from the mean.
+    while k:
+        mass *= k * q / ((n - k + 1) * p)
+        if tail + mass == tail:
+            break
+        tail += mass
+        k -= 1
+    return tail
+
+
+def _check(old, new, way, seconds, checks):
     """Rows and problems for one direction between two snapshots."""
     problems = []
     shaped = {}
@@ -666,10 +697,12 @@ def _check(old, new, way, seconds):
     if overflow:
         problems.append(f"{overflow} packets overflowed the netem queue")
     trials = d["delayed"] + d["dropped"]
-    bound = 3 * math.sqrt(trials * way.loss * (1 - way.loss)) + 1
-    if abs(d["dropped"] - trials * way.loss) > bound:
+    tail = _loss_tail(trials, d["dropped"], way.loss)
+    cutoff = 1e-4 / checks / 2
+    if tail <= cutoff:
         problems.append(
-            f"loss {d['dropped']}/{trials} outside {way.loss:.4%} ± 3 sigma ({bound:.0f} packets)"
+            f"loss {d['dropped']}/{trials} outside profile {way.loss:.4%} "
+            f"(binomial tail {tail:.3g} <= {cutoff:.3g})"
         )
     if way.rate_mbit and d["bytes"] * 8 / 1e6 > way.rate_mbit * 1.01 * seconds + 0.1:
         problems.append(f"{d['bytes']} bytes in {seconds:.1f} s exceed {way.rate_mbit} Mbit/s")
@@ -698,8 +731,10 @@ def _options(options, way):
     )
     problems = []
     for key, value in want.items():
+        # The delay tolerance would let a 0.1% loss profile read back as zero.
+        tolerance = 1e-6 if key == "loss" else 1e-3
         if (value is None) != (got[key] is None) or (
-            value is not None and not math.isclose(value, got[key], rel_tol=1e-3, abs_tol=1e-3)
+            value is not None and not math.isclose(value, got[key], rel_tol=1e-3, abs_tol=tolerance)
         ):
             problems.append(f"netem {key} reads {got[key]}, profile {value}")
     return problems

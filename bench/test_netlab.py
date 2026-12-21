@@ -1,12 +1,15 @@
 """netlab checks, each with the counter-example it must catch.
 
 Run: python3 -B bench/test_netlab.py (about a minute, a few MB per transfer).
-Each test enters a fresh lab; the isolation test watches from outside.
+Loss simulates counters. Network tests use fresh labs, watched from outside
+by the isolation test.
 """
 
 import functools
 import json
+import math
 import os
+import random
 import socket
 import subprocess
 import sys
@@ -92,6 +95,107 @@ def forked(method):
     return run
 
 
+# One bench/check.py run at 12e07ee0: one verify(), one WAN link.
+# Sample sizes are netem delayed + dropped (including the warm-up).
+PACKETS = (153_365, 62_158)
+LOSS = 0.001
+
+
+def snapshot(packets, dropped):
+    """Consistent counters with the requested loss draws and correct tc options."""
+
+    def direction(n, k):
+        before = dict(packets=n, dropped=0)
+        after = dict(packets=n - k, dropped=0, bytes=0)
+        options = {"limit": netlab.LIMIT, "loss-random": {"loss": LOSS}}
+        band = dict(kind="netem", packets=0, delayed=0, dropped=0, drops=0, bytes=0, qlen=0)
+        shaped = dict(band, handle="10:", options=options, packets=n - k, delayed=n - k)
+        router = [dict(shaped, dropped=k, drops=k), dict(band, handle="20:")]
+        return dict(
+            sent=before, ingress=before, egress=after, received=after, router=router, sender=[]
+        )
+
+    return dict(
+        t=0, there=direction(packets[0], dropped[0]), back=direction(packets[1], dropped[1])
+    )
+
+
+class Loss(unittest.TestCase):
+    def setUp(self):
+        self.lab = Lab()
+        self.lab.links["wan"] = netlab.Link("wan", "a", "b", 1, symmetric("check", 0, LOSS))
+        self.lab._offload_problems = lambda link: []
+        self.base = snapshot((0, 0), (0, 0))
+
+    def fails(self, drops):
+        for link in self.lab.links.values():
+            link.base = self.base
+        now = snapshot(PACKETS, drops)
+        self.lab.snapshot = lambda link: now
+        return bool(self.lab.verify()["mismatch"])
+
+    def test_run_probability(self):
+        # Independently sum the binomial mass from zero for these fixed n.
+        # Hold the other direction at its mean to isolate each rejection set.
+        before, after = [], []
+        for i, n in enumerate(PACKETS):
+            mean = n * LOSS
+            bound = 3 * math.sqrt(mean * (1 - LOSS)) + 1
+            drops = [round(m * LOSS) for m in PACKETS]
+            mass = math.exp(n * math.log1p(-LOSS))
+            old, new = [], []
+            for k in range(n + 1):
+                drops[i] = k
+                if abs(k - mean) > bound:
+                    old.append(mass)
+                if self.fails(drops):
+                    new.append(mass)
+                mass *= (n - k) * LOSS / ((k + 1) * (1 - LOSS))
+                if not mass:
+                    break
+            before.append(math.fsum(old))
+            after.append(math.fsum(new))
+            print(
+                f"{n} packets: {before[-1]:.9g} -> {after[-1]:.9g} (limit {1e-4 / len(PACKETS):g})"
+            )
+        # Independence gives the typical rate. The union bound needs none.
+        old_run = 1 - math.prod(1 - p for p in before)
+        new_run = 1 - math.prod(1 - p for p in after)
+        print(f"check.py {PACKETS} p={LOSS}: false failure {old_run:.9g} -> {new_run:.9g}")
+        self.assertGreater(old_run, 0.003)
+        self.assertLessEqual(max(after), 1e-4 / len(PACKETS))
+        self.assertLessEqual(sum(after), 1e-4)
+
+    def test_seeded_runs(self):
+        for rate in (LOSS, 0, 2 * LOSS, 0.01):
+            with self.subTest(rate=rate):
+                rng = random.Random(484)
+                failures = sum(
+                    self.fails([rng.binomialvariate(n, rate) for n in PACKETS])
+                    for _ in range(10_000)
+                )
+                print(f"check.py loss {rate:.2%}: {failures}/10000 rejected")
+                if rate == LOSS:
+                    self.assertLessEqual(failures, 1)
+                else:
+                    self.assertEqual(failures, 10_000)
+
+    def test_loss_tail_edges(self):
+        # Even a single loss is impossible on a lossless link.
+        self.assertEqual(netlab._loss_tail(100, 1, 0), 0)
+        self.assertEqual(netlab._loss_tail(100, 99, 1), 0)
+        self.assertEqual(netlab._loss_tail(0, 0, LOSS), 1)
+        # P(X=0) underflows for this run, but the mean is still plausible.
+        self.assertGreater(netlab._loss_tail(1_000_000, 1000, LOSS), 0.49)
+
+    def test_all_directions_share_the_budget(self):
+        # P(X <= 105) lies between the per-tail budgets for four and two checks.
+        self.assertTrue(self.fails((105, 62)))
+        self.lab.links["other"] = netlab.Link("other", "c", "d", 2, symmetric("t", 0, LOSS))
+        self.assertFalse(self.fails((105, 62)))
+        self.assertTrue(self.fails((103, 62)))
+
+
 class Netlab(unittest.TestCase):
     def lab(self, profile):
         lab = self.enterContext(Lab())
@@ -102,7 +206,7 @@ class Netlab(unittest.TestCase):
 
     def test_router_shaping_counts_every_packet(self):
         # Positive control: loss on the router's egress is per packet and
-        # within 3 sigma, and every packet entering the router is accounted.
+        # inside the acceptance interval. Account for every incoming packet.
         lab = self.lab(symmetric("t", 4, 0.01, 200))
         self.assertEqual(lab.warm()["ab"]["profile_rtt_ms"], 4)
         transfer(lab, "ab")
@@ -154,6 +258,15 @@ class Netlab(unittest.TestCase):
         mismatch = lab.verify()["mismatch"]
         self.assertIn("ab there: netem on the sending host's interface", mismatch)
         self.assertTrue(any(p.startswith("ab there: loss 0/") for p in mismatch), mismatch)
+
+    def test_changed_loss_is_a_mismatch_without_traffic(self):
+        # Even with no draws, tc read-back must catch disabled or doubled loss.
+        lab = self.lab(symmetric("t", 10, LOSS))
+        change = ["tc", "qdisc", "change", "dev", "b", "parent", "1:1", "handle", "10:", "netem"]
+        for rate in (0, 2 * LOSS, 0.01):
+            lab.run("ab", *change, *netlab.Way(5, loss=rate).netem())
+            mismatch = lab.verify()["mismatch"]
+            self.assertIn(f"ab there: netem loss reads {rate}, profile {LOSS}", mismatch)
 
     def test_changed_delay_is_a_mismatch(self):
         # Counter-example: one direction's delay differs from the profile.
