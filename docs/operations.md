@@ -27,7 +27,7 @@ clients → relay ── mTLS ── outer ══ WAN ══ inner → upstream
   its store. Run exactly one inner per outer: while one inner is
   connected, the outer refuses any other.
 
-There is no failover in 0.1.0. If the inner's host fails, start an inner on
+There is no failover yet. If the inner's host fails, start an inner on
 another host with an empty store and the same outer address; the outer
 accepts it once the old inner's connections are gone. Reuse restarts from
 an empty store.
@@ -312,11 +312,10 @@ Upgrade all roles at once:
 
 To roll back, do the same with the old binary.
 
-The store format changed after 0.1.0 was tagged, from NR1 to NR2: the
-journal now keeps the relay's compressed literals. Binaries on both sides
-of the change report version 0.1.0 and speak the same wire format; only the
-inner's store differs. So across this change only the inner restarts; the
-relays and the outer keep running:
+The inner's store has a format version. 0.1.1 writes format NR2, in which
+the journal keeps the relay's compressed literals; builds before 0.1.1 wrote
+NR1. The wire format is the same, so across a store-format change only the
+inner restarts; the relays and the outer keep running:
 
 - Upgrade the inner by restarting it on the new binary. It empties an NR1
   store itself when it starts, and logs `store format NR1 replaced by
@@ -327,10 +326,6 @@ relays and the outer keep running:
   record`. Stop the inner, empty its store directory (step 3), then start
   the old binary. The store is a cache of bases; nothing in it is needed
   for correctness.
-
-The note below about rebuilt binaries of the same version does not cover
-binaries on either side of a store-format change, even when both report
-the same version: restart them as above.
 
 A rebuilt binary of the same version (for example with another allocator)
 does not need this: replace the file, send the inner a SIGHUP for a

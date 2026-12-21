@@ -40,7 +40,7 @@ outer and sends all requests over it.
 | `body_idle_timeout_seconds` | integer ≥ 1 | 30 | live | If the client sends no body data for this long, the relay answers 408. (Separately, a connection that sends no complete request head for 30 s, including between keep-alive requests, is closed.) |
 | `allow_anonymous` | boolean | false | live | When false, a request without credentials gets 401. When true, all such requests share one tenant. |
 | `tenant_header` | header name | none | live | An extra header that goes into the tenant, see [Tenants](#tenants). When set, it is required: a request without it gets 401 unless `allow_anonymous` is true. |
-| `session_header` | header name | none | live | The relay sends a hash of this header's value with each request. No decision in narrows 0.1.0 depends on it. |
+| `session_header` | header name | none | live | The relay sends a hash of this header's value with each request. No decision in this version depends on it. |
 | `[tls]` | table | required | live | The relay's client certificate for the outer. See [`[tls]` and `[wan_tls]`](#tls-and-wan_tls). |
 | `[[routes]]` | array of tables | required | live | Where requests go. At least one. |
 | `[admin]` | table | none | restart | Read-only HTTP for status and metrics. See [`[admin]`](#admin). |

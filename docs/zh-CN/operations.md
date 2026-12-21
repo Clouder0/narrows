@@ -17,7 +17,7 @@ clients → relay ── mTLS ── outer ══ WAN ══ inner → upstream
 - **Outer**：在 WAN 的客户端一侧，relay 和 inner 都要能连到它。它不在磁盘上存任何东西。多个 relay 可以共用一个 outer，最多 64 条 relay 连接（见[内存预算](configuration.md#内存预算)）。
 - **Inner**：靠近上游。两条 WAN 连接都由它主动连向 outer，所以它不需要开放入站端口。它需要一个单独的文件系统放 store。每个 outer 只能配一个 inner：已有 inner 连着时，outer 拒绝其他 inner。
 
-0.1.0 没有故障切换。如果 inner 所在的主机坏了，在另一台主机上用空的 store 和同一个 outer 地址启动一个 inner；等旧 inner 的连接都断开后，outer 就会接受它。复用从空 store 重新开始。
+目前还没有故障切换。如果 inner 所在的主机坏了，在另一台主机上用空的 store 和同一个 outer 地址启动一个 inner；等旧 inner 的连接都断开后，outer 就会接受它。复用从空 store 重新开始。
 
 ### 网络
 
@@ -139,12 +139,10 @@ narrows 的不同版本之间不兼容：每个 relay、outer 和 inner 都要�
 
 回滚时，用旧的可执行文件做同样的步骤。
 
-0.1.0 打 tag 之后，store 格式从 NR1 改成了 NR2：journal 现在会保存 relay 压缩过的 literal。变更前后的可执行文件都报告版本 0.1.0，wire format 也相同，只有 inner 的 store 不同。所以跨越这次变更时只重启 inner，各 relay 和 outer 继续运行：
+inner 的 store 有格式版本。0.1.1 写的是 NR2 格式，journal 里保存 relay 压缩过的 literal；0.1.1 之前的构建写的是 NR1。wire format 没变，所以跨越 store 格式变更时只重启 inner，各 relay 和 outer 继续运行：
 
 - 升级 inner：用新的可执行文件重启它即可。它启动时会自己清空 NR1 的 store，并记录 `store format NR1 replaced by NR2, volume invalidated new_volume=...`；随后各 relay 丢掉旧 volume 的 hint，随着客户端发来请求，复用会恢复。
 - 回滚之前必须先清空 store。旧版本的 inner 拒绝 NR2 的 store：它记录 `store open failed`，并以 `invalid volume record` 退出。停掉 inner，清空它的 store 目录（第 3 步），再启动旧的可执行文件。store 只是 base 的缓存，正确性不依赖其中任何东西。
-
-下面关于同一版本重新构建的说明，不适用于跨越 store 格式变更的两个可执行文件，即使它们报告的版本相同：按上面的方式重启。
 
 同一版本重新构建的可执行文件（例如换了分配器）不需要这样做：替换文件，给 inner 发 SIGHUP 做一次交接，再重启 relay 和 outer。
 

@@ -1,10 +1,10 @@
 [package]
 name = "narrows"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Byte-preserving transport for LLM API requests and streaming responses over bandwidth-limited links"
-repository = "https://example.com/narrows"
+repository = "https://github.com/Clouder0/narrows"
 keywords = ["llm", "http", "sse", "compression", "deduplication"]
 license = "MIT OR Apache-2.0"
 

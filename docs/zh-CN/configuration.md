@@ -29,7 +29,7 @@ relay 是一个 HTTP 代理。它接受客户端的明文 HTTP/1.1 和 h2c（pri
 | `body_idle_timeout_seconds` | integer ≥ 1 | 30 | live | 客户端这么久没有发来 body 数据，relay 回答 408。（另外，一条连接 30 s 内没有发来完整的请求头就会被关闭，keep-alive 的两个请求之间也算。） |
 | `allow_anonymous` | boolean | false | live | 为 false 时，没有凭据的请求得到 401。为 true 时，所有这样的请求共用一个租户。 |
 | `tenant_header` | header name | 无 | live | 额外参与租户计算的一个头，见[租户](#租户)。设了它，它就是必需的：没有这个头的请求得到 401，除非 `allow_anonymous` 为 true。 |
-| `session_header` | header name | 无 | live | relay 随每个请求发送这个头的值的哈希。narrows 0.1.0 里没有任何决策依赖它。 |
+| `session_header` | header name | 无 | live | relay 随每个请求发送这个头的值的哈希。当前版本里没有任何决策依赖它。 |
 | `[tls]` | table | 必填 | live | relay 连接 outer 用的客户端证书。见 [`[tls]` 和 `[wan_tls]`](#tls-和-wan_tls)。 |
 | `[[routes]]` | array of tables | 必填 | live | 请求发往哪里。至少一条。 |
 | `[admin]` | table | 无 | restart | 只读的 HTTP，提供状态和 metric。见 [`[admin]`](#admin)。 |
