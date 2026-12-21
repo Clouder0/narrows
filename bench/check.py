@@ -20,7 +20,7 @@ each starts in a user scope of its own with MemoryHigh=SIZE (systemd-run
 upstream and relay stay outside: in one shared scope, memory.high
 throttling of the driver's bodies stalled everything (T-480 review B1). The
 relay keeps its budget: it holds each body whole, so the 100 MB request
-alone needs 400 MiB of it. SIZE below derive_minimum() (542 MiB) is refused:
+alone needs 400 MiB of it. SIZE below derive_minimum() (595 MiB) is refused:
 the inner's work pool would not hold tenant a's twelve concurrent rebuilds,
 and some of them would return 503 inner_rebuild_memory, which is the
 capacity of that size, not a regression.
@@ -71,10 +71,13 @@ def derive_minimum():
     # Per rebuild of a large upload: REBUILD and RESPONSE (src/inner/rebuild.rs)
     # and up to four BATCH buffers of 256 KiB queued toward the upstream.
     rebuild = 9 * MIB + 256 * 1024 + 4 * 256 * 1024
+    # The store's shared cache of decoded windows charges the same pool:
+    # up to eight of CACHED, 2 MiB each (src/store/reader.rs).
+    cache = 8 * 2 * MIB
     # The work pool is 20 of 33 shares after 4 MiB of maintenance
     # (src/budget.rs InnerMemory); a derived worker gets half of the limit
     # less 128 MiB (src/bin/narrows/capacity.rs).
-    unit = -(-12 * rebuild // 20)
+    unit = -(-(12 * rebuild + cache) // 20)
     worker = 4 * MIB + 33 * unit
     return -(-(2 * worker + 128 * MIB) // MIB)
 
