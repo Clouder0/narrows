@@ -26,9 +26,16 @@ fn threshold_uses_last_16k_across_empty_and_short_chunks() {
         Bytes::copy_from_slice(&bytes[16384 + 500..16384 + 756]),
     ];
     let (hash, points, _) = scan(&chunks).unwrap();
-    for i in [2, 4] {
-        let prior = chunks[..i].concat();
-        assert_eq!(&*prefix(&chunks, i, 0), &prior[prior.len() - 16384..]);
+    // Every prefix ends where its literal starts in memory, so zstd never
+    // takes the slower extDict path, whether borrowed or gathered.
+    let mut scratch = Vec::new();
+    for (i, at) in [(0, 16384), (0, 300), (2, 0), (2, 100), (2, 16000), (4, 0)] {
+        let n = 256.min(chunks[i].len() - at);
+        let prior = [&chunks[..i].concat()[..], &chunks[i][..at]].concat();
+        let (dict, raw) = literal(&chunks, i, at, n, &mut scratch);
+        assert_eq!(dict, &prior[prior.len().saturating_sub(16384)..]);
+        assert_eq!(raw, &chunks[i][at..at + n]);
+        assert_eq!(dict.as_ptr_range().end, raw.as_ptr());
     }
     let size = bytes.len() + 511;
     let open = Open {

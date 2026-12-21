@@ -10,32 +10,45 @@ use crate::{
     wire::*,
 };
 use bytes::Bytes;
-use std::{borrow::Cow, io, sync::Arc};
+use std::{io, sync::Arc};
 mod source;
 use source::Window;
 pub use source::{Backing, ReadError, WINDOW, check_bytes, scan_source};
 use zstd::zstd_safe::{self, CCtx, DCtx};
 
-// Borrow the common case. A dictionary crossing scatter boundaries is the
-// last LIT_PREFIX bytes of *output*, never the source offset of a COPY.
-fn prefix(chunks: &[Bytes], index: usize, pos: usize) -> Cow<'_, [u8]> {
-    let current = &chunks[index][..pos];
-    if index == 0 || pos >= LIT_PREFIX {
-        return Cow::Borrowed(&current[pos.saturating_sub(LIT_PREFIX)..]);
+// zstd matches across a prefix and its input at full speed only when the
+// prefix ends where the input starts in memory. Otherwise it takes its
+// extDict path, about half as fast (T-478). Borrow when one chunk holds
+// both. Else gather the last LIT_PREFIX bytes of *output* (never the source
+// offset of a COPY) and the literal into `scratch`, at most
+// LIT_PREFIX + MAX_BODY_FRAME bytes inside the relay's literal work charge.
+fn literal<'a>(
+    chunks: &'a [Bytes],
+    index: usize,
+    at: usize,
+    n: usize,
+    scratch: &'a mut Vec<u8>,
+) -> (&'a [u8], &'a [u8]) {
+    let part = &chunks[index];
+    if index == 0 || at >= LIT_PREFIX {
+        let start = at.saturating_sub(LIT_PREFIX);
+        return part[start..at + n].split_at(at - start);
     }
-    let mut out = vec![0; LIT_PREFIX];
-    let mut left = LIT_PREFIX - pos;
-    out[left..].copy_from_slice(current);
-    for chunk in chunks[..index].iter().rev() {
-        let n = left.min(chunk.len());
-        out[left - n..left].copy_from_slice(&chunk[chunk.len() - n..]);
-        left -= n;
-        if left == 0 {
-            break;
-        }
+    let mut want = LIT_PREFIX - at;
+    let (mut first, mut skip) = (index, 0);
+    while want > 0 && first > 0 {
+        first -= 1;
+        let len = chunks[first].len();
+        skip = len.saturating_sub(want);
+        want -= len - skip;
     }
-    out.drain(..left);
-    Cow::Owned(out)
+    scratch.clear();
+    scratch.extend_from_slice(&chunks[first][skip..]);
+    for chunk in &chunks[first + 1..index] {
+        scratch.extend_from_slice(chunk);
+    }
+    scratch.extend_from_slice(&part[..at + n]);
+    scratch.split_at(scratch.len() - n)
 }
 
 // Level 1 beats the default 3 on both WAN bytes and relay CPU for 16 KiB
@@ -200,6 +213,7 @@ pub struct Encoder {
     block: Block,
     out: std::collections::VecDeque<Block>,
     compressed: Vec<u8>,
+    contiguous: Vec<u8>,
     end: bool,
     /// Frames and bytes produced so far.
     pub frames: u32,
@@ -231,6 +245,7 @@ impl Encoder {
                 block: Block::default(),
                 out: Default::default(),
                 compressed: Vec::new(),
+                contiguous: Vec::new(),
                 end: open.base != Base::Ask,
                 frames: 0,
                 size: 0,
@@ -260,7 +275,7 @@ impl Encoder {
             let (dict, raw, borrowed) = if let Some(window) = &mut self.window {
                 window.through(&self.source, offset + limit)?;
                 let (dict, raw) = window.literal(offset, limit);
-                (Cow::Borrowed(dict), raw, None)
+                (dict, raw, None)
             } else {
                 let chunks = self.source.body.slices().expect("in-memory source");
                 while offset >= self.start + chunks[self.index].len() {
@@ -271,17 +286,17 @@ impl Encoder {
                 let part = &chunks[self.index];
                 let at = offset - self.start;
                 let n = limit.min(part.len() - at);
-                let dict = if n >= 256 {
-                    prefix(chunks, self.index, at)
+                let (dict, raw) = if n >= 256 {
+                    literal(chunks, self.index, at, n, &mut self.contiguous)
                 } else {
-                    Cow::Borrowed(&[][..])
+                    (&[][..], &part[at..at + n])
                 };
-                (dict, &part[at..at + n], Some((part, at)))
+                (dict, raw, Some((part, at)))
             };
             let n = raw.len();
             self.compressed.clear();
             if n >= 256 {
-                compress(&dict, raw, &mut self.compressed)?;
+                compress(dict, raw, &mut self.compressed)?;
             }
             let (tag, data) = if !self.compressed.is_empty() && self.compressed.len() < n {
                 (LIT_ZSTD, &self.compressed[..])
