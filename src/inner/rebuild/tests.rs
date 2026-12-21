@@ -13,19 +13,69 @@ fn gate() -> Gate {
 fn only_a_verified_end_releases_the_last_byte() {
     let mut good = gate();
     assert_eq!(good.accept(b"abc").unwrap(), b"ab");
-    assert_eq!(good.end().unwrap(), b'c');
+    assert_eq!(good.end(b"ab").unwrap(), b'c');
     let mut wrong = gate();
     assert_eq!(wrong.accept(b"abd").unwrap(), b"ab");
-    assert!(wrong.end().is_err());
+    assert!(wrong.end(b"ab").is_err());
     let mut short = gate();
     short.accept(b"ab").unwrap();
-    assert!(short.end().is_err());
+    assert!(short.end(b"ab").is_err());
     assert!(gate().accept(b"abcd").is_err());
     for expected in [[0; 32], *blake3::hash(b"").as_bytes()] {
         let mut g = Gate { expected, ..gate() };
         assert_eq!(g.accept(b"abc").unwrap(), b"ab");
-        assert!(g.end().is_err());
+        assert!(g.end(b"ab").is_err());
     }
+}
+
+#[test]
+fn the_digest_advances_only_on_batch_boundaries() {
+    let store = crate::store::Store::default();
+    for (body, valid) in [
+        (b"abc", true),
+        (b"xbc", false),
+        (b"axc", false),
+        (b"abx", false),
+    ] {
+        let mut gate = gate();
+        let mut batch = Batch::default();
+        let prefix = gate.accept(&body[..1]).unwrap();
+        batch
+            .push(&store, 3, &mut gate.hash, prefix, |_| unreachable!())
+            .unwrap();
+        assert_eq!(gate.hash.count(), 0, "queued until idle flush");
+        assert_eq!(batch.take(&mut gate.hash).into_bytes(), &body[..1]);
+        assert_eq!(gate.hash.count(), 1);
+        let tail = gate.accept(&body[1..]).unwrap();
+        batch
+            .push(&store, 3, &mut gate.hash, tail, |_| unreachable!())
+            .unwrap();
+        assert_eq!(batch.bytes, &body[1..2]);
+        assert_eq!(gate.hash.count(), 1, "tail queued when END arrives");
+        let end = gate.end(&batch.bytes);
+        if valid {
+            assert_eq!(end.unwrap(), b'c');
+        } else {
+            assert_eq!(end.unwrap_err().to_string(), "END size or digest mismatch");
+        }
+    }
+}
+
+#[test]
+fn a_cancel_hashes_the_queued_batch_before_the_new_bytes() {
+    let store = crate::store::Store::default();
+    let mut gate = gate();
+    let mut batch = Batch::default();
+    let queued = gate.accept(b"a").unwrap();
+    batch
+        .push(&store, 3, &mut gate.hash, queued, |_| unreachable!())
+        .unwrap();
+    // The upstream is cancelled while "a" is still queued.
+    let after = gate.accept(b"bc").unwrap();
+    batch.discard(&mut gate.hash, after);
+    assert!(batch.bytes.is_empty() && batch.charge.is_none());
+    assert_eq!(gate.hash.count(), 2);
+    assert_eq!(gate.end(&batch.bytes).unwrap(), b'c');
 }
 
 #[test]
@@ -34,11 +84,12 @@ fn coalesced_segments_stay_charged_through_the_last_http_slice() {
     let store = Store::default();
     let held = store.reserve(store.memory.work - BATCH).unwrap();
     let mut batch = Batch::default();
+    let mut hash = blake3::Hasher::new();
     let mut sent = Vec::new();
     let data = vec![5; BATCH / 4];
     for _ in 0..4 {
         batch
-            .push(&store, 2 * BATCH, &data, |bytes| {
+            .push(&store, 2 * BATCH, &mut hash, &data, |bytes| {
                 sent.push(bytes);
                 Ok(true)
             })
@@ -48,15 +99,15 @@ fn coalesced_segments_stay_charged_through_the_last_http_slice() {
     assert_eq!(sent[0].len(), BATCH);
     let last = sent.pop().unwrap().slice(BATCH - 1..);
     assert_eq!(
-        batch.push(&store, 2 * BATCH, b"a", |_| unreachable!()),
+        batch.push(&store, 2 * BATCH, &mut hash, b"a", |_| unreachable!()),
         Err(Some(crate::reason::Reason::InnerRebuildMemory))
     );
     assert_eq!(batch.bytes.capacity(), 0);
     drop(last);
     batch
-        .push(&store, 2 * BATCH, b"a", |_| unreachable!())
+        .push(&store, 2 * BATCH, &mut hash, b"a", |_| unreachable!())
         .unwrap();
-    assert_eq!(batch.take(), "a");
+    assert_eq!(batch.take(&mut hash).into_bytes(), "a");
     drop(held);
     assert!(store.reserve(store.memory.work).is_some());
 }
@@ -101,16 +152,18 @@ async fn exhausted_workspace_refuses_before_lookup_even_with_free_readers() {
 fn a_piece_crossing_the_batch_limit_fills_it_and_starts_the_next() {
     let store = crate::store::Store::default();
     let mut batch = Batch::default();
+    let mut hash = blake3::Hasher::new();
     let mut sent = Vec::new();
     let data = vec![5; BATCH / 4 * 3];
     for _ in 0..2 {
         batch
-            .push(&store, 2 * BATCH, &data, |bytes| {
+            .push(&store, 2 * BATCH, &mut hash, &data, |bytes| {
                 sent.push(bytes.len());
                 Ok(true)
             })
             .unwrap();
     }
+    assert_eq!(hash.count(), BATCH as u64);
     assert_eq!((sent, batch.bytes.len()), (vec![BATCH], BATCH / 2));
 }
 

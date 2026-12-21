@@ -34,7 +34,6 @@ impl Gate {
             !bytes.is_empty() && bytes.len() <= self.remaining,
             "invalid rebuilt range or remaining body",
         )?;
-        self.hash.update(bytes);
         self.remaining -= bytes.len();
         if self.remaining == 0 {
             self.last = bytes.last().copied();
@@ -42,12 +41,19 @@ impl Gate {
         }
         Ok(bytes)
     }
-    fn end(self) -> io::Result<u8> {
+
+    fn end(mut self, tail: &[u8]) -> io::Result<u8> {
+        // END may already be queued, leaving a short batch unflushed.
+        self.hash.update(tail);
+        let last = self
+            .last
+            .ok_or_else(|| invalid("END size or digest mismatch"))?;
+        self.hash.update(&[last]);
         ensure(
-            self.remaining == 0 && self.hash.finalize().as_bytes() == &self.expected,
+            self.hash.finalize().as_bytes() == &self.expected,
             "END size or digest mismatch",
         )?;
-        self.last.ok_or_else(|| invalid("END without final byte"))
+        Ok(last)
     }
 }
 
@@ -76,6 +82,7 @@ impl Batch {
         &mut self,
         store: &crate::store::Store,
         size: usize,
+        hash: &mut blake3::Hasher,
         mut data: &[u8],
         mut send: impl FnMut(Bytes) -> Result<bool, Stop>,
     ) -> Result<(), Stop> {
@@ -93,14 +100,29 @@ impl Batch {
             self.bytes.extend_from_slice(&data[..n]);
             data = &data[n..];
             if self.bytes.len() == limit {
-                send(self.take())?;
+                send(self.take(hash).into_bytes())?;
             }
         }
         Ok(())
     }
 
-    fn take(&mut self) -> Bytes {
-        crate::held_bytes(std::mem::take(&mut self.bytes), self.charge.take().unwrap())
+    // The gate's digest advances here, one whole batch at a time and in
+    // byte order: every byte leaves the batch through take or discard.
+    fn take(&mut self, hash: &mut blake3::Hasher) -> Self {
+        hash.update(&self.bytes);
+        std::mem::take(self)
+    }
+
+    // The upstream is cancelled but store publication still needs the
+    // digest: hash the queued bytes first, then the new ones directly,
+    // without reserving another batch.
+    fn discard(&mut self, hash: &mut blake3::Hasher, data: &[u8]) {
+        drop(self.take(hash));
+        hash.update(data);
+    }
+
+    fn into_bytes(self) -> Bytes {
+        crate::held_bytes(self.bytes, self.charge.unwrap())
     }
 }
 
@@ -308,13 +330,16 @@ impl Rebuild {
                 skip = skip.saturating_sub(b.len());
                 prefix.drain(..(prefix.len() + tail.len()).saturating_sub(LIT_PREFIX));
                 prefix.extend(tail);
-                let verified = gate.accept(b)?;
-                if !self.stop.is_cancelled()
-                    && let Err(code) =
-                        batch.push(&self.inner.store, self.open.size, verified, |bytes| {
-                            send(bytes, false)
-                        })
-                {
+                let accepted = gate.accept(b)?;
+                if self.stop.is_cancelled() {
+                    batch.discard(&mut gate.hash, accepted);
+                } else if let Err(code) = batch.push(
+                    &self.inner.store,
+                    self.open.size,
+                    &mut gate.hash,
+                    accepted,
+                    |bytes| send(bytes, false),
+                ) {
                     failure = Some(code);
                     return Err(invalid("upstream body delivery failed"));
                 }
@@ -343,7 +368,7 @@ impl Rebuild {
                 consumed = 0;
             }
             if result.is_ok() && self.rx.is_empty() && !batch.bytes.is_empty() {
-                failure = send(batch.take(), false).err();
+                failure = send(batch.take(&mut gate.hash).into_bytes(), false).err();
             }
             if result.is_err() || failure.is_some() {
                 return match failure {
@@ -356,13 +381,15 @@ impl Rebuild {
                 };
             }
         }
-        let Ok(last) = gate.end() else { return miss() };
+        let Ok(last) = gate.end(&batch.bytes) else {
+            return miss();
+        };
         if !self.stop.is_cancelled() {
             let bytes = if batch.bytes.is_empty() {
                 Bytes::copy_from_slice(&[last])
             } else {
                 batch.bytes.push(last);
-                batch.take()
+                batch.into_bytes()
             };
             match send(bytes, true) {
                 Err(Some(reason)) => return ResultFrame::Close(reason),

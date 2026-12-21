@@ -51,7 +51,7 @@ fn apply(buf: &[u8], base: &Bytes) -> io::Result<Vec<u8>> {
             }
             END => {
                 assert_eq!(copies > 0, matches!(open.base, Base::Named { .. }));
-                output.push(gate.end()?);
+                output.push(gate.end(&output)?);
                 return Ok(output);
             }
             _ => panic!(),
