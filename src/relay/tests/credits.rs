@@ -679,3 +679,109 @@ async fn a_stopped_attempt_keeps_credit_through_the_last_blocking_read() {
     .await;
     assert_eq!(counter.bytes(), frozen);
 }
+
+// A blocking job encodes a batch, each block taking its own credit.
+// Here the pool runs out after two blocks of the first batch. Those two
+// must reach h2 before the third waits, as only their write returns the
+// credit it needs; a batch that held them while waiting would never end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_hands_over_its_credited_blocks_before_waiting_for_credit() {
+    struct Positional(Bytes);
+    impl Source for Positional {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read_at(offset, buf)
+        }
+    }
+    let mut peer = Peer::new().await;
+    let mut raw = vec![0; 1 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut raw);
+    peer.data = raw.into();
+    let budget = peer.relay.shared.budget.clone();
+    let limit = peer.relay.limits.encoded;
+    // Room for two raw 16 KiB blocks, not three.
+    let room = 40 << 10;
+    let _taken = budget.encoded.take(limit, limit - room).unwrap();
+    let task = peer.send_source(
+        1,
+        Arc::new(()),
+        None,
+        Arc::new(Positional(peer.data.clone())),
+    );
+    let (ask, _, _) = peer.next().await;
+    peer.reply(BASE, ask, Bytes::new());
+    let (id, _, frames) = peer.next().await;
+    let (end, body) = frames.split_last().unwrap();
+    assert_eq!((end.0, end.1), (END, id));
+    // One raw frame per block, so the room ran out at the third block.
+    assert!(body[0].len() > room / 3);
+    let mut sent = Vec::new();
+    for Frame(tag, _, data) in body {
+        assert_eq!((*tag, data[0]), (BODY, crate::dedup::LIT_RAW));
+        sent.extend_from_slice(&data[1..]);
+    }
+    assert_eq!(sent, peer.data);
+    task.abort();
+    let _ = task.await;
+    wait_while("encoded credit in use", || {
+        budget.encoded.used() != limit - room
+    })
+    .await;
+}
+
+// A read failure ends a batch that already holds credit for the blocks
+// before it: they go out, the attempt fails with relay_source, and every
+// encoded and work credit comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_failure_mid_batch_reports_relay_source_and_returns_its_credit() {
+    struct Failing {
+        data: Bytes,
+        passes: AtomicU64,
+    }
+    impl Source for Failing {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            if offset == 0 {
+                self.passes.fetch_add(1, Relaxed);
+            }
+            // Mid third batch of pass two, after two verified windows.
+            if self.passes.load(Relaxed) == 2 && offset == 640 << 10 {
+                return Err(io::Error::other("private file name"));
+            }
+            self.data.read_at(offset, buf)
+        }
+    }
+    let mut peer = Peer::new().await;
+    let mut raw = vec![0; 1 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut raw);
+    peer.data = raw.into();
+    let source = Arc::new(Failing {
+        data: peer.data.clone(),
+        passes: AtomicU64::default(),
+    });
+    let task = peer.send_source(1, Arc::new(()), None, source.clone());
+    let (ask, _, _) = peer.next().await;
+    peer.reply(BASE, ask, Bytes::new());
+    let reserve = peer.open.recv().within("RESERVE").await.unwrap();
+    peer.reply(ADMIT, reserve[0].1, Bytes::new());
+    let error = task.within("the read failure").await.unwrap().unwrap_err();
+    assert_eq!(error.reason(), Some(Reason::RelaySource));
+    // Two batches and the third's whole literal frames inside its two
+    // verified windows went to h2, nothing after. (h2 may reset the stream
+    // before the peer reads all of it.)
+    let frame = (crate::wire::MAX_BODY_FRAME - 1) as u64;
+    assert_eq!(
+        peer.relay.stats().traffic().raw_lit_bytes,
+        (640 << 10) / frame * frame
+    );
+    assert_eq!(source.passes.load(Relaxed), 2);
+    let budget = peer.relay.shared.budget.clone();
+    wait_while("credit after a read failure", || {
+        budget.encoded.used() + budget.work.used() + budget.metadata.used() != 0
+    })
+    .await;
+}

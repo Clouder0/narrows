@@ -400,11 +400,13 @@ fn reserve_body(
         loop {
             if stop.is_cancelled() {return}
             // At most one job in flight. Keep work credit even if h2
-            // drops the stream while a source read is blocked.
+            // drops the stream while a source read is blocked. A blocking
+            // job encodes a batch, an in-memory body one block inline.
             let result = if blocking {
                 let held = permit.clone();
+                let (budget, tenant, stop) = (budget.clone(), open.tenant, stop.clone());
                 let job = tokio::task::spawn_blocking(move || {
-                    let result = encoder.next();
+                    let result = encode_batch(&mut encoder, &budget, limit, tenant, BATCH, &stop);
                     (encoder, result, held)
                 }).await;
                 let Ok((next, result, _held)) = job else {
@@ -414,25 +416,98 @@ fn reserve_body(
                 encoder = next;
                 result
             } else {
-                encoder.next()
+                encode_batch(&mut encoder, &budget, limit, open.tenant, 0, &stop)
             };
-            let block = match result {
-                Ok(Some(block)) => block,
-                Ok(None) => break,
-                Err(error) => {
-                    let _ = failed.send(encode_error(error));
-                    return
-                }
-            };
-            if stop.is_cancelled() {return}
-            let wire = tokio::select! {
-                wire = budget.encoding.take(&budget.encoded, limit, open.tenant, block.bytes.len().min(limit)) => wire,
-                _ = stop.cancelled() => return,
-            };
-            if !meter.emit(0,false,Some(&block)) {return}
-            yield crate::held_bytes(block.bytes.clone(),(wire,permit.clone()));
+            let Batch { ready, waiting, done, error } = result;
+            // Hand over every credited block before waiting for credit:
+            // their credit returns only once h2 has written them. A read
+            // or encode failure is reported after the blocks before it,
+            // as when h2 polled for each block.
+            for (block, wire) in ready {
+                if stop.is_cancelled() {return}
+                if !meter.emit(0,false,Some(&block)) {return}
+                yield crate::held_bytes(block.bytes,(wire,permit.clone()));
+            }
+            if let Some(error) = error {
+                let _ = failed.send(encode_error(error));
+                return
+            }
+            if let Some(block) = waiting {
+                if stop.is_cancelled() {return}
+                let wire = tokio::select! {
+                    wire = budget.encoding.take(&budget.encoded, limit, open.tenant, block.bytes.len().min(limit)) => wire,
+                    _ = stop.cancelled() => return,
+                };
+                if !meter.emit(0,false,Some(&block)) {return}
+                yield crate::held_bytes(block.bytes,(wire,permit.clone()));
+            }
+            if done {break}
         }
     })
+}
+
+// Encoded bytes one blocking job may hand over: the outer's stream window.
+// With h2's send buffer this is what uplink.md §8 counts per upload.
+const BATCH: usize = 256 << 10;
+
+// Blocks in source order: those holding their own encoded credit, then at
+// most one that found none and must wait for it once the others are out,
+// or the failure that ended the batch.
+struct Batch {
+    ready: Vec<(upload::Block, Held)>,
+    waiting: Option<upload::Block>,
+    done: bool,
+    error: Option<io::Error>,
+}
+
+// Encode blocks until `most` bytes hold credit (at least one block), the
+// pool or the tenant's share refuses one, END is out or encoding fails.
+// Never waits for credit: a waiting block would hold the credited ones
+// from h2.
+fn encode_batch(
+    encoder: &mut Encoder,
+    budget: &crate::budget::Budget,
+    limit: usize,
+    tenant: i64,
+    most: usize,
+    stop: &CancellationToken,
+) -> Batch {
+    let mut batch = Batch {
+        ready: Vec::new(),
+        waiting: None,
+        done: false,
+        error: None,
+    };
+    let mut bytes = 0;
+    while !stop.is_cancelled() {
+        let block = match encoder.next() {
+            Ok(Some(block)) => block,
+            Ok(None) => {
+                batch.done = true;
+                break;
+            }
+            Err(error) => {
+                batch.error = Some(error);
+                break;
+            }
+        };
+        let n = block.bytes.len();
+        match budget
+            .encoding
+            .try_take(&budget.encoded, limit, tenant, n.min(limit))
+        {
+            Ok(wire) => batch.ready.push((block, wire)),
+            Err(_) => {
+                batch.waiting = Some(block);
+                break;
+            }
+        }
+        bytes += n;
+        if bytes >= most {
+            break;
+        }
+    }
+    batch
 }
 
 pub(super) fn upload_body(
