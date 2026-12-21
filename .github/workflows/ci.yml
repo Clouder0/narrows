@@ -39,8 +39,11 @@ jobs:
         with:
           python-version: '3.14'
       # bench/check.py builds a netlab in a user and network namespace; Ubuntu 24.04
-      # restricts unprivileged user namespaces through AppArmor by default.
-      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # restricts unprivileged user namespaces through AppArmor by default,
+      # and its WAN ends use BBR, which the runner kernel ships as a module.
+      - run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo modprobe tcp_bbr
       # Run on the VM for /proc, loopback, signals and file preallocation.
       - run: just check
       - run: just vectors-tuned
