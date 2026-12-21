@@ -1,3 +1,5 @@
+[中文](README.zh-CN.md)
+
 # Narrows
 
 Narrows carries HTTP requests to LLM APIs, and their streaming responses,

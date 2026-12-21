@@ -1,3 +1,5 @@
+[中文](zh-CN/glossary.md)
+
 # Narrows vocabulary
 
 A **relay** sends an HTTP request through an **outer** and an **inner** to an

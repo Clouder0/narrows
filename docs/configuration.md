@@ -1,3 +1,5 @@
+[中文](zh-CN/configuration.md)
+
 # Configuration reference
 
 Each role reads one TOML file: `narrows relay relay.toml`, `narrows outer

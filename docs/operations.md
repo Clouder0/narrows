@@ -1,3 +1,5 @@
+[中文](zh-CN/operations.md)
+
 # Operations
 
 How to deploy, change, upgrade, watch and fix a narrows deployment. Every

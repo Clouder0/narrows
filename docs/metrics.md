@@ -1,3 +1,5 @@
+[中文](zh-CN/metrics.md)
+
 # Prometheus reference
 
 Each process exposes its own role on the optional admin listener. See [operations](operations.md).

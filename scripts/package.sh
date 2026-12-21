@@ -44,8 +44,10 @@ fi
 for command in relay outer inner dump check; do
     "$bin" "$command" --help >/dev/null
 done
-install -m 0644 LICENSE-APACHE LICENSE-MIT README.md "$root/"
+install -m 0644 LICENSE-APACHE LICENSE-MIT README.md README.zh-CN.md "$root/"
 install -m 0644 docs/{glossary,configuration,metrics,operations}.md "$root/docs/"
+mkdir -p "$root/docs/zh-CN"
+install -m 0644 docs/zh-CN/{glossary,configuration,metrics,operations}.md "$root/docs/zh-CN/"
 mkdir -p "$root/docs/design"
 install -m 0644 docs/design/{observability,uplink}.md "$root/docs/design/"
 install -m 0644 examples/{relay,outer,inner}.toml examples/{grafana.json,prometheus-rules.yml} "$root/examples/"
