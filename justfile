@@ -5,6 +5,7 @@ check:
     python3 -B scripts/test-skew.py
     cargo build --locked --bin narrows
     python3 -B bench/check.py
+    fuzz/build.sh
 
 audit:
     cargo deny --locked check
@@ -36,6 +37,7 @@ release target='x86_64-unknown-linux-gnu' allocator='system':
     cargo zigbuild --locked --release --bin narrows --target "$1" "${features[@]}"
 
 # Fuzz one parser target for SECONDS (wire, inner, outer, relay, store, hints,
-# config, http, upstream). Needs cargo-fuzz; not part of check.
+# config, http, upstream). Needs cargo-fuzz. `just check` only builds them
+# (fuzz/build.sh).
 fuzz target seconds:
     fuzz/run.sh {{target}} {{seconds}}

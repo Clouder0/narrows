@@ -56,7 +56,8 @@ Start with [the glossary](docs/glossary.md) and the three TOML files in examples
   Compare deterministic counters separately from live timings.
 - Run `just fuzz TARGET SECONDS` for wire, inner, outer, relay, store, hints,
   config, http or upstream, also under the load lock. It seeds from the vectors, keeps
-  new inputs in fuzz/corpus and minimises it. Not part of `just check`.
+  new inputs in fuzz/corpus and minimises it. `just check` only builds every
+  target, and prints SKIPPED when the pinned nightly or cargo-fuzz is missing.
 
 ## Changes
 

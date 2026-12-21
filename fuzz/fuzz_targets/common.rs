@@ -6,6 +6,16 @@ mod bin {
     pub mod config;
 }
 use bin::config;
+// T-490 review: the config modules name crate::capacity since T-480.
+#[path = "../../src/bin/narrows/capacity.rs"]
+#[allow(dead_code)]
+mod capacity;
+#[allow(dead_code)]
+mod relay {
+    pub fn capacity(_: &str) -> Result<(crate::capacity::Memory, narrows::observe::Report), crate::Error> {
+        unreachable!()
+    }
+}
 
 fn fuzz_identity() -> std::io::Result<narrows::Tls> {
     static FILES: std::sync::OnceLock<[String; 2]> = std::sync::OnceLock::new();
