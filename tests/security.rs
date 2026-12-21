@@ -1,5 +1,5 @@
 //! Denial of service by peers without credentials, and by one tenant against
-//! another (T-430 review B1, B2). Real sockets and real time: the legitimate
+//! another. Real sockets and real time: the legitimate
 //! peers sit behind a 150 ms RTT, the flooding peer does not.
 pub mod support;
 use narrows::{relay, serve_inner, serve_outer};
@@ -307,7 +307,7 @@ fn send(client: &Arc<relay::Relay>, a: relay::Attempt, uplink: Option<relay::Upl
     })
 }
 
-// T-434 step 2 (T-432's finding): on a slow link one large upload used to
+// On a slow link one large upload used to
 // hold its whole encoded body in the relay's encoded pool for the whole
 // transfer, so another tenant's large upload got relay_encoded. A streamed
 // body holds only the blocks in flight. Relay of 160 MiB: a 16 MiB pool;

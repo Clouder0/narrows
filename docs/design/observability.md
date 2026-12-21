@@ -1,15 +1,16 @@
 # Observability design for 0.1.0
 
-Status: S1 and S2 implemented in T-424, S3 and S4 in T-438.
-T-410 removed `inner_handoff` (code 0x25 stays unused) and added
-`outer_first_frame`. T-424 added `relay_internal`, the CLOSE value
-`CANCELLED`, and names a pool's reason at each charge site instead of in
-the pool (D3). [Metrics](../metrics.md) and [operations](../operations.md)
+Status: slices S1 to S4 (§7) are implemented. Since this page was first
+written, `inner_handoff` was removed (code 0x25 stays unused) and
+`outer_first_frame` added; implementation added `relay_internal`, the CLOSE
+value `CANCELLED`, and names a pool's reason at each charge site instead of
+in the pool (D3). [Metrics](../metrics.md) and [operations](../operations.md)
 are the operator references. This page keeps the reasoning and the slice plan.
 
-Goal: during an incident like T-391, an operator or badjack can tell from
-metrics and logs what failed, where it was decided and roughly where the time
-went, without adding `eprintln!`. Each mechanism below maps to one question
+Goal: during an incident such as a load test of mixed large and small
+uploads that fails hundreds of requests per run, an operator or the
+embedding gateway can tell from metrics and logs what failed, where it was
+decided and roughly where the time went, without adding `eprintln!`. Each mechanism below maps to one question
 asked during an incident:
 
 | Question | Mechanism |
@@ -18,18 +19,17 @@ asked during an incident:
 | Which hop is slow? | per-hop local stage histograms (§2) |
 | What happened to this request on the other machines? | attempt id in each hop's failure line (§3) |
 | Is it happening now, and is something down? | five example rules (§5) |
-| What does badjack put into its heartbeat? | minimal typed snapshot (§6) |
+| What does an embedding gateway put into its heartbeat? | minimal typed snapshot (§6) |
 
 ## 0 · What goes wrong today
 
 The relay's public error is `Full | Disconnected`, and `impl From<io::Error>
 for Error` maps every I/O, protocol and decode failure to `Disconnected`.
 `REFUSED` has no payload. The inner sends `CLOSE FULL` from eleven sites.
-Under the T-391 load the embedded relay returned `Full` or `Disconnected` for
+Under such a load the embedded relay returned `Full` or `Disconnected` for
 most failed requests, and the cause was found only by adding `eprintln!` at
-each site. Its report says: "统一 FULL 不区分交接、reader、工作集和盘". That
-is, a single FULL does not distinguish handoff, readers, working memory and
-disk.
+each site: a single FULL does not distinguish handoff, readers, working
+memory and disk.
 
 | Today | Actual cause |
 |---|---|
@@ -39,7 +39,7 @@ disk.
 | outer `{reason="inner"}` | lane LOAD over threshold, or any of the inner's eleven FULL sites |
 | `refusal_max_seconds`, `small_upload_max_seconds` | maximum since process start, so they cannot show a change |
 
-T-377 needed `LD_PRELOAD` I/O tracing to find that three batching waits cause
+A latency investigation needed `LD_PRELOAD` I/O tracing to find that three batching waits cause
 most of the added first-byte time: outer uplink deadline, inner downlink
 batching and outer downlink regrouping. No metric shows a per-hop duration.
 
@@ -63,8 +63,8 @@ batching and outer downlink regrouping. No metric shows a per-hop duration.
     link or stream) becomes `relay_after_release`, outcome `error`, with
     the original reason as `detail`; before END the original reason and
     outcome stay. A BASE or MISS starts a new upload and proves the previous
-    one released nothing. The registry keeps one outcome per reason (T-424
-    ruling R1).
+    one released nothing. The registry keeps one outcome per reason, so
+    the change after END is a different reason, not a second outcome.
 
 - **D3. The reason is set where the decision is made.**
   - A budget failure is `Full { oversize }`. The site that takes the charge
@@ -88,7 +88,7 @@ batching and outer downlink regrouping. No metric shows a per-hop duration.
   - The relay accepts a failure CLOSE before HEADERS as a terminal failure,
     no longer as a protocol error.
   - An unknown code is a protocol error, because peers run the same version
-    (D-129). Golden vectors pin the codes.
+    and nothing reads an older one. Golden vectors pin the codes.
 - **D5. `detail` is a `&'static str`.** It holds the context literal of the
   failure site (`invalid("…")`), or the site's own literal for io, rustls and
   hyper errors. It goes into the log line, never into a label.
@@ -196,7 +196,7 @@ can count up to three uploads per relay attempt. The attempt id joins them.
   same window, which is enough to locate the hop that grew.
 - No cross-hop number is added. The existing relay `added_first_byte_seconds`
   estimate (READY → first EVENT subtracted) matched paired direct replay
-  within 0.3 ms in T-377. It already answers "narrows or upstream?", and the
+  within 0.3 ms when it was measured. It already answers "narrows or upstream?", and the
   inner `upstream` stage below confirms the answer.
 
 One histogram family per role, using the existing latency buckets (they
@@ -207,7 +207,7 @@ resolve the 2 ms FLUSH against the observed 3.2 ms):
 | `narrows_relay_stage_seconds{stage}` | `prepare` | attempt start → first upload byte yielded to h2 | scan, encoding, local credit |
 | | `admit` | RESERVE yielded → ADMIT (large uploads only) | outer large-queue position |
 | | `remote` | last upload byte yielded → first EVENT arrives | everything beyond the relay. Compare with the outer and inner stages. |
-| `narrows_outer_stage_seconds{stage,class}` | `queue` | admission → first byte written to the lane | scheduler wait, head-of-line blocking (HOL) behind large uploads (the T-391 small-request signal) |
+| `narrows_outer_stage_seconds{stage,class}` | `queue` | admission → first byte written to the lane | scheduler wait, head-of-line blocking (HOL) behind large uploads (the signal of small requests stuck behind large ones) |
 | | `drain` | first OPEN write to the lane → END write for the same upload | pacing, back-pressure, transfer time and waits for GRANT |
 | | `hold` | first EVENT from the lane → handed to the relay stream | downlink regrouping |
 | `narrows_inner_stage_seconds{stage}` | `rebuild` | END received → last byte released to the upstream writer | store reads, verification, waiting on connect |
@@ -236,12 +236,12 @@ the hop. Removed: `refusal_max_seconds`, `small_upload_max_seconds` and
   narrows: failed attempt=<hex> stream=<id> lane=<n> tenant=<i64> outcome=<o> reason=<r> detail="<literal>"
   ```
 
-  On the relay, `Error` carries the same id (§6), so badjack can log it next
+  On the relay, `Error` carries the same id (§6), so the embedding gateway can log it next
   to its own request id. Running `grep attempt=<hex>` on the three hosts
   follows one failure.
 - **D14. One global limit on failure lines.** Each process writes at most 20
   failure lines per second, and the next written line carries the number it
-  skipped (`suppressed=N`). At T-391 rates (hundreds of failures per run)
+  skipped (`suppressed=N`). At a few hundred failures per run
   every failure is written. Under heavier overload the counters stay exact,
   and the written lines are a sample. A sample can differ between hops, so a
   given id may be missing on one host.
@@ -253,14 +253,14 @@ writes its step, and on a version mismatch both versions
 ## 4 · Naming
 
 The existing names are mostly fine. Only names that are wrong or
-inconsistent change (D-129: no aliases):
+inconsistent change, and the old names are not kept as aliases:
 
 | Change | Why |
 |---|---|
 | `narrows_outer_refusals_total{reason}` → `narrows_outer_failures_total{outcome,reason}` | it now counts all failures by registry reason |
 | inner `worker_replies_total{outcome="full"\|"failed"}` → `narrows_inner_failures_total{outcome,reason}` | same, on the inner |
 | relay `refusals_total`, `verification_errors_total` removed | duplicates of `attempts_total{reason=…}` |
-| relay `connect_errors_total{reason}` → `{step}` with `tcp tls version protocol`; inner `lane_errors_total` → `connect_errors_total{step}` + `disconnects_total` | `reason` is reserved for the registry. The inner now matches the relay (T-397 deferred this). |
+| relay `connect_errors_total{reason}` → `{step}` with `tcp tls version protocol`; inner `lane_errors_total` → `connect_errors_total{step}` + `disconnects_total` | `reason` is reserved for the registry. The inner now matches the relay. |
 | inner `store_errors_total{reason}` → `{op,kind}` with `kind` = `limit disk_full io` | `reason` is reserved for the registry. `kind` separates a full filesystem from a store at its configured limit. |
 | `refusal_max_seconds`, `small_upload_max_seconds`, `small_uploads_total` removed | replaced by stage histograms (§2) |
 | new: relay, outer and inner `stage_seconds`; inner `rebuild_used_bytes` / `rebuild_limit_bytes` and `replies_used_bytes` / `replies_limit_bytes` | stages, and the pools behind two inner reasons |
@@ -283,7 +283,7 @@ Dashboard: replace "Relay outcomes" and "Outer refusals" with failures by
 reason for each role, and add one panel with the stage p99 of all three
 roles.
 
-## 6 · What badjack gets
+## 6 · What an embedding gateway gets
 
 - **D15. `Relay::snapshot() -> relay::Snapshot`.** It is a plain `Serialize`
   struct with only what the gateway heartbeat needs:
@@ -296,8 +296,8 @@ roles.
   become private.
 - **D16. `Error` becomes `struct Error { attempt: AttemptId, reason: Reason }`**
   with `outcome()`. Body errors after HEADERS carry the same value (D6).
-  Badjack logs `narrows_attempt` and `narrows_reason` in its failure line and
-  bases its retry decision on `outcome()`: retry `full` and `disconnect` on
+  The gateway logs `narrows_attempt` and `narrows_reason` in its failure line
+  and bases its retry decision on `outcome()`: retry `full` and `disconnect` on
   another egress, never retry `refused`.
 
 ## 7 · Slices
@@ -306,7 +306,7 @@ roles.
 |---|---|---|
 | **S1 · Relay reasons** (1 d) | `reason.rs`, `Full { pool, oversize }`, explicit reasons on route removal, new `Error` and `AttemptId` (no wire change yet), body errors, `attempts_total{outcome,reason}`, removal of `From<io::Error>`, `Relay::snapshot()` | Table-driven: one fixture per relay-local reason triggers that site only, for example a pool one byte short, a charge one byte over a limit, slots exhausted, no outer, zero volume, CONNECT, oversized body, a corrupt frame, and response credit exhausted before and after READY. Each fixture asserts `Error.reason` and that exactly that series rose by 1. `cargo mutants --in-diff` on the reason sites: swapping a reason fails a test. |
 | **S2 · Reasons across hops and attempt id** (1 d) | REFUSED and CLOSE reason byte, outer `Refusal` and inner codes split per §1.1, `failures_total` on outer and inner, attempt id in OPEN/RESERVE, failure lines with the global limit, `worker lost` line, connect `step`, store `kind`, §4 renames, golden vectors | `tests/link.rs` case per outer and inner reason with tuned limits: the relay's `Error.reason` equals the deciding site's reason, and both hops' counters agree. Vectors cover each new frame form, and a test rejects an unknown code. A limiter test under virtual time: 1,000 failures in one second produce 20 lines, and the next line carries `suppressed=980`. |
-| **S3 · Stages, rules, docs** (1 d) | §2 histograms, the two new inner pools, `prometheus-rules.yml`, dashboard panels, metrics.md and operations.md | Virtual time with one injected delay per stage (the upstream sleeps, outer pacing is held, inner IPC is delayed): only that stage's histogram moves, by the delay ± one timer tick. Golden metric list, dashboard and rules reference only existing families. `just bench quick` before and after under the load lock: unchanged wire bytes vs 5790ea0e (T-424 already added the attempt id), CPU per request within 1%. |
+| **S3 · Stages, rules, docs** (1 d) | §2 histograms, the two new inner pools, `prometheus-rules.yml`, dashboard panels, metrics.md and operations.md | Virtual time with one injected delay per stage (the upstream sleeps, outer pacing is held, inner IPC is delayed): only that stage's histogram moves, by the delay ± one timer tick. Golden metric list, dashboard and rules reference only existing families. `just bench quick` before and after under the load lock: unchanged wire bytes vs 5790ea0e (S2 already added the attempt id), CPU per request within 1%. |
 | **S4 · Drill** (0.5 d) | five CLI cases in the style of `tests/observability.rs` (real processes, private ports) | **Stop outer**: in-flight attempts before END end `relay_link_lost`, new ones `relay_no_outer`. **Kill worker** (SIGKILL by recorded PID): a `worker lost code=signal` line, the inner exits, and in-flight attempts before END end with `outer_lane_lost` with matching `attempt=` lines on the relay and outer. **Version mismatch** (test build with another wire fingerprint): `connect_errors_total{step="version"}` on relay and inner, version logs for both peers on outer. **Target outside allowlist**: `refused/inner_target`, with the same id on all three hops. **Inner saturation** (one tenant with more than 32 concurrent large cold uploads): `full/inner_readers`, `readers` at 14 per [uplink §7](uplink.md#7--readers-of-large-uploads-by-tenant). Each case asserts only on `/metrics` and stderr. |
 
 Total: about 3.5 days.

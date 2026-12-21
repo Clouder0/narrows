@@ -358,7 +358,7 @@ impl Rebuild {
             // Return the window once a quarter of it is consumed. A piece
             // counts only after its charge is released: the outer may send
             // a granted byte at once, and the window refuses what it still
-            // holds (T-480: a descheduled rebuild failed uploads with
+            // holds (otherwise a descheduled rebuild failed uploads with
             // inner_uploads). The other three quarters stay in flight while
             // this piece's bytes go upstream.
             consumed += crate::upload::piece_cost(&piece.data);

@@ -71,7 +71,7 @@ async fn only_a_post_to_the_lane_path_opens_a_lane() {
     }
 }
 
-// R1 for the inner: a lane that reached HELLO starts the next dial at the
+// As on the relay: a lane that reached HELLO starts the next dial at the
 // first delay again, not where the failed dials before it left off.
 #[tokio::test(start_paused = true)]
 async fn a_lane_session_resets_the_redial_backoff() {

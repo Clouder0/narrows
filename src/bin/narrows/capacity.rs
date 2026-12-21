@@ -1,4 +1,4 @@
-//! Size each role from the limits of the unit it runs in (T-480). The one
+//! Size each role from the limits of the unit it runs in. The one
 //! input is the process's cgroup v2 memory limit: the lowest `memory.high`
 //! or `memory.max` of its group and every group above it (systemd's
 //! MemoryHigh and MemoryMax on the unit or an enclosing slice). A role's
@@ -6,9 +6,9 @@
 //! into pools and sizes the outer's handshake pool from it and the open
 //! file limit. A top-level `memory_bytes` in the TOML overrides the limit
 //! (tests, unusual hosts). With neither, the role refuses to start and
-//! names both. As in badjack's gateway, the host's memory (/proc/meminfo)
-//! bounds a cgroup limit wider than the machine; unlike there, it is not a
-//! limit on its own: the roles share hosts, and each would take all of it.
+//! names both. The host's memory (/proc/meminfo) bounds a cgroup limit
+//! wider than the machine, but it is not a limit on its own: the roles
+//! share hosts, and each would take all of it.
 use std::{fmt, path::Path};
 
 const MIB: usize = 1 << 20;

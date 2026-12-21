@@ -18,7 +18,7 @@ use zstd::zstd_safe::{self, CCtx, DCtx};
 
 // zstd matches across a prefix and its input at full speed only when the
 // prefix ends where the input starts in memory. Otherwise it takes its
-// extDict path, about half as fast (T-478). Borrow when one chunk holds
+// extDict path, about half as fast. Borrow when one chunk holds
 // both. Else gather the last LIT_PREFIX bytes of *output* (never the source
 // offset of a COPY) and the literal into `scratch`, at most
 // LIT_PREFIX + MAX_BODY_FRAME bytes inside the relay's literal work charge.

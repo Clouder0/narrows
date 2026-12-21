@@ -1,6 +1,6 @@
-//! The handshake pool keeps the size its configuration was validated at
-//! (T-490 review m2). Alone in its binary: it changes the process's open
-//! file limit.
+//! The handshake pool keeps the size its configuration was validated at,
+//! even if the open file limit is raised before the service starts. Alone
+//! in its binary: it changes the process's open file limit.
 pub mod support;
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 

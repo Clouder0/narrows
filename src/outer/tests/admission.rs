@@ -480,7 +480,7 @@ fn shared_credit_tracks_payload_until_the_last_slice_or_queue_drop() {
 #[test]
 fn limits_reject_invalid_settings_before_service() {
     use super::super::limits::{min_memory, transfer};
-    // The computed minimum, named in the refusal (T-480).
+    // The computed minimum, named in the refusal.
     let min = min_memory();
     let tiny = OuterLimits {
         memory_bytes: min - (1 << 20),

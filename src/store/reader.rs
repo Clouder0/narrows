@@ -109,7 +109,7 @@ impl Scratch {
 // literal frame with ranges of a base frame, as a conversation edited
 // in many places does, decodes each frame once. With one window the two
 // evicted each other at every span, and its rewrite under the log lock
-// decoded a window per span (T-437: 1,538 windows for a 7 MB body).
+// decoded a window per span (1,538 windows for a 7 MB body).
 pub(super) const CACHED: usize = 2 * WINDOW;
 
 #[derive(Default)]

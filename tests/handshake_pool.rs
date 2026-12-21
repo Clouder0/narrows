@@ -1,4 +1,4 @@
-//! Memory of a full handshake pool (T-468 review n1, T-470). Alone in its
+//! Memory of a full handshake pool. Alone in its
 //! binary, so the process RSS is the outer's.
 pub mod support;
 use std::{net::SocketAddr, time::Duration};

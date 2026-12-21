@@ -69,7 +69,7 @@ async fn accept_inner(
             // a 16 MiB header list by default; the WAN response carries two
             // short fields. h2 would also accept unlimited server pushes,
             // each a stream and a request kept until the connection ends
-            // (T-468 review B3): refuse push and any peer-initiated stream.
+            // so an unauthenticated peer could pin memory: refuse push and any peer-initiated stream.
             let (mut client, mut connection) = h2::client::Builder::new()
                 .max_header_list_size(HEADER_LIST)
                 .enable_push(false)

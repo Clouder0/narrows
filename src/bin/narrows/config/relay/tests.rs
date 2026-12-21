@@ -7,7 +7,7 @@ fn parse(text: &str) -> Result<Config, crate::Error> {
 }
 
 // The budget must hold one body of max_body_bytes whole and scan it
-// (T-480): 4 × 64 MiB for the example, 1 GiB for 256 MiB bodies.
+// whole: 4 × 64 MiB for the example, 1 GiB for 256 MiB bodies.
 #[test]
 fn the_budget_must_carry_max_body_bytes() {
     assert_eq!(min_memory(1), 64 << 20);

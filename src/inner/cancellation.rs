@@ -273,7 +273,7 @@ async fn dropping_the_receiver_cancels_requests_in_flight() {
     .await;
 }
 
-// T-410 review N3: one tenant's large uploads cannot take every widened
+// One tenant's large uploads cannot take every widened
 // window. Alone it may widen within half the upload credit. Once another
 // tenant has a large upload, widened or waiting at the initial window, each
 // keeps to an equal share of that half, so the first tenant cannot take a
@@ -344,7 +344,7 @@ fn only_the_equal_share_refuses_a_tenant_holding_more_than_its_share() {
     assert_eq!(inner.window(&large(2)).unwrap().size, wide);
 }
 
-// T-430 review B2: a large upload holds its reader from OPEN to END, for
+// A large upload holds its reader from OPEN to END, for
 // its whole WAN transfer. One tenant's 32 slow large uploads take half the
 // large-upload readers; the rest are refused with inner_readers. Another
 // tenant's small request still gets a reader.

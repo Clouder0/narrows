@@ -142,7 +142,7 @@ class Stack:
         high = (self.settings or {}).get("memory_high")
         if high and role in ("outer", "inner"):
             # Only the role in the scope: a driver or upstream sharing it
-            # would be throttled with it (T-480 review B1).
+            # would be throttled with it and stall every request.
             unit = os.environ.get("NARROWS_SCOPE_PREFIX")
             name = ["--unit", f"{unit}-{role}-{os.getpid()}"] if unit else []
             scope = ["systemd-run", "--user", "--scope", "--quiet", *name]

@@ -34,7 +34,7 @@ refuses any change there.
 
 `python3 -B bench/test_netlab.py` runs the checks and their counter-examples;
 `python3 -B bench/netlab.py calibrate PROFILE` measures the cubic and BBR
-receiver throughput of a link (perf.md: the link's TCP ceiling).
+receiver throughput of a link: its TCP ceiling.
 """
 
 import argparse
@@ -50,9 +50,9 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-# Both ends of a narrows WAN link, as badjack deploy/origin-link/90-origin-link.conf
-# sets them. net.core.{r,w}mem_max and default_qdisc are host-wide: the lab
-# keeps the host's (no fq: BBR paces itself).
+# Both ends of a narrows WAN link, as a deployment sets them with sysctl.
+# net.core.{r,w}mem_max and default_qdisc are host-wide: the lab keeps the
+# host's (no fq: BBR paces itself).
 WAN_ENDS = {
     "net.ipv4.tcp_congestion_control": "bbr",
     "net.ipv4.tcp_slow_start_after_idle": "0",
@@ -105,8 +105,8 @@ def symmetric(name, rtt_ms, loss=0.0, rate_mbit=None, jitter_ms=0.0):
 
 
 def _profiles():
-    # badjack docs/design/perf.md §3.2, named by RTT ms and loss %; host a is
-    # the first host of the link (the client on L1).
+    # Named by RTT ms and loss %; host a is the first host of the link (the
+    # client). l4-prod follows a measured production link.
     up10 = Profile("wan300-l1-up10", Way(150, 0, 0.01, 10), Way(150, 0, 0.01))
     table = [
         symmetric("lan", 1),

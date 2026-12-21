@@ -154,8 +154,8 @@ when it starts:
 
 - The memory limit L is the lowest `memory.high` or `memory.max` of the
   unit's cgroup and every slice above it (systemd's `MemoryHigh` and
-  `MemoryMax`), and at most the host's memory (`MemTotal`, as badjack's
-  gateway reads it). `memory_bytes` = L − 128 MiB on the outer and relay, and
+  `MemoryMax`), and at most the host's memory (`MemTotal`, from
+  /proc/meminfo). `memory_bytes` = L − 128 MiB on the outer and relay, and
   (L − 128 MiB) / 2 on the inner, whose old worker keeps its budget beside
   the new one's during a handover: everything that can run at once fits L.
   The 128 MiB is what the

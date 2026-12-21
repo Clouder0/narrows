@@ -127,7 +127,7 @@ fn a_body_too_big_for_the_encode_pool_gets_413() {
     }
 }
 
-// T-430 review N6: an idle client connection, before its first request or
+// An idle client connection, before its first request or
 // between keep-alive requests, is closed and returns its window.
 #[tokio::test(start_paused = true)]
 async fn an_idle_client_connection_is_closed() {

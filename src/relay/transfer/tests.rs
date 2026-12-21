@@ -222,7 +222,7 @@ async fn stage_prepare_finishes_only_on_the_first_h2_poll() {
 // The metadata pool follows the share rule (uplink.md §8): while another
 // tenant holds attempts, one tenant's attempts stop at half the pool, so the
 // other's next attempt still finds metadata credit instead of
-// `relay_metadata` (T-434 step 2, item 4: a 64 MiB relay).
+// `relay_metadata` on a 64 MiB relay.
 #[test]
 fn one_tenants_attempts_leave_metadata_for_another_tenant() {
     let memory = 64 << 20;

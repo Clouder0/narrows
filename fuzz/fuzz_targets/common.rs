@@ -6,7 +6,7 @@ mod bin {
     pub mod config;
 }
 use bin::config;
-// T-490 review: the config modules name crate::capacity since T-480.
+// The config modules name crate::capacity.
 #[path = "../../src/bin/narrows/capacity.rs"]
 #[allow(dead_code)]
 mod capacity;

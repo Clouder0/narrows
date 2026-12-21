@@ -1,8 +1,8 @@
-//! Bound connections that have not authenticated yet (T-430 review B1).
+//! Bound connections that have not authenticated yet.
 //! A relay connection is pending until its TLS handshake succeeds, a WAN
 //! connection until its HELLO passes. Pending connections hold a socket and
 //! handshake state, never a lane or relay slot, a decoder or connection
-//! credit. A pending connection may read at most `READ_LIMIT` bytes (T-470),
+//! credit. A pending connection may read at most `READ_LIMIT` bytes,
 //! so each place costs at most `PLACE_BYTES`, reserved in `memory_bytes`
 //! for every place the pool has.
 //! When the pool is full, a new connection evicts the oldest one, so a

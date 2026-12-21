@@ -240,7 +240,7 @@ async fn relay_handshake_charges_one_encoder_and_releases_it_on_disconnect() {
     accept.abort();
 }
 
-// T-430 review B1: once the handshake pool is full, a new connection evicts
+// Once the handshake pool is full, a new connection evicts
 // the oldest pending one, so a relay 150 ms away still completes its
 // handshake while a peer opens idle connections faster than the pool drains
 // by timeout. Refusing new connections instead would keep it out.

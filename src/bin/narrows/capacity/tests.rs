@@ -78,7 +78,7 @@ fn memory_bytes_is_the_override_else_the_limit_less_the_overhead() {
     );
 }
 
-// The coordinator's T-480 ruling: everything that can coexist fits the
+// Everything that can coexist fits the
 // limit. The inner's draining worker keeps its budget beside the new
 // one's, so each generation gets half of what the overhead leaves.
 #[test]
@@ -93,7 +93,7 @@ fn generations_that_coexist_share_the_limit() {
     assert!(beijing.refused("x").contains("2 times the difference"));
 }
 
-// T-480 review N1, as the gateway's total_memory: a MemoryHigh or slice
+// A MemoryHigh or slice
 // limit wider than the machine yields the machine; no cgroup limit is
 // still no limit.
 #[test]

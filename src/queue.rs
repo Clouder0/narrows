@@ -34,7 +34,7 @@ pub struct Timings {
 // Set when an upload may have a frame: its relay body woke it, a GRANT
 // widened its window, or ADMIT gave it its OPEN. Only flagged uploads
 // are polled, so a turn costs one poll per ready upload, not one per
-// waiting upload (T-410 review N4).
+// waiting upload.
 pub struct Wake {
     flag: std::sync::atomic::AtomicBool,
     scheduler: futures_util::task::AtomicWaker,

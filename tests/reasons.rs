@@ -250,9 +250,9 @@ fn a_large_upload_beyond_the_deadline_budget_is_refused_at_admission() {
     })
 }
 
-// R1: the upstream has the whole request when the inner goes away before
+// observability.md D2: the upstream has the whole request when the inner goes away before
 // HEADERS. The outer decides outer_lane_lost; the relay, past END, reports
-// it as error/relay_after_release so badjack never sends it again.
+// it as error/relay_after_release so the caller never sends it again.
 #[test]
 fn a_lost_lane_after_the_body_reached_the_upstream_is_never_retryable() {
     with_store(|root| async move {

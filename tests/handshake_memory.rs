@@ -1,5 +1,4 @@
-//! Memory an unauthenticated WAN peer can pin in tunnel mode (T-434 review
-//! R1). Alone in its binary, so the process RSS is the outer's.
+//! Memory an unauthenticated WAN peer can pin in tunnel mode. Alone in its binary, so the process RSS is the outer's.
 pub mod support;
 use std::time::Duration;
 use support::listener;

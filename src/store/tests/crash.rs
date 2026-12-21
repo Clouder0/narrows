@@ -367,7 +367,7 @@ fn invalidation(root: &Path) {
     println!("finished");
 }
 
-// T-398 review N5: a kill anywhere inside the purge never lets a later
+// A kill anywhere inside the purge never lets a later
 // writer keep the invalidated volume or its entries.
 #[test]
 fn kill_inside_invalidation_never_revives_the_old_volume() {

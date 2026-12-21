@@ -201,7 +201,7 @@ fn configuration_reference_matches_the_parser() {
     }
 }
 
-// T-430 review N5: an empty allowlist does not start; any target takes an
+// An empty allowlist does not start; any target takes an
 // explicit "*", alone.
 #[test]
 fn an_empty_allowlist_is_refused_and_any_target_needs_a_wildcard() {

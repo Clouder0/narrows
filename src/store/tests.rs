@@ -247,7 +247,7 @@ fn compaction_keeps_only_used_ranges_and_bounds_cold_seeks() {
 #[test]
 fn a_version_interleaving_a_literal_with_base_ranges_is_read_once_and_kept() {
     // Every 8 KiB range of a two-window base followed by 1 KiB of new
-    // bytes, as a conversation edited after each message (T-437). The
+    // bytes, as a conversation edited after each message. The
     // literal frame and the base window it interleaves with stay cached,
     // so a cold read decodes each frame once and publication keeps the
     // ranges in place instead of rewriting the body under the log lock.

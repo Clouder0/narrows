@@ -234,7 +234,7 @@ async fn an_empty_request_needs_a_bare_end_before_any_upstream() {
     }
 }
 
-// T-480: the outer may send a granted byte at once, so a piece returns to
+// The outer may send a granted byte at once, so a piece returns to
 // the window only after its work, when its charge is released (a
 // descheduled rebuild failed uploads with inner_uploads in tests/source.rs).
 // The piece that crosses a quarter of the window fails its work here: the

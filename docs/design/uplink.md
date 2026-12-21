@@ -3,13 +3,13 @@
 Status: implemented for 0.1.0. Base: main 15bb3fa. The reason codes used here
 are those of [observability.md](observability.md) §1.1.
 
-The workload this page is built for is badjack: one tenant is one customer
-account, usually a relay with many users behind one key. Requests up to
-100 MB are interleaved with many small ones. T-391 measured three failures
-on that workload. This page fixes them with one scheduler and one flow
-control.
+The workload this page is built for is an API gateway that embeds the
+relay: one tenant is one account, often itself a relay with many users
+behind one key. Requests up to 100 MB are interleaved with many small ones.
+A load test of that workload found three failures. This page fixes them
+with one scheduler and one flow control.
 
-| Failure (T-391) | Cause | Change |
+| Failure | Cause | Change |
 |---|---|---|
 | Uplink stall: one large upload stops, every new upload POST times out after 10 s | The outer polled only the oldest upload of a tenant. Each admitted upload behind it may hold up to one h2 stream window (256 KiB) of unread body on the shared relay connection window (1 MiB since 42b6fe0, 4 MiB before). Four of them leave the oldest upload no window for its own body. | Every admitted upload is polled (§1) |
 | A large upload makes its own tenant's next uploads over 64 KiB fail with `Uplink` | Admission counted all of the tenant's queued bytes as ahead of the new upload | Count one frame per own upload; share the deadline budget equally between tenants (§2) |
@@ -37,7 +37,7 @@ FIFO. Fairness between tenants is unchanged: a tenant still gets one quantum
 per round however many uploads it has. Only an upload that was woken since
 its last poll (its relay body, a GRANT or ADMIT) is polled; finding the
 ready one checks a flag per waiting upload, so a turn costs one poll per
-ready upload however many wait (T-424, review N4).
+ready upload however many wait.
 
 `tests/uplink.rs` stalls on 15bb3fa (12 concurrent 1 MiB uploads of one
 tenant at 20 MB/s). It passes there with the old 4 MiB connection window and
@@ -63,11 +63,11 @@ for their remaining bytes. Counting the remaining bytes refused requests that
 would have started at once. Without the bound on the tenant's own bytes, the
 deadline budget would be the only limit, and every tenant shares it. One
 account sending large requests faster than they drain would then fill it, and
-every other tenant's large requests would get `outer_deadline_admit` (T-410
-review B1). DRR gives each of n waiting tenants at least 1/n of the service,
-so an upload within its share is served in time whatever the others hold. A
-tenant alone may still use the whole budget, and a tenant beyond its share
-takes budget that nobody else uses.
+every other tenant's large requests would get `outer_deadline_admit`. DRR
+gives each of n waiting tenants at least 1/n of the service, so an upload
+within its share is served in time whatever the others hold. A tenant
+alone may still use the whole budget, and a tenant beyond its share takes
+budget that nobody else uses.
 
 **Cost.** The first condition no longer protects every admitted deadline.
 Suppose a tenant took most of the budget while alone, and others then arrive
@@ -112,7 +112,7 @@ waits one round trip for the widening grant after its first 256 KiB. A
 tenant alone widens four uploads at the default credit. A tenant that
 arrives while they run keeps the initial window until one of them ends, and
 then gets its share. Because a waiting tenant counts in the share, the first
-tenant cannot take a freed window back ahead of it (T-410 review N3). A
+tenant cannot take a freed window back ahead of it. A
 tenant's fifth concurrent large upload, or its third while another tenant
 has a large upload, moves at most 256 KiB per round trip. The other half of the credit
 holds initial windows, and an OPEN that finds no credit for its window is
@@ -124,7 +124,7 @@ While four of them wait at once, new upload POSTs on that connection wait for
 the next grant. That is a delay at the pace of the worker and its upstream,
 not a stall. The grant depends only on them, and the rebuild waits for the
 upstream at most its connect timeout (5 s) plus its write budget. One relay
-connection carries every account of a badjack gateway, so this delay reaches
+connection carries every account of an embedding gateway, so this delay reaches
 all tenants on it.
 
 ## 4 · Lanes by class
@@ -153,7 +153,7 @@ travels as `CLOSE [reason]` ([observability.md](observability.md) D4). An
 upload POST that the outer refuses before its first frame is answered in the
 POST body with one `REFUSED` frame on stream 0. `outer_first_frame` covers
 both the parser pool and a relay that sends nothing for 10 s. The relay's
-`Error` carries the reason (T-424).
+`Error` carries the reason.
 
 ## 6 · Compression levels
 
@@ -162,8 +162,8 @@ and journal records (1 MiB, no dictionary) now use zstd level 1 instead of 3.
 
 **Why.** Measured with one core of a load slot on 67 MB of bodies: narrows'
 bench transcripts (`bench/corpus`, shapes cc, codex and image, turns 0, 15
-and 31) and 40 badjack prod-scenario bodies, which are random text over 16
-letters. "Ratio" is output over input bytes.
+and 31) and 40 synthetic bodies of production request sizes, which are random
+text over 16 letters. "Ratio" is output over input bytes.
 
 | Corpus | Relay literal level 3 → 1: ratio, ms/MB | Journal level 3 → 1: ratio, ms/MB |
 |---|---|---|
@@ -199,7 +199,7 @@ reader gets `inner_readers`, as before.
 
 **Why.** Without a share, one tenant's 32 concurrent large uploads held
 every reader, and every other tenant's requests, small ones included, got
-`inner_readers` (T-430 review B2; at 100 Mbit/s the outer admits that
+`inner_readers` (at 100 Mbit/s the outer admits that
 many). §3 counts tenants that wait at the initial window, so a newcomer is
 in the share before it holds anything. An upload cannot wait for a reader
 the same way: its unread relay body would hold the relay connection's h2
@@ -210,12 +210,12 @@ tenant above its share gets none back as its uploads end.
 
 **Cost.** A tenant alone has 14 concurrent large uploads at the inner
 instead of 32; the 15th gets `inner_readers`, which the relay reports as
-full. At badjack's 30 Mbit/s the outer admits 11–19 of one tenant's large
+full. On a 30 Mbit/s link the outer admits 11–19 of one tenant's large
 uploads, so the 15th to 19th can be refused where they were not. When
 tenants arrive faster than earlier ones' uploads end, those holdings exceed
 the new shares until they end; meanwhile a newcomer's large upload can find
 the 28 readers busy (14 + 9 + 5 for three tenants arriving in turn), while
-small requests keep the other four (T-434 review n2).
+small requests keep the other four.
 
 ## 8 · Streamed upload encoding
 
@@ -229,13 +229,13 @@ that hold credit or wait for it; a block that finds no credit waits, which
 is safe because holders release credit as h2 writes, whatever the waiter
 does. A tenant that holds nothing takes a block whenever the pool has room,
 so with more tenants than blocks fit in the pool, where a share is smaller
-than a block, uploads still move; a waiter that leaves wakes the others
-(T-434 review S2-B1). A small upload (at most 64 KiB encoded) still encodes at once and
+than a block, uploads still move; a waiter that leaves wakes the others.
+A small upload (at most 64 KiB encoded) still encodes at once and
 takes its whole bound up front, refused with `relay_encoded` beyond its
 share. The relay's `metadata` pool, which every attempt holds until
 release (its head, source handle, checkpoints and parts), follows the same rule:
 an attempt beyond its tenant's share is refused with `relay_metadata`
-(T-437; at 64 MiB of relay memory one tenant's large uploads used to take
+(at 64 MiB of relay memory one tenant's large uploads used to take
 the whole pool). Literal compression uses one zstd context per thread, reused across
 literals and requests (`compress_using_dict` with the preceding output as
 raw-content dictionary; a prefix that starts with the dictionary magic
@@ -253,7 +253,7 @@ releases the rest with the job.
 held until the last block was written. On a slow link one 100 MB upload
 held the pool (13/128 of the relay's memory, about 104 MiB at 1 GiB) for
 the whole transfer, so other tenants' large uploads got `relay_encoded`
-for about 30 s at 30 Mbit/s (T-432). A body larger than the pool could
+for about 30 s at 30 Mbit/s. A body larger than the pool could
 never be sent at all.
 
 **Request source.** The embedding application supplies a stable, re-readable

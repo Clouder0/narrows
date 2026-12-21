@@ -35,6 +35,8 @@ Start with [the glossary](docs/glossary.md) and the three TOML files in examples
 - Bound every buffer, queue and disk allocation. An unbounded channel needs
   a separate bound. Hold byte credits until the last slice drops.
 - Keep request content, headers, keys and credentials out of logs and errors.
+- Narrows is a standalone public project. Explain reasons in place; never cite
+  an outside task tracker or private repository.
 - Golden vectors define wire and disk bytes. Keep tuning independent of format.
 
 ## Commands

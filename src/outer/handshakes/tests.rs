@@ -44,7 +44,7 @@ fn the_pool_is_half_the_open_files_up_to_its_cap() {
     assert_eq!(capacity(65536, 0), 16);
 }
 
-// T-470: an unauthenticated peer reads at most READ_LIMIT bytes; once
+// An unauthenticated peer reads at most READ_LIMIT bytes; once
 // lifted, the socket reads without limit.
 #[tokio::test]
 async fn reads_stop_at_the_limit_until_lifted() {

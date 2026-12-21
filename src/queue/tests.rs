@@ -487,7 +487,7 @@ fn large_uploads_are_owed_a_turn_only_after_their_share_of_a_quantum() {
     assert_eq!(batch(&mut q, [true; 2])[0].1, 1);
 }
 
-// T-410 review N4: uploads waiting for their relay body cost no poll on
+// Uploads waiting for their relay body cost no poll on
 // another upload's turn until their body wakes them.
 #[test]
 fn a_turn_polls_only_uploads_that_were_woken() {

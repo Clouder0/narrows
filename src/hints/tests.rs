@@ -306,7 +306,7 @@ fn charges_exact_costs_and_resizes_down_to_the_limit() {
     assert_eq!(index.usage(), (0, cost - 1, 0));
 }
 
-// T-430 review N9: a symbolic link at the temporary name fails the save
+// A symbolic link at the temporary name fails the save
 // instead of truncating the file it points to.
 #[test]
 fn a_snapshot_never_writes_through_a_link_at_its_temporary_name() {

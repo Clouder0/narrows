@@ -6,7 +6,7 @@ concurrent 1 MiB uploads, the shape that stalled 3c3c48a, then a 100 MB and
 a 20 MB request that nearly fill the outer's deadline budget alone. Tenant b
 then sends a 60 MB request that fits only its equal share of that budget,
 1 MiB uploads and a slow upload. Both send small requests throughout.
-Bodies and responses are synthetic; no badjack data.
+Bodies and responses are synthetic.
 
 Passes when every request returns its exact response and netlab finds no
 profile mismatch. It fails on 3c3c48a (uploads stall and time out) and
@@ -18,7 +18,7 @@ With --derive=SIZE (e.g. 640M) the outer and inner set no memory_bytes;
 each starts in a user scope of its own with MemoryHigh=SIZE (systemd-run
 --user) and derives its budget from it, as under a unit. The driver,
 upstream and relay stay outside: in one shared scope, memory.high
-throttling of the driver's bodies stalled everything (T-480 review B1). The
+throttling of the driver's bodies stalled everything. The
 relay keeps its budget: it holds each body whole, so the 100 MB request
 alone needs 400 MiB of it. SIZE below derive_minimum() (595 MiB) is refused:
 the inner's work pool would not hold tenant a's twelve concurrent rebuilds,

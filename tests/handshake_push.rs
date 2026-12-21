@@ -1,5 +1,5 @@
 //! An unauthenticated WAN peer (tunnel mode) answers the outer's POST with
-//! PUSH_PROMISE frames and never with HEADERS (T-468 review B3). Alone in its
+//! PUSH_PROMISE frames and never with HEADERS. Alone in its
 //! binary, so the process RSS is the outer's.
 pub mod support;
 use std::time::Duration;

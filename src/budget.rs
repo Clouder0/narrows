@@ -201,7 +201,7 @@ impl Default for InnerMemory {
 // (including reconnects) and slack. Even the smallest budget admits two
 // full WAN histories and a maximum BASE packing batch. Below 256 MiB the
 // two decoders outgrow their shares; the relay shares split what they
-// leave (T-480).
+// leave.
 #[derive(Clone, Copy)]
 pub(crate) struct OuterMemory {
     pub connections: usize,
@@ -395,7 +395,7 @@ mod tests {
         assert!(shares.total == 0 && shares.tenants.is_empty() && shares.waiting.is_empty());
     }
 
-    // T-434 step 2 review S2-B1: waiters whose share falls below a block.
+    // Waiters whose share falls below a block.
     // Three tenants wait for 40 of 100 (share 33 each) after the holder
     // leaves; 400 tenants wait for 20 KiB blocks of a 64 MiB relay's pool
     // (share below a block). A tenant that holds nothing takes a block
@@ -488,8 +488,8 @@ mod tests {
 }
 
 /// Holdings of one scarce resource by tenant, under the share rule of
-/// uplink.md §3: widened upload windows (T-410 review N3), the readers of
-/// large uploads (T-430 review B2) and the relay's encoded and metadata pools.
+/// uplink.md §3: widened upload windows, the readers of large uploads
+/// (§7) and the relay's encoded and metadata pools (§8).
 #[derive(Default)]
 pub(crate) struct Shares {
     pub(crate) total: usize,

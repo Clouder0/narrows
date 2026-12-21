@@ -71,7 +71,7 @@ async fn maintenance_ticks_without_real_time() {
 }
 
 // Later EVENTs wait up to FLUSH to share one IPC write; HEADERS, the first
-// EVENT of a response and any control or CLOSE frame never wait (T-478).
+// EVENT of a response and any control or CLOSE frame never wait.
 #[tokio::test(start_paused = true)]
 async fn egress_holds_only_later_events_for_flush() {
     use futures_util::FutureExt;

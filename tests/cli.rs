@@ -67,7 +67,7 @@ fn help_version_and_usage_errors() {
 }
 
 // `narrows <role> capacity FILE` prints what the role derives and exits
-// without binding or dialing (T-480).
+// without binding or dialing.
 #[test]
 fn capacity_prints_the_derived_budget() {
     let dir = support::Temp::create();
@@ -169,9 +169,9 @@ async fn status_prints_the_admin_json_and_fails_on_an_error_status() {
     );
 }
 
-// T-434 review n1: the outer's handshake pool is half the soft open file
+// The outer's handshake pool is half the soft open file
 // limit, so the outer raises the soft limit to the hard one at start.
-// T-480 review N2: every role does, so LimitNOFILE is the one number; the
+// Every role does, so LimitNOFILE is the one number; the
 // relay stands for the relay and inner, which share the start path.
 #[test]
 fn each_role_raises_its_open_file_limit_to_the_hard_limit() {
