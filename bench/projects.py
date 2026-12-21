@@ -166,15 +166,17 @@ async def measure(stack, peer, plan, phases, linear):
         delivered = sorted(k for row in summary for k in row["calls_s"])
         passed = sorted(verified) == keys == delivered and all(not row["errors"] for row in summary)
         require(all(k in keys or k.startswith("INVALID ") for k in verified), "fixture error")
-        # The interface and qdisc reads in verify() are sequential. On a
-        # short pass even a single late burst between reads can invalidate
-        # the profile. Wait for the pipeline to empty outside the timed TX
-        # snapshots. Never retry or suppress a failed network check.
-        async with asyncio.timeout(10):
-            await drain(lab, link)
-        report = lab.verify(carried={"wan": (10000, 10000)} if passed else None)
-        require(not report["mismatch"], report["mismatch"])
-        return dict(phases=summary, passed=passed, verified=verified, netlab=report)
+    # Stop all producers before testing for quiescence. Narrows emits
+    # periodic control traffic even while no user requests are in flight.
+    # The interface and qdisc reads in verify() are sequential. On a
+    # short pass even a single late burst between reads can invalidate
+    # the profile. Wait for the pipeline to empty outside the timed TX
+    # snapshots. Never retry or suppress a failed network check.
+    async with asyncio.timeout(10):
+        await drain(lab, link)
+    report = lab.verify(carried={"wan": (10000, 10000)} if passed else None)
+    require(not report["mismatch"], report["mismatch"])
+    return dict(phases=summary, passed=passed, verified=verified, netlab=report)
 
 
 def one(name, profile, arm):
