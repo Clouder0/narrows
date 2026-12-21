@@ -679,3 +679,52 @@ async fn a_stopped_attempt_keeps_credit_through_the_last_blocking_read() {
     .await;
     assert_eq!(counter.bytes(), frozen);
 }
+
+// A blocking job encodes a batch, each block taking its own credit.
+// Here the pool runs out after two blocks of the first batch. Those two
+// must reach h2 before the third waits, as only their write returns the
+// credit it needs; a batch that held them while waiting would never end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_hands_over_its_credited_blocks_before_waiting_for_credit() {
+    struct Positional(Bytes);
+    impl Source for Positional {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read_at(offset, buf)
+        }
+    }
+    let mut peer = Peer::new().await;
+    let mut raw = vec![0; 1 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut raw);
+    peer.data = raw.into();
+    let budget = peer.relay.shared.budget.clone();
+    let limit = peer.relay.limits.encoded;
+    // Room for two raw 16 KiB blocks, not three.
+    let room = 40 << 10;
+    let _taken = budget.encoded.take(limit, limit - room).unwrap();
+    let task = peer.send_source(
+        1,
+        Arc::new(()),
+        None,
+        Arc::new(Positional(peer.data.clone())),
+    );
+    let (ask, _, _) = peer.next().await;
+    peer.reply(BASE, ask, Bytes::new());
+    let (id, _, frames) = peer.next().await;
+    let (end, body) = frames.split_last().unwrap();
+    assert_eq!((end.0, end.1), (END, id));
+    let mut sent = Vec::new();
+    for Frame(tag, _, data) in body {
+        assert_eq!((*tag, data[0]), (BODY, crate::dedup::LIT_RAW));
+        sent.extend_from_slice(&data[1..]);
+    }
+    assert_eq!(sent, peer.data);
+    task.abort();
+    let _ = task.await;
+    wait_while("encoded credit in use", || {
+        budget.encoded.used() != limit - room
+    })
+    .await;
+}

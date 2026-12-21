@@ -222,9 +222,9 @@ small requests keep the other four.
 **What.** The relay encodes a large upload's body one block at a time
 while h2 sends it, instead of the whole body before the first byte. Each
 block takes its own credit from the relay's `encoded` pool and returns it
-once h2 has written it, so an upload holds only the blocks in flight: about
-the outer's 256 KiB stream window plus h2's 32 KiB send buffer and one
-block. Holdings in the pool follow the share rule of §3, counting tenants
+once h2 has written it, so an upload holds only the blocks in flight: one
+batch not yet handed to h2 (at most the outer's 256 KiB stream window plus
+one block) and h2's 32 KiB send buffer plus one block. Holdings in the pool follow the share rule of §3, counting tenants
 that hold credit or wait for it; a block that finds no credit waits, which
 is safe because holders release credit as h2 writes, whatever the waiter
 does. A tenant that holds nothing takes a block whenever the pool has room,
@@ -299,7 +299,11 @@ An embedding application can use the guarantee to cap its own limit.
 the bytes sent. A block waiting for credit delays only its own upload.
 The h2 writer still encodes in-memory bodies inline. Positional sources
 pay for another read and hash pass. The writer awaits one blocking job
-per output block, with no read-ahead queue.
+per batch, with no read-ahead queue: the job encodes blocks in order,
+each taking its credit without waiting, until 256 KiB hold credit, END is
+out or a block finds none. The writer hands every credited block to h2
+before it waits for the next block's credit, since only their writes
+return it (it used to switch threads for every block).
 
 Run `python3 -B bench/source.py` under the load lock to sample relay RSS
 every 10 ms during a verified 100 MB file upload over a 30 Mbit/s netlab
