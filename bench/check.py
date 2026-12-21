@@ -14,12 +14,16 @@ without the equal-share admission rule (b's 60 MB is refused). Takes about
 15 s with a debug build (BIN_DIR, default Cargo's target/debug) and writes
 about 200 MB under NARROWS_TEST_DIR (default /var/tmp).
 
-With --derive=384M the outer and inner set no memory_bytes; each starts in
-a user scope of its own with MemoryHigh=384M (systemd-run --user) and
-derives its budget from it, as under a unit. The driver, upstream and relay
-stay outside: in one shared scope, memory.high throttling of the driver's
-bodies stalled everything (T-480 review B1). The relay keeps its budget: it
-holds each body whole, so the 100 MB request alone needs 400 MiB of it.
+With --derive=SIZE (e.g. 640M) the outer and inner set no memory_bytes;
+each starts in a user scope of its own with MemoryHigh=SIZE (systemd-run
+--user) and derives its budget from it, as under a unit. The driver,
+upstream and relay stay outside: in one shared scope, memory.high
+throttling of the driver's bodies stalled everything (T-480 review B1). The
+relay keeps its budget: it holds each body whole, so the 100 MB request
+alone needs 400 MiB of it. SIZE below derive_minimum() (542 MiB) is refused:
+the inner's work pool would not hold tenant a's twelve concurrent rebuilds,
+and some of them would return 503 inner_rebuild_memory, which is the
+capacity of that size, not a regression.
 """
 
 import asyncio
@@ -59,6 +63,28 @@ SETTINGS = dict(
 )
 TIMEOUT_S = 30  # per socket operation; a stall shows as a timeout
 SMALL_S = 0.25
+
+
+def derive_minimum():
+    """The smallest --derive limit, in MiB, at which the inner's work pool
+    holds tenant a's twelve concurrent 1 MiB rebuilds (the plan's peak)."""
+    # Per rebuild of a large upload: REBUILD and RESPONSE (src/inner/rebuild.rs)
+    # and up to four BATCH buffers of 256 KiB queued toward the upstream.
+    rebuild = 9 * MIB + 256 * 1024 + 4 * 256 * 1024
+    # The work pool is 20 of 33 shares after 4 MiB of maintenance
+    # (src/budget.rs InnerMemory); a derived worker gets half of the limit
+    # less 128 MiB (src/bin/narrows/capacity.rs).
+    unit = -(-12 * rebuild // 20)
+    worker = 4 * MIB + 33 * unit
+    return -(-(2 * worker + 128 * MIB) // MIB)
+
+
+def mib(size):
+    """A systemd byte size (K, M, G, T suffixes, base 1024) in MiB."""
+    scale = dict(K=1 / 1024, M=1, G=1024, T=1 << 20)
+    if size[-1:].upper() in scale:
+        return float(size[:-1]) * scale[size[-1:].upper()]
+    return int(size) / MIB
 
 
 def body(rng, size, key):
@@ -196,6 +222,12 @@ def main():
     derive = [a.split("=", 1)[1] for a in args if a.startswith("--derive=")]
     args = [a for a in args if not a.startswith("--derive=")]
     if derive:
+        if mib(derive[0]) < derive_minimum():
+            raise SystemExit(
+                f"--derive={derive[0]}: below {derive_minimum()}M the inner's work pool cannot"
+                " hold this plan's twelve concurrent 1 MiB rebuilds, so some return 503"
+                " inner_rebuild_memory. That is the capacity of the size, not a regression."
+            )
         SETTINGS.update(outer_memory_bytes=None, inner_memory_bytes=None, memory_high=derive[0])
     if args:
         bins = Path(args[0]).resolve()
