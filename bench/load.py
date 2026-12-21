@@ -52,14 +52,14 @@ def workload(width):
     return [list(islice(session(SEED, i, shapes[i % len(shapes)]), TURNS)) for i in range(width)]
 
 
-def state(stack, peer, arm, cases, ok):
+def state(stack, peer, arm, cases, ok, delivered):
     """Called outside timed counters. Cache-specific evidence where exposed."""
     if arm in ("direct", "zstd"):
         return {"none": 0}
     if arm == "dictionary":
         return {"ram": sum(len(group[-1].body) for group in cases)} if ok else {}
     if arm == "narrows":
-        return {"journal": sum(machine.journal(stack.store, sum(map(len, cases))))} if ok else {}
+        return {"journal": sum(machine.journal(stack.store, len(delivered)))}
     if arm in ("reply9842", "llm-dedup-relay"):
         data = peer.dirs["far"]
         folder = data / ("spool/dicts" if arm == "reply9842" else "cache")
@@ -195,7 +195,7 @@ async def measure(stack, peer, arm, groups, plan, rpm):
             require(data["accelerated_requests"] == len(calls) or not ok, "TokZip bypass")
         if arm == "narrows" and ok:
             await stack.logs(len(calls))
-        cache = state(stack, peer, arm, groups, ok)
+        cache = state(stack, peer, arm, groups, ok, delivered)
         stack.check()
     async with asyncio.timeout(10):
         await drain(lab, lab.links["wan"])
@@ -293,7 +293,7 @@ def sweep(arm, pair):
     for _ in range(7):
         rate *= 2
         rows = pair(arm, "fast", 16, rate)
-        if not all(map(sustained, rows)) or sum(map(end99, rows)) / 2 >= 2 * base:
+        if not all(row["ok"] for row in rows) or sum(map(end99, rows)) / 2 >= 2 * base:
             break
 
 
