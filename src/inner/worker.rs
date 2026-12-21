@@ -135,6 +135,50 @@ async fn dispatch(
     }
 }
 
+// A later EVENT of a response may wait up to FLUSH for company, so one IPC
+// write, WAN batch, zstd flush and relay delivery carries several events
+// (T-478). Anything else, including HEADERS and each response's first
+// EVENT, sends the batch as soon as the ready frames are drained. Bound the
+// extra copy to one batch + one frame.
+async fn egress(
+    output: &mut Downstream,
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> io::Result<()> {
+    // The first record of a response has sequence number zero (ir.rs).
+    let later = |f: &Frame| f.0 == EVENT && f.2.first().is_some_and(|&seq| seq != 0);
+    let mut buf = Vec::with_capacity(RESPONSE_BATCH);
+    let mut open = true;
+    while open && let Some(frame) = output.next().await {
+        buf.clear();
+        // One timer per batch, armed only if the batch has to wait.
+        let flush = tokio::time::sleep_until(Instant::now() + crate::FLUSH);
+        tokio::pin!(flush);
+        let mut wait = later(&frame);
+        frame.write(&mut buf);
+        while buf.len() < RESPONSE_BATCH {
+            let next = match output.try_next() {
+                Some(next) => next,
+                None if wait => tokio::select! {
+                    biased;
+                    next = output.next() => match next {
+                        Some(next) => next,
+                        None => {
+                            open = false;
+                            break;
+                        }
+                    },
+                    () = &mut flush => break,
+                },
+                None => break,
+            };
+            wait &= later(&next);
+            next.write(&mut buf);
+        }
+        write.write_all(&buf).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn worker(
     mut socket: UnixStream,
     config: WorkerConfig,
@@ -168,22 +212,7 @@ pub(super) async fn worker(
     let (mut read, mut write) = socket.split();
     let (drain, mut draining) = mpsc::channel(1);
     let incoming = dispatch(&mut receiver, &mut read, &inner, drain);
-    let outgoing = async {
-        // Drain only queued frames. Bound the extra copy to one batch + one frame.
-        let mut buf = Vec::with_capacity(RESPONSE_BATCH);
-        while let Some(frame) = output.next().await {
-            buf.clear();
-            frame.write(&mut buf);
-            while buf.len() < RESPONSE_BATCH {
-                let Some(ready) = output.try_next() else {
-                    break;
-                };
-                ready.write(&mut buf);
-            }
-            write.write_all(&buf).await?;
-        }
-        Ok(())
-    };
+    let outgoing = egress(&mut output, &mut write);
     let state = inner.clone();
     let maintenance = async {
         let state = inner.clone();

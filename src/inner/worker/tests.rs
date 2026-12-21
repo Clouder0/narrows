@@ -69,3 +69,62 @@ async fn maintenance_ticks_without_real_time() {
     drain.send(()).within("drain.send(())").await.unwrap();
     task.within("task to finish").await.unwrap().unwrap();
 }
+
+// Later EVENTs wait up to FLUSH to share one IPC write; HEADERS, the first
+// EVENT of a response and any control or CLOSE frame never wait (T-478).
+#[tokio::test(start_paused = true)]
+async fn egress_holds_only_later_events_for_flush() {
+    use futures_util::FutureExt;
+    use tokio::io::AsyncReadExt;
+    let (control_tx, control) = mpsc::channel(8);
+    let (data_tx, data) = mpsc::channel(8);
+    let mut output = Downstream { control, data };
+    let (mut client, mut end) = tokio::io::duplex(1 << 16);
+    let task = tokio::spawn(async move { egress(&mut output, &mut end).await });
+    let mut frames = Frames::default();
+    // Every frame written by now, as (tag, first payload byte) per write.
+    let mut written = async || {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let mut buf = vec![0; 1 << 16];
+        let Some(n) = client.read(&mut buf).now_or_never() else {
+            return vec![];
+        };
+        frames.push(&buf[..n.unwrap()]);
+        let mut out = vec![];
+        while let Some(Frame(tag, _, data)) = frames.next().unwrap() {
+            out.push((tag, data.first().copied()));
+        }
+        out
+    };
+    let event = |seq: u8| Frame(EVENT, 1, vec![seq, b'x'].into());
+    data_tx
+        .send(Frame(HEADERS, 1, vec![9].into()))
+        .await
+        .unwrap();
+    assert_eq!(written().await, [(HEADERS, Some(9))]);
+    data_tx.send(event(0)).await.unwrap();
+    assert_eq!(written().await, [(EVENT, Some(0))]);
+    data_tx.send(event(1)).await.unwrap();
+    assert_eq!(written().await, []);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    data_tx.send(event(2)).await.unwrap();
+    assert_eq!(written().await, []);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(written().await, [(EVENT, Some(1)), (EVENT, Some(2))]);
+    data_tx.send(event(3)).await.unwrap();
+    data_tx
+        .send(Frame(CLOSE, 1, vec![OK].into()))
+        .await
+        .unwrap();
+    assert_eq!(written().await, [(EVENT, Some(3)), (CLOSE, Some(OK))]);
+    data_tx.send(event(4)).await.unwrap();
+    control_tx
+        .send(Frame(LOAD, 0, vec![0; 12].into()))
+        .await
+        .unwrap();
+    assert_eq!(written().await, [(LOAD, Some(0)), (EVENT, Some(4))]);
+    drop((control_tx, data_tx));
+    task.within("egress end").await.unwrap().unwrap();
+}
