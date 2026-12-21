@@ -161,12 +161,17 @@ def _enter():
         os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
     except OSError as error:
         raise LabError(_unavailable(error)) from None
-    with open("/proc/self/setgroups", "w") as f:
-        f.write("deny")
-    with open("/proc/self/uid_map", "w") as f:
-        f.write(f"0 {uid} 1")
-    with open("/proc/self/gid_map", "w") as f:
-        f.write(f"0 {gid} 1")
+    try:
+        # AppArmor's unprivileged-userns restriction lets unshare succeed but
+        # denies these writes.
+        with open("/proc/self/setgroups", "w") as f:
+            f.write("deny")
+        with open("/proc/self/uid_map", "w") as f:
+            f.write(f"0 {uid} 1")
+        with open("/proc/self/gid_map", "w") as f:
+            f.write(f"0 {gid} 1")
+    except OSError as error:
+        raise LabError(_unavailable(error)) from None
 
 
 @dataclass

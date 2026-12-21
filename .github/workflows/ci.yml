@@ -38,6 +38,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
+      # bench/check.py builds a netlab in a user and network namespace; Ubuntu 24.04
+      # restricts unprivileged user namespaces through AppArmor by default.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # Run on the VM for /proc, loopback, signals and file preallocation.
       - run: just check
       - run: just vectors-tuned
