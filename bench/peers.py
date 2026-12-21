@@ -330,6 +330,17 @@ class Peers:
                     "models=bench",
                     "codex=as-sent",
                 )
+                self.setup(
+                    role,
+                    exe,
+                    "model",
+                    "spec",
+                    "fixture/bench",
+                    "--vision",
+                    "on",
+                    "--context",
+                    "1024k",
+                )
                 key = self.setup(role, exe, "gateway-key", "add", "lab")
                 self.key = next(w.decode() for w in key.split() if w.startswith(b"sk-magpie-key-"))
             else:
