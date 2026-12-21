@@ -529,6 +529,21 @@ impl Queue {
             return lane;
         }
         let lane = self.large.emit(cx, large_ready, buf)?;
+        // With no small backlog, spend more ready DRR turns on this lane.
+        // Stop at an OPEN or END (one timing mark as before). Leave a
+        // priority quantum even if the last turn is a cancelled OPEN.
+        let max_turn = Frame::encoded_len(u64::MAX, MAX_FRAME) + Frame::encoded_len(u64::MAX, 0);
+        let mut allowed = large_ready;
+        allowed[1 - lane] = false;
+        while self.small.pending == 0
+            && self.large.marks.is_empty()
+            && buf.len() + max_turn + QUANTUM <= crate::outer::SEND_WINDOW
+            && Instant::now() < deadline
+        {
+            if self.large.emit(cx, allowed, buf).is_none() {
+                break;
+            }
+        }
         self.debt = 0;
         Some(lane)
     }
