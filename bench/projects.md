@@ -30,7 +30,8 @@ python3 -B bench/projects.py branches link
 python3 -B bench/projects.py branches loss
 ```
 
-Every command appends to the printed path in bench/results. A failed
+Each command saves rows to the printed path in bench/results and resumes a
+partial file for that date and commit. A failed
 delivery prints FAILED, records the failure and lets the other arms finish.
 The command exits 2 if any delivery failed. A harness or network verification
 error stops the command. Keep one complete set of 24 rows per report input.
@@ -38,23 +39,16 @@ To regenerate the published tables from the recorded runs, use Bash.
 
 ```bash
 python3 -B bench/project_report.py \
-  bench/results/2026-12-21-92fcad6f1e08-linear-{link,loss}.jsonl \
-  bench/results/2026-12-21-9f4116389c35-branches-link.jsonl bench/results/2026-12-21-eda05dbb5ebd-branches-loss.jsonl
+  bench/results/2026-12-21-9c9f3ead1d2c-linear-{link,loss}.jsonl \
+  bench/results/2026-12-21-9c9f3ead1d2c-branches-link.jsonl bench/results/2026-12-21-9c9f3ead1d2c-branches-loss.jsonl
 ```
 
-The linear runs used harness `92fcad6f1e08`. The 50 ms branch runs and extra
-vision checks used `9f4116389c35`, and the 150 ms branch runs used
-`eda05dbb5ebd`. The Narrows executable was unchanged.
-In the first branch series a late burst crossed netlab's sequential
-verification reads (514 ingress packets vs 520 handled). We discarded
-the series and added a wait for empty queues and stable sender counts
-before verification. In the first lossy branch pass the counters still
-moved between reads (583 vs 586). We discarded that pass and now close
-the peers before waiting for a quiet link. Both changes are outside the
-timed snapshots. No network check was relaxed. For the extra vision check only, use
-`NARROWS_BINS=target/release python3 -B bench/projects.py linear link magpie`
-and repeat with loss. The single-arm invocation emits the raw result to
-stdout. Its `passed` field records the verdict.
+Both corpora use harness `9c9f3ead1d2c`. During development, late
+control packets could cross netlab's sequential interface and qdisc
+reads in a short run. We discarded those trials. The driver now closes
+both peers and waits for empty queues and stable sender counts before
+netlab verification. The measured TX snapshots precede this cleanup.
+No network check was relaxed.
 
 ## Builds and options
 
@@ -100,12 +94,13 @@ temporary storage, fixture identity and the settings below.
   We enabled `codex=as-sent` and routed the unchanged model name `bench`
   through a one-member group to `office/fixture/bench`. The fixture serves
   model discovery. The provider supports both Messages and Responses.
-  The later harness also enables vision and a 1024k context on the model.
+  The harness also enables vision and a 1024k context on the model.
   The gateway can intentionally transform requests, so a byte mismatch
   here does not establish a broken dictionary codec.
 * Narrows uses the [link stack](stack.py) at `231b92cacf43`, with the outer
-  rate set to the profile and the usual two h2c WAN lanes. The local hop
-  uses mTLS. This is a later build than the four-path codec comparison.
+  rate set to the profile and two HTTP/2 WAN lanes using mTLS. The local
+  relay hop also uses mTLS. The earlier codec experiment used h2c in
+  tunnel mode on the isolated link. This is a later build than the four-path codec comparison.
 
 ## Counters
 
@@ -119,7 +114,8 @@ through all remaining offers to observe recovery. It never retries a call.
 
 Both hosts use netlab's WAN TCP settings. We read the sender TX counters
 just before the drive and on completion, as in the codec comparison.
-Connections made during setup are excluded, including Portway discovery.
+Connections made before the drive are excluded. This can include
+Portway discovery, which runs in the background.
 Handshakes made on demand are included. The branch run includes WAN traffic
 during restart, measured between the two drive windows. The wider netlab
 verification window also covers setup. Each pass uses fresh namespaces.
@@ -136,9 +132,78 @@ verification window also covers setup. Each pass uses fresh namespaces.
   the 32 KiB cut limit. We count only prior successful batches in the same
   phase, with a cold start on each side of the reset. This assumes the
   acknowledged set fits the 65,536 IDs and the server's 256 MiB cache.
-  The entire largest pass has 100,002,501 bytes, with a minimum cut of
+  The largest pass in the reuse comparison has 100,002,501 bytes, with a minimum cut of
   2 KiB except the final fragment of each call.
 * ctx-delta-relay exposes `mode_delta_total` and `miss_retries_total`.
 * llm-dedup-relay reports decoded dictionaries and 409 fallbacks in the
   service log. Its client chooses one previous body by authorization and path.
 * No successful byte-exact measurement means no reported reuse rate.
+
+## Load ladder
+
+Build and export the same paths as for the project runs. Under the load
+lock run `python3 -B bench/load.py`. It runs the 20 MB case first,
+then the concurrency ladder and the fast-link saturation sweep. It
+appends each complete point and can resume a partial same-day file with
+the same commit and binaries. Exit 2 means at least one delivery failed.
+Use a new file for a fresh run. The ctx-delta-relay default cap is
+16 MiB. The [default-cap probes](results/2026-12-21-47c2f669a989-default-cap.jsonl)
+failed on upload, before reaching the fixture. The 20 MB table uses
+`--max-body-mb 20` at both ends for this one case. See its [deployment guide](https://github.com/AzurCrystal/ctx-delta-relay/blob/a3390afe7c5536a6b0f1b1e98e8b5eb212bdd041/docs/DEPLOYMENT.md).
+
+```bash
+python3 -B bench/load_report.py bench/results/2026-12-21-9c9f3ead1d2c-load.jsonl
+python3 -B bench/load_report.py bench/results/2026-12-21-9c9f3ead1d2c-load.jsonl --detail
+python3 -B bench/test_load.py
+```
+
+We offer eight growing calls per session, the first eight turns of the
+existing seed-335 generator. Shape cycles through CC, Codex and image,
+starting with CC. One session is CC only. Different session counts thus
+also have slightly different request mixes. The large test uses a single
+fresh Messages body filled with generated code to exactly 20,000,000
+bytes, sent on the fast link. The CPU clocks and wire counters bracket
+the drive. Cache queries are outside both windows.
+
+The schedule is open-loop. Every arrival has a preassigned time, evenly
+spaced across sessions. Each session has a FIFO and one HTTP client at a
+time so a dependent turn never passes its predecessor. No arrivals are
+dropped to catch up. We drain all queued calls. The raw tuple per request
+is [due from start, queue delay, first from due, end from due] in seconds.
+On error queue is null and first contains the reason. Achieved RPM counts
+successful responses divided by the greater of the scheduled window and
+elapsed time through final completion. The HTTP client has a 20 s socket
+timeout. No extra client retries are added.
+
+Each session has a distinct synthetic Authorization, x-tenant, x-session
+and x-session-id. Narrows uses one relay and outer, with x-tenant for
+isolation. Portway, ctx-delta-relay and llm-dedup-relay see distinct
+authorization scopes where supported. reply9842, Claude TX Saver and
+TokZip retain their ordinary shared instances. The codec baselines have
+one pre-opened WAN connection per session in a pool. Each conversation
+has its own previous body in the dictionary baseline. The split service
+architectures use different numbers of processes. Each service pair has
+the same core budget. A single edge process can
+use two cores. Narrows splits them between relay and outer. All receivers
+have one core, shared by inner and worker for Narrows and by Caddy and
+the receiver for llm-dedup-relay. The generator and origin each have their
+own core.
+
+The saturation probe starts at 960 RPM, halving down to 120 if needed to
+find a sustainable reference. It then doubles up to seven times. Both
+passes must sustain a point and its mean p99 must stay below twice the
+reference. The report uses rates from the same 16-session ladder where
+they coincide. These short bursts include cold first turns, and the
+reference p99 can itself include queuing. Compare the raw p99 values
+before using the rate as a planning number.
+
+The published load rows were taken with the single-point driver at
+`9c9f3ead1d2c`. When a throughput shortfall came first, we collected
+additional rate pairs with that same driver through the p99 threshold.
+The current sweep does that automatically. To reproduce an individual
+pass, set `NARROWS_BINS` to the absolute directory with the release
+binary and run e.g. `python3 -B bench/load.py narrows link 64 3840`.
+A width of 0 selects the 20 MB case. The sender and receiver clocks
+exclude the readout of cache statistics. For the load tests only, direct,
+zstd and dictionary use plain HTTP on the isolated link. All clients
+advertise gzip, as in the other project comparisons.

@@ -1,14 +1,17 @@
 """Correctness checks for the relay fixtures and the raw result reader."""
 
 import asyncio
+import gzip
 import hashlib
 import json
 import unittest
 from contextlib import redirect_stderr
-from io import StringIO
+from io import BytesIO, StringIO
 from unittest.mock import AsyncMock, Mock, patch
 
 import upstream
+from corpus import Case
+from run import call
 from corpus.branches import branches
 from project_report import check_run, stats
 
@@ -60,6 +63,23 @@ class ProjectTests(unittest.IsolatedAsyncioTestCase):
                 await upstream.serve(request, writer)
             self.assertEqual(int(writer.write.call_args_list[0].args[0].split()[1]), code)
             self.assertEqual(audit.getvalue().split()[0], "test" if code == 200 else "INVALID")
+
+    def test_gzip_requires_exact_sse(self):
+        class Reply(BytesIO):
+            status = 200
+            headers = Mock(get_content_type=lambda: "text/event-stream")
+
+            def getheader(self, name):
+                self.header = name
+                return "gzip"
+
+        case = Case("one", "s", "/", b"{}", (b"data: ok\n\n",))
+        conn = Mock()
+        conn.getresponse.return_value = Reply(gzip.compress(case.bursts[0]))
+        call(1, case, connection=conn)
+        conn.getresponse.return_value = Reply(gzip.compress(b"data: no\n\n"))
+        with self.assertRaisesRegex(ValueError, "wrong response"):
+            call(1, case, connection=conn)
 
     def test_outcome_and_accounting(self):
         phase = dict(

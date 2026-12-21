@@ -1,4 +1,12 @@
-# Four paths across a shaped WAN
+# Relay performance across a shaped WAN
+
+Start with [throughput, latency, CPU, RSS and delivery under load](#load-and-working-set),
+or [compare complete projects](#comparing-complete-relays) on growing,
+branching and restarted conversations. The [per-pass results](load.md)
+show how much each run varied. The codec experiment below used a separate
+build and a different WAN security configuration.
+
+## Four paths across a shaped WAN
 
 On these growing conversations, Narrows at `63f635e50b68` (N1) sent about
 98% fewer uplink bytes
@@ -169,7 +177,12 @@ and Narrows. This section uses the project programs themselves. The earlier
 * Each cell is the median of three runs with the range in parentheses when it
   differs after rounding. Up and Down are sender veth TX **bytes per request**
   before loss, including ACKs, retransmissions, TLS where used, protocol
-  headers and control messages. A small upload can save downlink ACK bytes.
+  headers and control messages. Narrows uses mTLS on the WAN.
+  reply9842, TokZip, Claude TX Saver and llm-dedup-relay use TLS there.
+  Portway and ctx-delta-relay run plain HTTP on this private link.
+  Every client advertises gzip. The fixture sends plain SSE. Caddy
+  can compress it for llm-dedup-relay, and we time the first decoded
+  byte and check the full decoded body. A small upload can save downlink ACK bytes.
   First and End are client **ms** to first body byte and completion. The
   nearest-rank p99 is a maximum for both of these small workloads.
 * CPU is Linux process **core-ms per request**. Edge includes client and
@@ -192,38 +205,38 @@ and Narrows. This section uses the project programs themselves. The earlier
 The same 96 synthetic Messages, Responses and image requests as the codec
 comparison, with 300 RPM offered and each session waiting for its previous
 response. Narrows used the fewest bytes in both directions. Portway and
-reply9842 sent about 6% more uplink bytes. On the lossy link, Portway and
-reply9842 had lower median completion times than Narrows. Projects sending
+reply9842 sent about 5–6% more uplink bytes. On the lossy link, Portway,
+reply9842 and TokZip had lower median completion times than Narrows. Projects sending
 uncompressed SSE spent much more on the downlink for these repetitive events.
 
 #### 50 ms RTT, 30 Mbit/s, no loss
 
-[Raw runs](results/2026-12-21-92fcad6f1e08-linear-link.jsonl)
+[Raw runs](results/2026-12-21-9c9f3ead1d2c-linear-link.jsonl)
 
 | Project | Up B | Down B | First p50 | p99 | End p50 | p99 | Edge CPU | Far CPU | Reuse % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| narrows | 22606 (22593…22660) | 2526 (2519…2535) | 61 (60…61) | 258 (248…348) | 73 (73…74) | 283 (273…362) | 3.33 (2.98…3.81) | 4.18 (4.01…4.87) | 96.9 |
-| reply9842 | 23992 (23992…24018) | 3589 (3568…3656) | 70 (69…80) | 492 (474…496) | 81 (80…92) | 497 (478…511) | 12.78 (11.30…16.44) | 6.53 (6.06…8.38) | 96.9 |
-| portway | 23977 (23953…23977) | 3584 (3579…3585) | 68 (66…69) | 423 (419…428) | 80 (79…82) | 436 (432…441) | 11.00 (8.85…11.99) | 3.42 (3.05…3.78) | 97.9 |
-| tokzip | 28104 (28085…28108) | 5075 (5066…5075) | 67 (67…68) | 340 (338…341) | 80 | 353 (351…353) | 5.55 (5.43…6.16) | 5.07 (4.81…5.43) | 96.9 |
-| claude-tx-saver | 34058 (34003…34083) | 75402 (75376…75419) | 64 (64…65) | 456 (455…457) | 113 (113…114) | 592 (591…592) | 4.57 (4.04…5.04) | 2.96 (2.56…3.30) | ≥96.9 |
-| ctx-delta-relay | 26093 (26031…26104) | 75043 (75027…75046) | 73 (69…76) | 406 (406…411) | 123 (118…127) | 555 (554…559) | 11.98 (11.39…14.67) | 4.43 (4.11…5.29) | 96.9 |
-| llm-dedup-relay | 103823 (100325…134412) | 79750 (79676…80420) | 466 (446…542) | 1429 (1353…1520) | 473 (460…572) | 1429 (1353…1520) | 131.22 (118.18…171.99) | 7.16 (6.36…7.39) | 96.9 |
+| narrows | 22690 (22686…22702) | 2769 (2765…2787) | 61 (60…61) | 240 (239…243) | 73 (73…74) | 256 (255…265) | 3.66 (3.17…4.21) | 4.69 (4.27…5.44) | 96.9 |
+| reply9842 | 23993 (23990…23999) | 3564 (3562…3600) | 69 (68…71) | 487 (483…488) | 80 (80…81) | 492 (489…493) | 13.79 (13.77…14.98) | 6.39 (5.90…6.72) | 96.9 |
+| portway | 23975 (23974…23976) | 3576 (3574…3578) | 67 (66…68) | 420 (419…420) | 79 (79…81) | 433 (431…433) | 9.47 (9.29…10.99) | 3.02 (3.00…3.30) | 97.9 |
+| tokzip | 28088 (28067…28114) | 5066 (5061…5078) | 67 | 339 (338…339) | 80 | 351 (351…352) | 6.68 (6.68…7.02) | 4.93 (4.84…5.13) | 96.9 |
+| claude-tx-saver | 34012 (33799…34128) | 75426 (75415…75426) | 64 | 455 (455…456) | 112 (112…113) | 591 | 4.30 (4.24…4.38) | 2.44 (2.43…2.48) | ≥96.9 |
+| ctx-delta-relay | 26116 (26102…26139) | 75044 (75026…75046) | 68 (68…71) | 407 (407…408) | 119 (118…121) | 556 (555…556) | 12.13 (11.99…13.60) | 4.16 (4.02…4.76) | 96.9 |
+| llm-dedup-relay | 118838 (118047…118841) | 8316 (8299…8322) | 333 (330…356) | 915 (903…1059) | 334 (330…356) | 915 (903…1060) | 125.22 (123.04…160.13) | 7.34 (6.95…8.09) | 96.9 |
 | magpie | incomplete | — | — | — | — | — | — | — | — |
 
 #### 150 ms RTT, 10 Mbit/s, 1% loss each way
 
-[Raw runs](results/2026-12-21-92fcad6f1e08-linear-loss.jsonl)
+[Raw runs](results/2026-12-21-9c9f3ead1d2c-linear-loss.jsonl)
 
 | Project | Up B | Down B | First p50 | p99 | End p50 | p99 | Edge CPU | Far CPU | Reuse % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| narrows | 22760 (22755…22815) | 2659 (2610…2675) | 197 (190…284) | 1723 (1604…1740) | 211 (210…304) | 1736 (1618…1752) | 3.17 (3.06…3.64) | 4.46 (4.24…4.86) | 96.9 |
-| reply9842 | 24099 (24059…24203) | 3759 (3743…3782) | 190 (186…191) | 1784 (1387…2794) | 206 (205…210) | 1796 (1395…2805) | 13.39 (12.26…13.85) | 6.78 (6.67…7.78) | 96.9 |
-| portway | 23957 (23925…24001) | 3714 (3681…3735) | 183 (180…191) | 1555 (1451…1810) | 197 (194…204) | 1568 (1463…1823) | 10.90 (9.01…11.87) | 3.42 (2.97…3.73) | 96.9 |
-| tokzip | 28375 (28325…28377) | 5273 (5243…5279) | 189 (189…196) | 1685 (1533…1696) | 217 (206…310) | 1728 (1709…1733) | 6.20 (5.31…6.49) | 5.55 (4.68…5.98) | 96.9 |
-| claude-tx-saver | 34414 (34406…34584) | 76283 (76061…76432) | 208 (197…297) | 1381 (1344…1902) | 430 (383…451) | 1908 (1750…2311) | 3.86 (3.76…4.59) | 2.36 (2.35…2.97) | ≥96.9 |
-| ctx-delta-relay | 26556 (26442…26580) | 75970 (75912…75985) | 190 (178…200) | 1264 (1241…1315) | 416 (375…422) | 1791 (1691…3251) | 11.32 (11.12…14.39) | 4.12 (4.01…5.12) | 96.9 |
-| llm-dedup-relay | 109360 (100731…123046) | 82288 (81565…83125) | 1145 (1136…1155) | 3001 (2688…3196) | 1207 (1164…1224) | 3001 (2750…3196) | 137.83 (124.00…166.54) | 6.48 (6.40…7.69) | 96.9 |
+| narrows | 22900 (22895…22959) | 2944 (2874…2991) | 194 (179…195) | 1542 (1473…1629) | 212 (209…213) | 1555 (1485…1641) | 2.87 (2.87…3.93) | 3.94 (3.85…5.03) | 96.9 |
+| reply9842 | 24155 (24123…24166) | 3759 (3738…3784) | 188 (184…355) | 1555 (1486…2618) | 202 (196…373) | 1572 (1492…2630) | 14.36 (13.50…16.14) | 6.56 (6.11…7.53) | 96.9 |
+| portway | 24018 (24006…24083) | 3736 (3707…3750) | 183 (177…194) | 1376 (1298…1804) | 196 (191…208) | 1389 (1311…1816) | 10.01 (9.92…13.32) | 3.13 (2.96…3.80) | 96.9 |
+| tokzip | 28365 (28346…28385) | 5269 (5132…5271) | 188 (187…191) | 1581 (1470…1725) | 204 (200…206) | 1595 (1485…1739) | 6.90 (6.69…7.46) | 5.07 (4.98…5.67) | 96.9 |
+| claude-tx-saver | 34460 (34384…34683) | 76362 (76096…76407) | 204 (199…307) | 1356 (1324…1624) | 411 (373…453) | 1876 (1792…2170) | 4.69 (4.62…4.83) | 2.61 (2.59…2.76) | ≥96.9 |
+| ctx-delta-relay | 26579 (26576…26663) | 75928 (75749…76080) | 181 (178…181) | 1461 (1264…2111) | 379 (377…423) | 1905 (1788…2262) | 12.26 (11.84…14.80) | 4.12 (4.01…4.93) | 96.9 |
+| llm-dedup-relay | 48451 (46897…55720) | 7447 (7246…7816) | 695 (673…697) | 2233 (2201…2322) | 695 (673…697) | 2233 (2201…2322) | 92.61 (88.39…98.09) | 5.64 (5.41…5.66) | 96.9 |
 | magpie | incomplete | — | — | — | — | — | — | — | — |
 
 ### Shared files, branches and loss of the far cache
@@ -252,7 +265,7 @@ cannot be ranked against complete runs. An incomplete arm that stopped
 in the first phase has no comparable timings.
 
 Of the six projects completing every call, Narrows used the fewest WAN
-bytes, about 14–16% less up than TokZip. Portway had the lowest median
+bytes, about 14–15% less up than TokZip. Portway had the lowest median
 completion time. The reset column uses different readiness conditions.
 In particular, the Narrows probe pays for a complete WAN exchange before
 the first timed call, while other relays can reconnect on that call.
@@ -261,54 +274,54 @@ about sustained concurrency.
 
 #### 50 ms RTT, 30 Mbit/s, no loss
 
-[Raw runs](results/2026-12-21-9f4116389c35-branches-link.jsonl)
+[Raw runs](results/2026-12-21-9c9f3ead1d2c-branches-link.jsonl)
 
 | Project | Up B | Down B | First p50 | p99 | End p50 | p99 | Edge CPU | Far CPU | Reuse % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| narrows | 27183 (27172…27198) | 2571 (2559…2594) | 69 | 265 (264…269) | 81 (81…82) | 285 (282…286) | 2.50 (2.48…2.65) | 4.33 (3.99…4.51) | 88.9 |
-| reply9842 † | 35577 (34405…35592) | 3850 (3808…3861) | 71 (70…73) | 434 (432…437) | 80 (80…81) | 445 (443…448) | 11.66 (11.59…12.04) | 5.75 (5.40…5.82) | 77.8 |
-| portway | 40211 (40208…40215) | 3898 (3879…3901) | 61 (61…63) | 462 (462…465) | 74 (73…76) | 474 (474…478) | 5.90 (5.72…7.68) | 2.28 (2.27…2.93) | 83.3 |
-| tokzip | 32479 (32456…32482) | 6091 (6059…6110) | 77 (77…78) | 581 (581…583) | 89 (89…92) | 594 (594…595) | 4.90 (4.80…6.04) | 4.65 (4.51…5.97) | 88.9 |
-| claude-tx-saver | 38152 (38144…38156) | 65804 (65790…65804) | 62 (62…63) | 401 (401…404) | 110 | 507 (507…510) | 3.37 (3.11…3.95) | 1.89 (1.72…2.24) | ≥88.9 |
-| ctx-delta-relay | 83096 (83093…84140) | 66596 (66596…66615) | 86 (85…86) | 356 (356…358) | 136 | 471 (471…473) | 8.32 (8.00…9.61) | 2.67 (2.60…3.14) | 55.6 |
-| llm-dedup-relay | 68964 | 69200 (69198…69203) | 378 (378…384) | 850 (848…853) | 378 (378…385) | 850 (848…854) | 43.97 (43.60…49.22) | 4.85 (4.82…5.13) | 88.9 |
+| narrows | 27615 (27608…27615) | 3073 (3062…3079) | 69 | 255 (255…256) | 82 | 281 (275…285) | 2.57 (2.52…2.75) | 4.99 (4.79…6.01) | 88.9 |
+| reply9842 † | 35567 (34424…35586) | 3844 (3823…3847) | 69 (66…70) | 447 (435…448) | 77 (76…78) | 458 (446…459) | 13.95 (13.95…14.27) | 5.71 (5.59…6.05) | 77.8 |
+| portway | 40215 | 3894 (3876…3901) | 62 (61…62) | 463 (463…464) | 74 (74…75) | 476 (476…477) | 6.81 (6.77…7.13) | 2.41 (2.34…2.49) | 83.3 |
+| tokzip | 32439 (32432…32468) | 6068 (6062…6077) | 77 | 580 (580…582) | 90 | 593 (593…594) | 6.10 (5.98…6.21) | 4.88 (4.65…4.90) | 88.9 |
+| claude-tx-saver | 38148 (38137…38148) | 65799 (65789…65804) | 63 (62…63) | 402 (401…403) | 110 (110…111) | 508 (507…509) | 3.80 (3.72…3.88) | 1.98 (1.83…2.01) | ≥88.9 |
+| ctx-delta-relay | 84146 (83088…84146) | 66608 (66586…66637) | 86 | 356 (356…357) | 136 (136…137) | 472 (470…472) | 9.24 (9.05…9.29) | 2.85 (2.80…2.97) | 55.6 |
+| llm-dedup-relay | 67573 | 6694 (6693…6695) | 264 (263…266) | 740 (738…743) | 264 (263…266) | 740 (738…743) | 46.28 (44.02…46.36) | 5.07 (5.05…5.14) | 88.9 |
 | magpie | incomplete | — | — | — | — | — | — | — | — |
 
 | Project | OK / 18 | After / 8 | Full retries | Repair frames | First OK after reset | Reset ms |
 |---|---:|---:|---:|---:|---:|---:|
-| narrows | 18 | 8 | 0 | — | restart | 300 (300…302) |
-| reply9842 | 16 | 6 | 1 | — | resume-b | 89 (87…90) |
-| portway | 18 | 8 | 2 | — | restart | 64 (62…66) |
-| tokzip | 18 | 8 | 0 | 5 | restart | 65 (62…67) |
-| claude-tx-saver | 18 | 8 | 1 | — | restart | 64 (62…67) |
-| ctx-delta-relay | 18 | 8 | 4 | — | restart | 64 (63…68) |
-| llm-dedup-relay | 18 | 8 | 1 | — | restart | 102 (101…106) |
+| narrows | 18 | 8 | 0 | — | restart | 403 (402…403) |
+| reply9842 | 16 | 6 | 1 | — | resume-b | 88 |
+| portway | 18 | 8 | 2 | — | restart | 63 (62…65) |
+| tokzip | 18 | 8 | 0 | 5 | restart | 63 (63…65) |
+| claude-tx-saver | 18 | 8 | 1 | — | restart | 63 (62…64) |
+| ctx-delta-relay | 18 | 8 | 4 | — | restart | 62 (62…63) |
+| llm-dedup-relay | 18 | 8 | 1 | — | restart | 102 (100…104) |
 | magpie | 0 | — | — | — | — | — |
 
 #### 150 ms RTT, 10 Mbit/s, 1% loss each way
 
-[Raw runs](results/2026-12-21-eda05dbb5ebd-branches-loss.jsonl)
+[Raw runs](results/2026-12-21-9c9f3ead1d2c-branches-loss.jsonl)
 
 | Project | Up B | Down B | First p50 | p99 | End p50 | p99 | Edge CPU | Far CPU | Reuse % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| narrows | 27952 (27771…28079) | 3259 (3100…3303) | 202 (201…205) | 926 (815…969) | 215 (214…218) | 969 (949…990) | 3.11 (3.09…3.16) | 5.45 (5.10…7.13) | 88.9 |
-| reply9842 † | 35678 (34677…35930) | 4091 (3853…4104) | 182 (181…184) | 1352 (1250…1402) | 191 (188…194) | 1363 (1262…1413) | 11.66 (10.84…11.80) | 5.87 (5.42…6.33) | 77.8 |
-| portway | 40730 (40299…40730) | 4010 (3933…4061) | 174 (173…178) | 1405 (1354…1456) | 191 (185…191) | 1417 (1366…1468) | 6.68 (6.39…7.04) | 2.41 (2.40…2.44) | 83.3 |
-| tokzip | 32702 (32668…33030) | 6138 (6129…6294) | 220 (219…224) | 1875 (1810…2080) | 233 (232…237) | 1887 (1822…2093) | 5.04 (5.01…5.06) | 4.69 (4.68…4.76) | 88.9 |
-| claude-tx-saver | 38885 (38632…38936) | 66509 (66402…66667) | 190 (183…196) | 1279 (1185…1419) | 343 (333…364) | 1588 (1494…1728) | 3.59 (3.28…3.65) | 2.01 (1.92…2.06) | ≥88.9 |
-| ctx-delta-relay | 84629 (84268…85681) | 68162 (68073…68183) | 324 (252…372) | 1047 (1046…1171) | 478 (414…524) | 1425 (1425…1570) | 8.33 (8.23…8.94) | 2.69 (2.61…2.90) | 55.6 |
-| llm-dedup-relay | 70163 (70024…70210) | 71070 (70972…71325) | 1052 (1029…1124) | 2824 (2610…2929) | 1052 (1030…1125) | 2825 (2610…2930) | 49.98 (45.00…52.37) | 4.94 (4.84…5.22) | 88.9 |
+| narrows | 28372 (28176…28728) | 3816 (3743…4000) | 205 (202…206) | 914 (806…924) | 218 (217…218) | 937 (831…940) | 3.73 (3.42…4.41) | 5.83 (5.46…6.74) | 88.9 |
+| reply9842 † | 35689 (34610…35748) | 3990 (3914…4045) | 181 (180…214) | 1270 (1217…1361) | 191 (190…225) | 1281 (1227…1372) | 15.30 (14.32…18.70) | 6.11 (5.61…8.47) | 77.8 |
+| portway | 40471 (40470…40899) | 4026 (3981…4051) | 178 (174…179) | 1671 (1356…1725) | 193 (187…194) | 1671 (1369…1928) | 7.54 (7.54…8.26) | 2.48 (2.41…2.78) | 83.3 |
+| tokzip | 32853 (32648…33031) | 6210 (6148…6348) | 232 (231…233) | 1982 (1857…2868) | 246 (246…333) | 1994 (1869…2881) | 6.55 (6.32…6.71) | 5.16 (4.68…5.26) | 88.9 |
+| claude-tx-saver | 38869 (38746…39115) | 66563 (66326…66606) | 197 (193…199) | 1290 (1186…1367) | 344 (338…388) | 1599 (1561…1676) | 4.02 (3.97…4.18) | 1.99 (1.93…2.21) | ≥88.9 |
+| ctx-delta-relay | 85080 (84340…85339) | 67735 (67435…68457) | 316 (315…328) | 1173 (1129…1195) | 493 (493…521) | 1512 (1476…1542) | 9.16 (9.10…9.27) | 2.75 (2.71…2.86) | 55.6 |
+| llm-dedup-relay | 68110 (67023…68335) | 7633 (7051…7751) | 673 (665…705) | 2226 (2202…2332) | 673 (665…705) | 2226 (2202…2332) | 47.76 (43.47…61.95) | 4.93 (4.78…6.19) | 88.9 |
 | magpie | incomplete | — | — | — | — | — | — | — | — |
 
 | Project | OK / 18 | After / 8 | Full retries | Repair frames | First OK after reset | Reset ms |
 |---|---:|---:|---:|---:|---:|---:|
-| narrows | 18 | 8 | 0 | — | restart | 747 (746…1866) |
-| reply9842 | 16 | 6 | 1 | — | resume-b | 137 (115…643) |
-| portway | 18 | 8 | 2 | — | restart | 116 (112…120) |
-| tokzip | 18 | 8 | 0 | 5 | restart | 113 (112…114) |
-| claude-tx-saver | 18 | 8 | 1 | — | restart | 114 (112…119) |
-| ctx-delta-relay | 18 | 8 | 4 | — | restart | 116 (112…162) |
-| llm-dedup-relay | 18 | 8 | 1 | — | restart | 102 (101…104) |
+| narrows | 18 | 8 | 0 | — | restart | 950 (940…956) |
+| reply9842 | 16 | 6 | 1 | — | resume-b | 139 (132…222) |
+| portway | 18 | 8 | 2 | — | restart | 115 (114…116) |
+| tokzip | 18 | 8 | 0 | 5 | restart | 114 (113…115) |
+| claude-tx-saver | 18 | 8 | 1 | — | restart | 113 (112…114) |
+| ctx-delta-relay | 18 | 8 | 4 | — | restart | 112 (111…113) |
+| llm-dedup-relay | 18 | 8 | 1 | — | restart | 100 (98…109) |
 | magpie | 0 | — | — | — | — | — |
 
 ### Delivery exceptions
@@ -322,19 +335,17 @@ about sustained concurrency.
 * Remote magpie reached the fixture, but the first Messages POST changed
   from 379,480 to 379,511 bytes in the linear workload and from 335,110 to
   335,141 in the branch workload. The fixture rejected both. The first
-  Responses POST was exact but the returned SSE differed. The original
-  synthetic model did not advertise image support (HTTP 400). In a
-  [separate check](results/2026-12-21-9f4116389c35-vision.jsonl) we
-  enabled vision and a 1024k context and repeated that arm three times per
-  link. The image POST then reached the fixture and also changed by 31
-  bytes. This gateway is unsuitable for this particular byte-preservation
+  Responses POST was exact but the returned SSE differed. We
+  enabled vision and a 1024k context to avoid the model's default
+  restriction on image inputs. The first image POST also changed by
+  31 bytes. This gateway is unsuitable for this particular byte-preservation
   comparison. A different serialization can still be meaningful to an API.
 * We excluded opencode-delta because it requires a Cloudflare Worker.
   No external model service or real credentials were used.
 
 The measured projects were pinned before comparison. [Build and rerun
 instructions](projects.md) include the settings, verification windows and
-the two discarded network checks. All tables use three valid network
+the discarded network checks. Each project table uses three valid network
 passes. No failed delivery in those passes is discarded.
 
 ### Capabilities at the tested revisions
@@ -347,16 +358,16 @@ not a demonstrated hard bound on whole-process RSS. Activity is the date of
 the tested change, a maintenance signal only. Follow the [revision links and
 options](projects.md#builds-and-options) to check a particular release.
 
-| Project | Across sessions | Rebuild check (D) | Empty far side | Response compression (D) | Memory controls (D) | Upload isolation (D) | License (D) | Revision date |
-|---|---|---|---|---|---|---|---|---|
-| Narrows | O yes | Length + BLAKE3 | O new volume | SSE packing + zstd | Role budgets, bounded queues | Tenant | MIT or Apache-2.0 | 2026-12-21 |
-| reply9842 | O yes | BLAKE3 with stock client | O partial | Streaming zstd | History and spool limits | Shared bases | MIT | 2026-12-16 |
-| Portway | O yes | DCZ frame checksum, SHA-256 of base | O full retry | Negotiated zstd or gzip | Receiver bytes, bodies per scope | Auth headers | MIT | 2026-12-18 |
-| TokZip | O yes | Chunk and recipe checks | O chunk repair | Streaming gzip | Chunk bytes, recipe count | Relay cache | MIT | 2026-12-17 |
-| Claude TX Saver | D acknowledged chunks | SHA-256 | O chunk-set retry | No relay codec | Chunk bytes, ID count | Shared per pair | MIT | 2026-11-12 |
-| ctx-delta-relay | D session index | BLAKE3 for full and delta | O full retry | Stream passthrough | Cache and in-flight limits | Tenant fingerprint | MIT | 2026-11-26 |
-| llm-dedup-relay | O same auth and path | SHA-256 for delta | O full retry | Caddy negotiation, identity client here | Disk file counts, body limit | Client auth + path, shared far cache | MIT | 2026-11-15 |
-| Remote magpie | D by route | SHA-256 for DCZ hop | D retry on marked miss | — | Dictionary limits per scope and globally | Caller key + source address | MIT | 2026-12-19 |
+| Project | Across sessions | Rebuild check (D) | Empty far side | Response compression (D) | Memory controls (D) | Upload isolation (D) | License (D) | Revision date | 20 MB (O) |
+|---|---|---|---|---|---|---|---|---| --- |
+| Narrows | O yes | Length + BLAKE3 | O new volume | SSE packing + zstd | Role budgets, bounded queues | Tenant | MIT or Apache-2.0 | 2026-12-21 | 2/2 |
+| reply9842 | O yes | BLAKE3 with stock client | O partial | Streaming zstd | History and spool limits | Shared bases | MIT | 2026-12-16 | 2/2 |
+| Portway | O yes | DCZ frame checksum, SHA-256 of base | O full retry | Negotiated zstd or gzip | Receiver bytes, bodies per scope | Auth headers | MIT | 2026-12-18 | 2/2 |
+| TokZip | O yes | Chunk and recipe checks | O chunk repair | Streaming gzip | Chunk bytes, recipe count | Relay cache | MIT | 2026-12-17 | 2/2 |
+| Claude TX Saver | D acknowledged chunks | SHA-256 | O chunk-set retry | No relay codec | Chunk bytes, ID count | Shared per pair | MIT | 2026-11-12 | 2/2 |
+| ctx-delta-relay | D session index | BLAKE3 for full and delta | O full retry | Stream passthrough | Cache and in-flight limits | Tenant fingerprint | MIT | 2026-11-26 | 2/2 after raising cap |
+| llm-dedup-relay | O same auth and path | SHA-256 for delta | O full retry | Caddy gzip | Disk file counts, body limit | Client auth + path, shared far cache | MIT | 2026-11-15 | 2/2 |
+| Remote magpie | D by route | SHA-256 for DCZ hop | D retry on marked miss | — | Dictionary limits per scope and globally | Caller key + source address | MIT | 2026-12-19 | — |
 
 Cross-session observations come from the first ten calls on the branch
 workload. Three sessions have a first turn. More than seven hits therefore
@@ -366,11 +377,140 @@ independently of these mechanisms.
 
 ### Host interference
 
-The Linux 7.3.5 host was a shared Ryzen 9 9950X. The driver, upstream,
-outer, inner (or far proxy), and relay (or edge proxy) used logical CPUs
-8/10/12/14/16 on linear runs and 20/22/24/26/28 on branch runs, one per
-physical core. Unassigned SMT siblings averaged 7.9% and 15.4% busy
-(linear, 50 and 150 ms), and 1.3% on both branch profiles, with spikes to
-100%. Samples in the JSON include startup and a last partial interval.
-Small timing differences can reflect interference. These are short
-synthetic replays, not capacity or production latency estimates.
+The Linux 7.3.5 host was a shared Ryzen 9 9950X. For the project runs
+the driver and upstream used CPUs 8 and 10. Narrows split outer and
+relay between CPUs 12 and 16. Other senders could use both. The far
+relay used CPU 14, including any worker or Caddy. Unassigned SMT
+siblings averaged 5.0% and 7.9% busy on the 50 and 150 ms linear
+runs, and 0.9% and 9.6% on the respective branch runs, with spikes to
+100%. Samples include startup and a final partial interval. Small
+timing differences can reflect interference.
+
+## Load and working set
+
+[Per-pass tables](load.md) include every offered rate, errors, queueing,
+wire bytes, CPU, peak RSS and state retained by the far side.
+[Run the benchmark](projects.md#load-ladder) with the same executables.
+These are end-to-end private HTTP relay stacks with a checking upstream.
+They include the full relay processes and the transport, without a model
+server, production billing, policy database or external gateway services.
+Remote magpie did not pass the byte-preservation check, so we leave it
+out of the throughput comparison.
+
+We ran **two passes per point**. Summary cells average the two pass
+values, except error counts, which sum both runs. The ladder offers
+60 RPM per session, for 60, 960 or 3,840 RPM total. A dagger means
+one or both runs fell below 95% of offered throughput or failed a
+delivery check. First and End are p50/p99 milliseconds from scheduled
+arrival, including time queued behind the previous turn. CPU is edge/far
+core-ms per offer. RSS is edge/far MiB for the relay services alone,
+excluding the client generator and mock origin. Direct has no relay.
+Errors count calls without an exact response. Wrong counts changed
+upstream requests or mismatched SSE, which can overlap with errors.
+
+The fast-link sweep doubles the offer at 16 sessions until mean p99
+completion at least doubles or a delivery fails. Highest offer is the
+last rate before either of those limits or the first throughput shortfall.
+We continue past a shortfall to find the latency threshold. The bracket is specific to short
+runs with cold starts and the given hardware. Even the 1 Gbit/s link
+can bottleneck before CPU, particularly with uncompressed uploads.
+
+On the 30 Mbit/s link with 64 sessions, **Narrows returned HTTP 503
+on 199 of 1,024 offers** (104 and 95). The successful calls alone
+account for its short latencies. TokZip sustained the offered rate
+with all deliveries correct, as did the simpler dictionary proxy.
+llm-dedup-relay had five client timeouts even though the fixture received
+all uploads. No altered bodies or SSE reached a successful client.
+On the fast link all ten paths sustained the 64-session offer.
+Narrows completed at 3,835 RPM with 28/51 ms p50/p99, using about
+35/44 MiB peak edge/far RSS in this short run. TokZip used less edge
+memory and more far memory. These numbers include cold sessions and
+a mock upstream with four short bursts. They do not measure model
+generation or long-running cache pressure.
+
+All ten paths carried both 20 MB requests after raising ctx-delta-relay's
+documented 16 MiB default to 20 MiB. Its two [default probes](results/2026-12-21-47c2f669a989-default-cap.jsonl)
+failed on upload. The large case uses the fast link.
+
+The 206 recorded load passes used a shared Ryzen 9 9950X. The first
+170 ran on CPUs 20/22/24/26/28, the remainder on 8/10/12/14/16.
+Their unassigned SMT siblings averaged 4.4% and 27.6% busy respectively
+and peaked at 100%. The final sweep steps in particular can suffer
+from interference. The 16-session p99 is the second slowest of only
+128 calls, and at high rates the scheduled window can be shorter than
+one second. Treat this as a short-burst comparison.
+
+### Throughput at fixed demand
+
+| Path | 30 Mbit/s ×1 | ×16 | ×64 | 1 Gbit/s ×1 | ×16 | ×64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| direct | 60 | 293† | 297† | 60 | 956 | 3801 |
+| zstd | 60 | 648† | 699† | 60 | 960 | 3833 |
+| dictionary | 60 | 959 | 3764 | 60 | 960 | 3835 |
+| narrows | 60 | 959 | 3074† | 60 | 960 | 3835 |
+| reply9842 | 60 | 959 | 2674† | 60 | 960 | 3830 |
+| portway | 60 | 922 | 2914† | 60 | 960 | 3830 |
+| tokzip | 60 | 959 | 3814 | 60 | 960 | 3834 |
+| claude-tx-saver | 60 | 955 | 2108† | 60 | 960 | 3823 |
+| ctx-delta-relay | 60 | 954 | 2136† | 60 | 960 | 3827 |
+| llm-dedup-relay | 60 | 940 | 885† | 60 | 958 | 3800 |
+
+### Fast-link saturation at 16 sessions
+
+| Path | Highest offer | Achieved RPM | End p99 ms | First failing offer | p99 ×2 or errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| direct | 3840 | 3687 | 125 | 7680 | 15360 |
+| zstd | 7680 | 7511 | 83 | 15360 | 30720 |
+| dictionary | 15360 | 14707 | 86 | 30720 | 61440 |
+| narrows | 3840 | 3821 | 82 | 7680 | 7680 |
+| reply9842 | 1920 | 1920 | 183 | 3840 | 3840 |
+| portway | 3840 | 3797 | 120 | 7680 | 7680 |
+| tokzip | 1920 | 1920 | 90 | 3840 | 3840 |
+| claude-tx-saver | 3840 | 3803 | 117 | 7680 | 7680 |
+| ctx-delta-relay | 3840 | 3792 | 114 | 7680 | 15360 |
+| llm-dedup-relay | 960 | 958 | 193 | 1920 | 1920 |
+
+### Latency at 64 sessions
+
+| Path | 30 Mbit/s first | End | 1 Gbit/s first | End |
+| --- | ---: | ---: | ---: | ---: |
+| direct | 41572/94806 | 44840/95077 | 79/93 | 102/123 |
+| zstd | 14176/35890 | 14189/35903 | 21/69 | 32/82 |
+| dictionary | 508/4890 | 522/4903 | 13/69 | 26/83 |
+| narrows | 70/1513 | 84/1527 | 15/37 | 28/51 |
+| reply9842 | 1560/8193 | 1569/8205 | 28/1626 | 40/1626 |
+| portway | 1905/4956 | 1921/4969 | 24/65 | 38/77 |
+| tokzip | 1364/5855 | 1378/5869 | 18/49 | 30/66 |
+| claude-tx-saver | 4263/7755 | 4897/8454 | 16/73 | 36/108 |
+| ctx-delta-relay | 4165/7264 | 4955/8023 | 21/50 | 42/111 |
+| llm-dedup-relay | 13845/27691 | 13856/27691 | 105/121 | 105/121 |
+
+### CPU, memory and delivery at 64 sessions
+
+| Path | 30 Mbit/s CPU | Peak RSS | Errors / wrong | 1 Gbit/s CPU | Peak RSS | Errors / wrong |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| direct | 1.59/17.48 | 0.0/0.0 | 0/0 | 0.77/3.65 | 0.0/0.0 | 0/0 |
+| zstd | 3.28/9.19 | 116.9/154.1 | 0/0 | 2.88/3.54 | 37.6/115.2 | 0/0 |
+| dictionary | 2.09/2.79 | 127.0/199.8 | 0/0 | 2.01/2.07 | 94.8/143.2 | 0/0 |
+| narrows | 2.35/3.35 | 59.1/82.0 | 199/0 | 2.24/3.27 | 35.2/43.6 | 0/0 |
+| reply9842 | 16.08/6.41 | 723.6/172.2 | 0/0 | 17.65/6.31 | 1934.6/296.0 | 0/0 |
+| portway | 8.58/2.77 | 407.0/199.8 | 0/0 | 14.87/3.29 | 97.1/187.1 | 0/0 |
+| tokzip | 5.30/4.48 | 169.4/127.6 | 0/0 | 5.66/4.09 | 28.3/124.3 | 0/0 |
+| claude-tx-saver | 3.80/2.24 | 192.9/69.2 | 0/0 | 3.31/1.81 | 48.0/65.4 | 0/0 |
+| ctx-delta-relay | 9.54/3.09 | 262.4/163.7 | 0/0 | 8.26/2.74 | 194.3/152.0 | 0/0 |
+| llm-dedup-relay | 81.10/8.12 | 2598.7/202.3 | 5/0 | 4.86/5.70 | 41.2/93.4 | 0/0 |
+
+### One cold 20 MB request on the fast link
+
+| Path | Exact / 2 | First ms | End ms | Peak edge MiB | Peak far MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| direct | 2 | 263 | 287 | 0.0 | 0.0 |
+| zstd | 2 | 260 | 272 | 56.5 | 50.9 |
+| dictionary | 2 | 259 | 271 | 56.7 | 50.8 |
+| narrows | 2 | 167 | 179 | 45.9 | 23.5 |
+| reply9842 | 2 | 375 | 388 | 94.2 | 44.5 |
+| portway | 2 | 858 | 870 | 86.9 | 75.1 |
+| tokzip | 2 | 451 | 462 | 52.9 | 34.5 |
+| claude-tx-saver | 2 | 508 | 526 | 97.9 | 54.5 |
+| ctx-delta-relay | 2 | 263 | 287 | 31.8 | 23.9 |
+| llm-dedup-relay | 2 | 328 | 328 | 45.1 | 92.4 |

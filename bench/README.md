@@ -10,6 +10,8 @@ Allow five physical cores (eight for scale). On shared hosts run the entire comm
 * **link** runs inner and its upstream in a separate [netlab](netlab.py) host, across a 50 ms RTT, 30 Mbps link shaped by kernel netem on a router namespace, with BBR and the production TCP settings on both ends. Rows list netlab's link checks per pass; a failed check is a `profile_mismatch` and the run exits 1. Without unprivileged user namespaces it says which sysctl to change and falls back to an asyncio byte pacer (`shaping=pacer`), which shows behaviour but cannot judge link targets. Other scenarios use loopback with a 1 Gbps outer cap.
 * **protocols** compares Chat, Messages and Responses with identical generated text, each against plain zstd on its own SSE. Responses uses the larger Codex requests, so compare only response bytes across protocols.
 
+See [load and working set](comparison.md#load-and-working-set) for throughput, latency, service memory and delivery under load.
+
 See the [project comparison](comparison.md#comparing-complete-relays) for real relay programs on two workloads and the [four-way WAN comparison](comparison.md) for direct HTTP, plain zstd, a previous-body dictionary and Narrows over two netlab profiles.
 
 ### Baseline counters
