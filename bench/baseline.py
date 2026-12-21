@@ -6,6 +6,7 @@ The driver serializes turns within each session, including dictionary updates.
 """
 
 import asyncio
+import os
 import sys
 from compression import zstd
 
@@ -121,8 +122,12 @@ async def proxy(side, arm, remote, port):
             writer.close()
 
     if side == "edge":
-        for _ in SHAPES:
+
+        async def connect():
             pool.put_nowait(await asyncio.open_connection(remote, port))
+
+        width = int(os.environ.get("BENCH_POOL", len(SHAPES)))
+        await asyncio.gather(*(connect() for _ in range(width)))
         server = await asyncio.start_server(edge, HOST, 0)
     else:
         server = await asyncio.start_server(far, remote, 0)

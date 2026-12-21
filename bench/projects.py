@@ -240,18 +240,7 @@ PINS = {
 }
 
 
-def run(name, profile):
-    git = command("git", "rev-parse", "HEAD")
-    path = HERE / "results" / f"{now()[:10]}-{git[:12]}-{name}-{profile}.jsonl"
-    print(path, file=sys.stderr)
-    os.environ["NARROWS_BINS"] = str(
-        Path(
-            json.loads(command("cargo", "metadata", "--format-version", "1", "--no-deps"))[
-                "target_directory"
-            ]
-        )
-        / "release"
-    )
+def builds():
     fingerprints = {}
     for arm in PROJECTS:
         if arm == "narrows":
@@ -277,6 +266,22 @@ def run(name, profile):
         fingerprints[arm] = {
             file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in files
         }
+    return fingerprints
+
+
+def run(name, profile):
+    git = command("git", "rev-parse", "HEAD")
+    path = HERE / "results" / f"{now()[:10]}-{git[:12]}-{name}-{profile}.jsonl"
+    print(path, file=sys.stderr)
+    os.environ["NARROWS_BINS"] = str(
+        Path(
+            json.loads(command("cargo", "metadata", "--format-version", "1", "--no-deps"))[
+                "target_directory"
+            ]
+        )
+        / "release"
+    )
+    fingerprints = builds()
     fd = os.environ.get("NARROWS_LOAD_FD")
     failed = False
     for r in range(1, 4):
