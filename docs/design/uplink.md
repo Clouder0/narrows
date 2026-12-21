@@ -336,7 +336,7 @@ next generation starts empty. An NR1 binary refuses an NR2 store
 
 **Why.** The worker spent about half of a cold upload's CPU on
 re-compressing the literals the relay had just compressed (1.9 ms/MB of
-3.6, T-478). Measured with `bench/profile/profile.py`, three ABABAB pairs
+3.6 ms/MB on the previous format). Measured with `bench/profile/profile.py`, three ABABAB pairs
 on one load slot against 6b7b182b, worker ms/MB:
 
 | Shape | Before | After |
