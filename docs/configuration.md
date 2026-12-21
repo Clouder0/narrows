@@ -151,7 +151,7 @@ and one worker process; the worker owns the store.
 | Key | Type | Default | Reload | Meaning |
 | --- | --- | --- | --- | --- |
 | `outer` | IP:port | required | restart | The outer's `wan_listen`. An IP address, not a host name. With `tunnel = true` it must be a private address, as for `wan_listen`. |
-| `memory_bytes` | integer | the unit's memory limit less 128 MiB | restart | Memory budget for the parent and the active worker; at least 38797312 (37 MiB). Set it only to override what the inner derives from its unit's limit ([Run under systemd](operations.md#run-under-systemd)). See [Memory budgets](#memory-budgets). |
+| `memory_bytes` | integer | half of the unit's memory limit less 128 MiB | restart | Memory budget for the parent and the active worker; a draining worker keeps its own beside it during a handover, hence the half. At least 38797312 (37 MiB). Set it only to override what the inner derives from its unit's limit ([Run under systemd](operations.md#run-under-systemd)). See [Memory budgets](#memory-budgets). |
 | `tunnel` | boolean | false | restart | As on the outer. Set either `tunnel = true` or `[wan_tls]` with `server_name`. |
 | `server_name` | DNS name or IP | none | restart | Name checked against the outer's WAN certificate. Required with `[wan_tls]`, not allowed with `tunnel = true`. |
 | `[wan_tls]` | table | none | live | The inner's client certificate, and the CA that signed the outer's WAN certificate. Adding or removing the table needs a restart. |
@@ -295,8 +295,9 @@ rest is split into 33 shares. Only some pools are reported by name.
 On the inner, memory beyond about 33 GiB stays unused.
 
 During an inner handover the old worker keeps its memory until its last
-response ends, on top of the new worker's. `memory_bytes` does not cover
-this overlap: leave room on the host for a second worker.
+response ends, on top of the new worker's. A derived `memory_bytes` is half
+of the limit less 128 MiB for that reason; one set in the TOML is per worker,
+so leave room for twice it.
 
 ## Disk
 

@@ -1,4 +1,4 @@
-"""Quick production-shaped check, part of `just check`: python3 -B bench/check.py [--derive] [BIN_DIR]
+"""Quick production-shaped check, part of `just check`: python3 -B bench/check.py [--derive=SIZE] [BIN_DIR]
 
 Two tenants share one relay over a netlab WAN link (10 ms RTT, 0.1% loss,
 200 Mbit/s; the outer paced at 25 MB/s). Tenant a first sends twelve
@@ -14,11 +14,12 @@ without the equal-share admission rule (b's 60 MB is refused). Takes about
 15 s with a debug build (BIN_DIR, default Cargo's target/debug) and writes
 about 200 MB under NARROWS_TEST_DIR (default /var/tmp).
 
-With --derive the outer and inner set no memory_bytes and derive it from
-the cgroup limit they run under; run it inside one, e.g.
-systemd-run --user --scope -p MemoryHigh=384M python3 -B bench/check.py --derive.
-Each sizes itself as if the limit were its own. The relay keeps its budget:
-it holds each body whole, so the 100 MB request alone needs 400 MiB of it.
+With --derive=384M the outer and inner set no memory_bytes; each starts in
+a user scope of its own with MemoryHigh=384M (systemd-run --user) and
+derives its budget from it, as under a unit. The driver, upstream and relay
+stay outside: in one shared scope, memory.high throttling of the driver's
+bodies stalled everything (T-480 review B1). The relay keeps its budget: it
+holds each body whole, so the 100 MB request alone needs 400 MiB of it.
 """
 
 import asyncio
@@ -192,10 +193,10 @@ def main():
     # SIGTERM unwinds like an error: the stack, the lab and the scratch go.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     args = sys.argv[1:]
-    derive = "--derive" in args
-    args = [a for a in args if a != "--derive"]
+    derive = [a.split("=", 1)[1] for a in args if a.startswith("--derive=")]
+    args = [a for a in args if not a.startswith("--derive=")]
     if derive:
-        SETTINGS.update(outer_memory_bytes=None, inner_memory_bytes=None)
+        SETTINGS.update(outer_memory_bytes=None, inner_memory_bytes=None, memory_high=derive[0])
     if args:
         bins = Path(args[0]).resolve()
     else:

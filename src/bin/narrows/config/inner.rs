@@ -38,7 +38,8 @@ pub fn parse_with(text: &str, limit: Option<usize>) -> Result<super::Loaded<Inne
             "invalid inner TOML, see examples/inner.toml".to_owned()
         }
     })?;
-    let memory = crate::capacity::Memory::new(file.memory_bytes, limit)?;
+    // A reload starts a second worker beside the draining one.
+    let memory = crate::capacity::Memory::new(file.memory_bytes, limit, 2)?;
     file.worker.memory_bytes = memory.bytes;
     let tls = match (wan(file.tunnel, file.wan_tls)?, file.server_name) {
         (Some(tls), Some(name)) => Some((tls, name)),

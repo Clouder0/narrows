@@ -55,24 +55,40 @@ fn the_limit_is_the_lowest_high_or_max_up_to_the_root() {
 
 #[test]
 fn memory_bytes_is_the_override_else_the_limit_less_the_overhead() {
-    let derived = Memory::new(None, Some(384 * MIB)).unwrap();
+    let derived = Memory::new(None, Some(384 * MIB), 1).unwrap();
     assert_eq!(derived.bytes, 256 * MIB);
     assert_eq!(
         derived.to_string(),
-        "memory_bytes=268435456 from=cgroup limit_bytes=402653184 overhead_bytes=134217728"
+        "memory_bytes=268435456 from=cgroup limit_bytes=402653184 overhead_bytes=134217728 \
+         generations=1"
     );
     assert!(
         derived
             .refused("too small")
             .contains("limit 384 MiB less 128 MiB")
     );
-    let set = Memory::new(Some(MIB), Some(384 * MIB)).unwrap();
+    let set = Memory::new(Some(MIB), Some(384 * MIB), 1).unwrap();
     assert_eq!((set.bytes, set.limit), (MIB, None));
     assert_eq!(set.refused("too small"), "too small");
-    assert_eq!(Memory::new(None, Some(MIB)).unwrap().bytes, 0);
-    let none = Memory::new(None, None).unwrap_err();
+    assert_eq!(Memory::new(None, Some(MIB), 1).unwrap().bytes, 0);
+    let none = Memory::new(None, None, 1).unwrap_err();
     assert!(
         none.contains("MemoryHigh") && none.contains("memory_bytes"),
         "{none}"
     );
+}
+
+// The coordinator's T-480 ruling: everything that can coexist fits the
+// limit. The inner's draining worker keeps its budget beside the new
+// one's, so each generation gets half of what the overhead leaves.
+#[test]
+fn generations_that_coexist_share_the_limit() {
+    for limit in [202 * MIB, 480 * MIB, 2048 * MIB, 8192 * MIB] {
+        let inner = Memory::new(None, Some(limit), 2).unwrap();
+        assert!(inner.total() + OVERHEAD <= limit, "{limit}");
+        assert!(2 * Memory::new(None, Some(limit), 1).unwrap().bytes + OVERHEAD > limit);
+    }
+    let beijing = Memory::new(None, Some(1638 * MIB), 2).unwrap();
+    assert_eq!(beijing.bytes, 755 * MIB);
+    assert!(beijing.refused("x").contains("2 times the difference"));
 }

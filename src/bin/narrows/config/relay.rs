@@ -91,7 +91,7 @@ impl Config {
     /// carry a body of `max_body_bytes`.
     pub fn parse_with(text: &str, limit: Option<usize>) -> Result<Self, crate::Error> {
         let mut config = Self::parse_fields(text)?;
-        let memory = crate::capacity::Memory::new(config.configured_memory, limit)?;
+        let memory = crate::capacity::Memory::new(config.configured_memory, limit, 1)?;
         let min = min_memory(config.max_body_bytes);
         if memory.bytes < min {
             return Err(memory

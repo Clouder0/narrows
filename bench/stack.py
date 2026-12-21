@@ -123,7 +123,9 @@ class Stack:
     def __init__(self, root, cores, bins, count, shaping, capture, lab, settings=None):
         """settings overrides relay `memory_bytes`/`max_body_bytes`, the outer's and
         inner's `outer_memory_bytes`/`inner_memory_bytes` and outer [limits]. A
-        memory of None leaves the role to derive it from its cgroup limit."""
+        memory of None leaves the role to derive it from its cgroup limit;
+        `memory_high` (e.g. "384M") starts the outer and inner each in a user
+        scope of their own with that MemoryHigh, as systemd units would."""
         self.root, self.cores, self.bins = root, cores, bins
         self.settings = settings
         self.count, self.shaping, self.capture = count, shaping, capture
@@ -137,6 +139,14 @@ class Stack:
     async def launch(self, role, *cmd, cores=None, inner=False):
         if inner and self.lab:
             cmd = self.lab.command("inner", cmd)
+        high = (self.settings or {}).get("memory_high")
+        if high and role in ("outer", "inner"):
+            # Only the role in the scope: a driver or upstream sharing it
+            # would be throttled with it (T-480 review B1).
+            unit = os.environ.get("NARROWS_SCOPE_PREFIX")
+            name = ["--unit", f"{unit}-{role}-{os.getpid()}"] if unit else []
+            scope = ["systemd-run", "--user", "--scope", "--quiet", *name]
+            cmd = (*scope, "-p", f"MemoryHigh={high}", "--", *cmd)
         with (self.root / role).open("wb") as log:
             fd = os.environ.get("NARROWS_LOAD_FD")
             # Killed with the driver, even when it dies without cleaning up.
@@ -188,7 +198,13 @@ class Stack:
             outer_memory_bytes=1 << 30,
             inner_memory_bytes=532 << 20,
         ) | (self.settings or {})
-        own = ("memory_bytes", "max_body_bytes", "outer_memory_bytes", "inner_memory_bytes")
+        own = (
+            "memory_bytes",
+            "max_body_bytes",
+            "outer_memory_bytes",
+            "inner_memory_bytes",
+            "memory_high",
+        )
         limits = "".join(f"{k} = {v}\n" for k, v in settings.items() if k not in own)
 
         def memory(key):

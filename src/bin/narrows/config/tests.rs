@@ -96,8 +96,9 @@ fn examples_and_limits() {
         }
         assert_eq!(inner::parse(&text).is_ok(), ok, "{tunnel} {wan_tls}");
     }
-    assert_eq!(inner::parse(INNER).unwrap().memory.bytes, 1920 * MIB);
-    let error = super::inner::parse_with(INNER, Some(164 * MIB))
+    // Half for each of the two worker generations of a handover.
+    assert_eq!(inner::parse(INNER).unwrap().memory.bytes, 960 * MIB);
+    let error = super::inner::parse_with(INNER, Some(201 * MIB))
         .err()
         .unwrap()
         .to_string();
@@ -106,7 +107,7 @@ fn examples_and_limits() {
             && error.contains("raise the limit"),
         "{error}"
     );
-    super::inner::parse_with(INNER, Some(165 * MIB)).unwrap();
+    super::inner::parse_with(INNER, Some(202 * MIB)).unwrap();
     assert!(super::inner::parse_with(INNER, None).is_err());
     for (key, invalid) in [
         ("outer = ", "memory_bytes = 38797311\nouter = "),

@@ -40,7 +40,7 @@ pub fn parse_with(text: &str, limit: Option<usize>) -> Result<super::Loaded<Conf
     let file: File =
         toml::from_str(text).map_err(|_| "invalid outer TOML, see examples/outer.toml")?;
     let tls = wan(file.tunnel, file.wan_tls)?;
-    let memory = crate::capacity::Memory::new(file.memory_bytes, limit)?;
+    let memory = crate::capacity::Memory::new(file.memory_bytes, limit, 1)?;
     let mut limits = file.limits;
     limits.memory_bytes = memory.bytes;
     let service = OuterConfig::new(file.tls.load()?, tls, limits, file.compression)

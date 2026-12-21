@@ -131,6 +131,7 @@ WorkingDirectory=/etc/narrows
 ExecStart=/usr/local/bin/narrows inner /etc/narrows/inner.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
+MemoryHigh=2G
 LimitNOFILE=65536
 
 [Install]
@@ -145,14 +146,18 @@ Each process logs to stderr, which journald collects.
 `Restart=on-failure` matters for the inner: if its worker dies, the parent
 exits with an error and systemd starts it again.
 
-Set `MemoryHigh` on each unit; that is the one number per role. Leave
-`LimitNOFILE` at systemd's default unless you need more than the pool
-below gives (the outer raises its soft open file limit to the hard one).
-Each role sizes itself from these limits when it starts:
+Set `MemoryHigh` on each unit; that is the one number per role. Set
+`LimitNOFILE` for the sockets the role needs (as above); the outer raises
+its soft open file limit to the hard one, and its handshake pool follows
+from that and its memory. Each role sizes itself from these limits when it
+starts:
 
 - The memory limit L is the lowest `memory.high` or `memory.max` of the
   unit's cgroup and every slice above it (systemd's `MemoryHigh` and
-  `MemoryMax`). `memory_bytes` = L − 128 MiB. The 128 MiB is what the
+  `MemoryMax`). `memory_bytes` = L − 128 MiB on the outer and relay, and
+  (L − 128 MiB) / 2 on the inner, whose old worker keeps its budget beside
+  the new one's during a handover: everything that can run at once fits L.
+  The 128 MiB is what the
   process holds outside its pools: the process itself (about 20 MiB RSS
   idle), allocator retained memory, thread stacks, TLS state of
   authenticated connections, the kernel's socket memory (cgroup v2
@@ -169,7 +174,8 @@ Each role sizes itself from these limits when it starts:
   outer and inner run on one thread each.
 - Below a role's minimum it refuses to start and prints the minimum
   `memory_bytes`: the outer about 71 MiB (two WAN decoders and one relay
-  connection at the largest `window_log`), the inner 37 MiB, the relay the
+  connection at the largest `window_log`), the inner 37 MiB per worker
+  (a limit of 202 MiB), the relay the
   smallest budget that holds a body of `max_body_bytes` whole in its
   `bodies` quarter and can scan it (at least 64 MiB; 256 MiB for the
   example's 64 MiB bodies). Add 128 MiB for the limit. Above it the pools
@@ -183,14 +189,16 @@ Each role sizes itself from these limits when it starts:
 binding or dialing; run it in the unit's cgroup (for example
 `systemd-run --scope -p MemoryHigh=384M narrows outer capacity outer.toml`).
 Each role also logs `capacity role=... memory_bytes=... from=cgroup
-limit_bytes=...` at start, and `/status` shows every pool.
+limit_bytes=... generations=...` at start, and `/status` shows every pool.
+On the inner, `capacity` also prints `handover_total_bytes`, both workers'
+budgets together. Each rebuild of a large upload takes about 9.25 MiB of
+the rebuild pool, so 384 MiB carries about 8 at once.
 
-| `MemoryHigh` | `memory_bytes` | Outer handshake places | Outer transfer T | Inner rebuild pool | Relay `bodies` |
-| --- | --- | --- | --- | --- | --- |
-| 320 MiB | 192 MiB | 768 | 144 MiB | 114 MiB | 48 MiB |
-| 384 MiB | 256 MiB | 1024 | 192 MiB | 153 MiB | 64 MiB |
-| 2 GiB | 1920 MiB | 4096 | 1664 MiB | 1161 MiB | 480 MiB |
-| 8 GiB | 8064 MiB | 4096 | 7808 MiB | 4885 MiB | 2016 MiB |
+| `MemoryHigh` | Outer and relay `memory_bytes` | Outer handshake places | Outer transfer T | Relay `bodies` | Inner `memory_bytes` per worker | Inner rebuild pool |
+| --- | --- | --- | --- | --- | --- | --- |
+| 384 MiB | 256 MiB | 1024 | 192 MiB | 64 MiB | 128 MiB | 75 MiB |
+| 2 GiB | 1920 MiB | 4096 | 1664 MiB | 480 MiB | 960 MiB | 579 MiB |
+| 8 GiB | 8064 MiB | 4096 | 7808 MiB | 2016 MiB | 4032 MiB | 2441 MiB |
 
 The handshake places assume a soft open file limit of at least twice the
 places shown. The table's numbers come from `capacity` at those limits.
@@ -570,5 +578,6 @@ Expected: `memory_bytes` counts request data only, and on the outer the
 handshake pool. The 128 MiB between it and the unit's limit holds the
 allocator's retained memory, thread stacks, TLS state and, for the inner,
 the store index and page cache ([Run under systemd](#run-under-systemd)).
-It does not hold a second inner worker during a handover. Use the
+The inner's `memory_bytes` is half of what is left, so a second worker
+during a handover fits too. Use the
 `_used_bytes` gauges to see which pool is busy.

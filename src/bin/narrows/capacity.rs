@@ -23,6 +23,9 @@ pub struct Memory {
     pub bytes: usize,
     /// The cgroup limit it was derived from; None when the TOML set it.
     pub limit: Option<usize>,
+    /// Generations that can hold their budget at once: 2 on the inner,
+    /// whose old worker drains beside the new one after a reload.
+    pub generations: usize,
 }
 
 impl fmt::Display for Memory {
@@ -30,22 +33,37 @@ impl fmt::Display for Memory {
         match self.limit {
             Some(limit) => write!(
                 f,
-                "memory_bytes={} from=cgroup limit_bytes={limit} overhead_bytes={OVERHEAD}",
-                self.bytes
+                "memory_bytes={} from=cgroup limit_bytes={limit} overhead_bytes={OVERHEAD} \
+                 generations={}",
+                self.bytes, self.generations
             ),
-            None => write!(f, "memory_bytes={} from=toml", self.bytes),
+            None => write!(
+                f,
+                "memory_bytes={} from=toml generations={}",
+                self.bytes, self.generations
+            ),
         }
     }
 }
 
 impl Memory {
-    /// The TOML's value, else the limit less [`OVERHEAD`].
-    pub fn new(configured: Option<usize>, limit: Option<usize>) -> Result<Self, String> {
+    /// The TOML's value, else the limit less [`OVERHEAD`], shared by
+    /// `generations` that can coexist, so all of them fit the limit.
+    pub fn new(
+        configured: Option<usize>,
+        limit: Option<usize>,
+        generations: usize,
+    ) -> Result<Self, String> {
         match (configured, limit) {
-            (Some(bytes), _) => Ok(Self { bytes, limit: None }),
+            (Some(bytes), _) => Ok(Self {
+                bytes,
+                limit: None,
+                generations,
+            }),
             (None, Some(limit)) => Ok(Self {
-                bytes: limit.saturating_sub(OVERHEAD),
+                bytes: limit.saturating_sub(OVERHEAD) / generations,
                 limit: Some(limit),
+                generations,
             }),
             (None, None) => Err("no memory limit is readable: set MemoryHigh on the \
                                  unit (cgroup v2), or memory_bytes in the TOML"
@@ -53,18 +71,31 @@ impl Memory {
         }
     }
 
+    /// What every coexisting generation may hold together.
+    pub fn total(&self) -> usize {
+        self.bytes * self.generations
+    }
+
     /// Explain a refusal of this budget: when derived, the limit the
     /// unit needs follows from the role's minimum plus [`OVERHEAD`].
     pub fn refused(&self, error: impl fmt::Display) -> String {
-        match self.limit {
-            Some(limit) => format!(
+        match (self.limit, self.generations) {
+            (Some(limit), 1) => format!(
                 "{error}; memory_bytes {} is the unit's memory limit {} MiB less \
                  {} MiB: raise the limit by the difference",
                 self.bytes,
                 limit / MIB,
                 OVERHEAD / MIB
             ),
-            None => error.to_string(),
+            (Some(limit), n) => format!(
+                "{error}; memory_bytes {} is the unit's memory limit {} MiB less \
+                 {} MiB, shared by {n} worker generations during a handover: raise \
+                 the limit by {n} times the difference",
+                self.bytes,
+                limit / MIB,
+                OVERHEAD / MIB
+            ),
+            (None, _) => error.to_string(),
         }
     }
 }
@@ -142,6 +173,8 @@ pub fn print(role: &str, path: &str) -> Result<(), crate::Error> {
         "from": if memory.limit.is_some() { "cgroup" } else { "toml" },
         "limit_bytes": memory.limit,
         "overhead_bytes": memory.limit.map(|_| OVERHEAD),
+        "generations": memory.generations,
+        "handover_total_bytes": memory.total(),
         "open_files": files,
         "cores": cores,
         "budgets": budgets,
