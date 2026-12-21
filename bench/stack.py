@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 ADDR = HOST + ":0"
 
 
-def credentials(root, wan_host):
+def credentials(root, wan_host, extra_san=""):
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=root, check=True, capture_output=True)
 
@@ -53,7 +53,7 @@ def credentials(root, wan_host):
     )
     openssl("req", "-new", "-key", "node.key", "-subj", "/CN=bench", "-out", "node.csr")
     (root / "ext").write_text(
-        f"basicConstraints=critical,CA:FALSE\nauthorityKeyIdentifier=keyid:always\nsubjectAltName=IP:127.0.0.1,IP:{wan_host}\nextendedKeyUsage=serverAuth,clientAuth\n"
+        f"basicConstraints=critical,CA:FALSE\nauthorityKeyIdentifier=keyid:always\nsubjectAltName=IP:127.0.0.1,IP:{wan_host}{extra_san}\nextendedKeyUsage=serverAuth,clientAuth\n"
     )
     openssl(
         "x509",
@@ -174,7 +174,7 @@ class Stack:
 
         return port
 
-    async def start(self, manifest):
+    async def start(self, manifest, *, wan_tls=False):
         self.store.mkdir(mode=0o700)
         credentials(self.root, self.wan_host)
         serve = (sys.executable, "-B", HERE / "upstream.py", manifest)
@@ -211,14 +211,14 @@ class Stack:
             value = settings[key]
             return "" if value is None else f"memory_bytes = {value}\n"
 
+        tunnel = "" if wan_tls else "tunnel = true\n"
+        certs = 'ca = "ca.pem"\ncert = "node.pem"\nkey = "node.key"\n'
+        wan_certs = "[wan_tls]\n" + certs if wan_tls else ""
+        name = f'server_name = "{self.wan_host}"\n' if wan_tls else ""
         (self.root / "outer.toml").write_text(f'''listen = "{ADDR}"
 wan_listen = "{self.wan_host}:0"
-{memory("outer_memory_bytes")}tunnel = true
-[tls]
-ca = "ca.pem"
-cert = "node.pem"
-key = "node.key"
-[limits]
+{memory("outer_memory_bytes")}{tunnel}[tls]
+{certs}{wan_certs}[limits]
 {limits}''')
         outer = await self.launch("outer", binary, "outer", "outer.toml")
         relay_port, wan = await outer(), await outer()
@@ -233,11 +233,10 @@ key = "node.key"
             )
         self.relay_port, self.target = relay_port, target
         (self.root / "inner.toml").write_text(f'''outer = "{self.wan_host}:{wan}"
-{memory("inner_memory_bytes")}tunnel = true
-[worker]
+{memory("inner_memory_bytes")}{tunnel}{name}[worker]
 store = "store"
 allowlist = ["{HOST}:{target}"]
-''')
+{wan_certs}''')
         await self.launch("inner", binary, "inner", "inner.toml", inner=True)
         while (self.root / "outer").read_text().count(" online") < 2 or "ready in" not in (
             self.root / "inner"
