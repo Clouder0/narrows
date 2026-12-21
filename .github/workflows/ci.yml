@@ -38,6 +38,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
+      - run: python3 -B bench/test_netlab.py Counters Loss
+      # Use fuzz/rust-toolchain.toml for the sanitizer build in just check.
+      - run: rustup toolchain install --no-self-update
+        working-directory: fuzz
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
       # bench/check.py builds a netlab in a user and network namespace; Ubuntu 24.04
       # restricts unprivileged user namespaces through AppArmor by default,
       # and its WAN ends use BBR, which the runner kernel ships as a module.
