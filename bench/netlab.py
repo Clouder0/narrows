@@ -25,6 +25,8 @@ decide), netem handled packets one by one (no offload aggregation), random
 loss falls inside a binomial interval (at most 1e-4 false rejection risk
 across all directions per verify()), no queue overflow and the data rate
 stays under the set bandwidth. warm() checks the RTT, calibrate() the rate.
+When tc omits netem's extended counters, each direction lists the checks
+it could not make under `skipped`. Packet accounting still uses qdisc totals.
 
 Faults act on one connection: blackhole() steers a 4-tuple into a
 `loss 100%` band of the router's prio qdisc (u32 match), reset() kills
@@ -649,7 +651,7 @@ def _check(old, new, way, seconds, checks):
     shaped = {}
     for q in _netem(new["sender"]):
         problems.append("netem on the sending host's interface")
-        shaped = dict(sender_netem={k: q[k] for k in ("packets", "delayed", "dropped")})
+        shaped = dict(sender_netem={k: q[k] for k in ("packets", "delayed", "dropped") if k in q})
     ingress = _delta(new["ingress"], old["ingress"], "packets")
     bands = {}
     for handle in ("10:", "20:"):
@@ -658,11 +660,14 @@ def _check(old, new, way, seconds, checks):
         if q2 is None or q1 is None:
             problems.append(f"router netem {handle} missing")
             return dict(ingress_packets=ingress), problems
-        bands[handle] = (
-            q2,
-            {k: q2[k] - q1[k] for k in ("packets", "bytes", "delayed", "dropped", "drops")}
-            | {"qlen": q2["qlen"] - q1["qlen"]},
-        )
+        delta = {k: _delta(q2, q1, k) for k in ("packets", "bytes", "drops", "qlen")}
+        for key in ("delayed", "dropped"):
+            if key in q1 and key in q2:
+                delta[key] = _delta(q2, q1, key)
+        # Without netem skb counts, count packets sent plus the change in
+        # queue depth. Generic drops include both random loss and overflow.
+        delta["handled"] = delta.get("delayed", delta["packets"] + delta["qlen"]) + delta["drops"]
+        bands[handle] = q2, delta
     q, d = bands["10:"]
     _, f = bands["20:"]
     # Packets lost on a veth were lost outside netem: the profile did not
@@ -678,19 +683,20 @@ def _check(old, new, way, seconds, checks):
         if not _near(x["packets"], y["packets"]):
             problems.append(f"{x['packets']} packets {a}, {y['packets']} {b}")
     problems += _options(q["options"], way)
-    overflow = d["drops"] - d["dropped"]
-    handled = sum(b["delayed"] + b["drops"] for _, b in bands.values())
+    delayed, dropped = d.get("delayed"), d.get("dropped")
+    overflow = d["drops"] - dropped if dropped is not None else None
+    handled = d["handled"] + f["handled"]
     rows = dict(
         seconds=round(seconds, 3),
         ingress_packets=ingress,
         sent_packets=d["packets"],
-        delayed=d["delayed"],
-        dropped=d["dropped"],
+        delayed=delayed,
+        dropped=dropped,
         overflow=overflow,
         backlog_packets=q["qlen"],
         sent_bytes=d["bytes"],
         egress_bytes=_delta(new["egress"], old["egress"], "bytes"),
-        blackholed=f["delayed"] + f["drops"],
+        blackholed=f["handled"],
         **shaped,
     )
     # Every packet the router received went through one of its netem bands.
@@ -698,18 +704,29 @@ def _check(old, new, way, seconds, checks):
         problems.append(f"{ingress} packets entered the router, netem handled {handled}")
     # netem segments an aggregated skb after its loss draw: delayed counts
     # skbs, sent counts packets. Equal only when it saw single packets.
-    if not _near(d["delayed"], d["packets"] + d["qlen"]):
-        problems.append(f"netem delayed {d['delayed']} skbs but sent {d['packets']} packets")
-    if overflow:
+    skipped = []
+    if delayed is None:
+        skipped.append("aggregation check needs tc netem delayed")
+    elif not _near(delayed, d["packets"] + d["qlen"]):
+        problems.append(f"netem delayed {delayed} skbs but sent {d['packets']} packets")
+    if overflow is None:
+        skipped.append("queue overflow check needs tc netem dropped")
+        if not way.loss and d["drops"]:
+            problems.append(f"{d['drops']} drops on a lossless link")
+    elif overflow:
         problems.append(f"{overflow} packets overflowed the netem queue")
-    trials = d["delayed"] + d["dropped"]
-    tail = _loss_tail(trials, d["dropped"], way.loss)
-    cutoff = 1e-4 / checks / 2
-    if tail <= cutoff:
-        problems.append(
-            f"loss {d['dropped']}/{trials} outside profile {way.loss:.4%} "
-            f"(binomial tail {tail:.3g} <= {cutoff:.3g})"
-        )
+    if delayed is None or dropped is None:
+        skipped.append("random loss check needs tc netem delayed and dropped")
+        rows.update(drops=d["drops"], skipped=skipped)
+    else:
+        trials = delayed + dropped
+        tail = _loss_tail(trials, dropped, way.loss)
+        cutoff = 1e-4 / checks / 2
+        if tail <= cutoff:
+            problems.append(
+                f"loss {dropped}/{trials} outside profile {way.loss:.4%} "
+                f"(binomial tail {tail:.3g} <= {cutoff:.3g})"
+            )
     if way.rate_mbit and d["bytes"] * 8 / 1e6 > way.rate_mbit * 1.01 * seconds + 0.1:
         problems.append(f"{d['bytes']} bytes in {seconds:.1f} s exceed {way.rate_mbit} Mbit/s")
     return rows, problems
