@@ -243,7 +243,7 @@ fn names_first_differing_hop_frame_and_field() {
     assert_eq!(payload("relay-uploads", &data, 16), "session");
     assert_eq!(payload("outer-inner-1", &data, 2), "tenant");
     assert_eq!(
-        disk(b"volume\0\x04\0\0\0\0\0\0\0NR1U", 15).unwrap(),
+        disk(b"volume\0\x04\0\0\0\0\0\0\0NR2U", 15).unwrap(),
         "volume.magic"
     );
 }

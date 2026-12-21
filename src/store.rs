@@ -2,6 +2,7 @@
 //! workers. Only an upload that passes the last-byte gate can publish
 //! a version. Disk write failure disables storage, never delivery.
 mod catalog;
+mod data;
 mod format;
 #[cfg(fuzzing)]
 pub(crate) mod fuzz;
@@ -14,7 +15,7 @@ use crate::{
     RETENTION_SECS, Volume,
     dedup::{Base, MAX_BODY, MAX_PARTS, Name, Points, point_count, write_parts},
     ensure, invalid, is_fresh, now,
-    wire::Open,
+    wire::{LIT_PREFIX, Open},
 };
 use bytes::Bytes;
 use catalog::Catalog;
@@ -256,7 +257,9 @@ impl Store {
                 spans: vec![],
                 time: 0,
             },
-            lit: vec![],
+            lit: data::Record::default(),
+            tail: Default::default(),
+            consecutive: 0,
             failed: false,
         }))
     }
@@ -280,7 +283,11 @@ pub struct Write<'a> {
     store: &'a Store,
     base: Option<Reader>,
     v: Version,
-    lit: Vec<u8>,
+    lit: data::Record,
+    // COPY is absent from DATA. Only a base-dependent request needs a
+    // separate record prefix. Cold uploads borrow the reconstruction prefix.
+    tail: std::collections::VecDeque<u8>,
+    consecutive: usize,
     failed: bool,
 }
 
@@ -294,19 +301,55 @@ fn span(addr: Address, n: usize) -> Span {
 }
 
 impl Write<'_> {
-    pub fn append(&mut self, mut bytes: &[u8]) {
+    pub fn literal(&mut self, plain: &[u8], wire: &[u8], prefix: &[u8]) {
+        self.append_pieces(plain, Some(wire), prefix);
+    }
+
+    // Materialized COPY ranges and synthetic writes have no relay frame.
+    pub(crate) fn append(&mut self, bytes: &[u8]) {
+        self.append_pieces(bytes, None, &[]);
+    }
+
+    fn append_pieces(&mut self, mut bytes: &[u8], mut wire: Option<&[u8]>, prefix: &[u8]) {
+        use crate::dedup::{LIT_RAW, LIT_ZSTD, MAX_LITERAL};
+        let separate = self.v.base != Base::None || wire.is_none();
+        let limit = self.v.size.min(WINDOW);
         while !bytes.is_empty() && !self.failed {
-            if self.lit.capacity() == 0 {
-                self.lit.reserve_exact(self.v.size.min(WINDOW));
-            }
-            let n = bytes.len().min(WINDOW - self.lit.len());
+            let n = bytes.len().min(WINDOW - self.lit.raw).min(MAX_LITERAL);
             let mut s = span(Address::default(), n);
-            s.start = self.lit.len() as u32;
-            s.raw = 0; // resolved together with every other slice of this literal frame
+            s.start = self.lit.raw as u32;
+            s.raw = 0; // resolved together with every other slice of this record
             self.push(s);
-            self.lit.extend_from_slice(&bytes[..n]);
+            let plain = &bytes[..n];
+            // A split frame needs new payloads on both sides. After COPY
+            // or a cut, wait for the full wire prefix to be local again.
+            let packed = match wire {
+                Some([LIT_RAW, ..]) => Some(&[][..]),
+                Some([LIT_ZSTD, frame @ ..])
+                    if n == bytes.len() && prefix.len() <= self.consecutive =>
+                {
+                    Some(frame)
+                }
+                _ => None,
+            };
+            let dict = if separate {
+                self.tail.make_contiguous()
+            } else {
+                &prefix[prefix.len().saturating_sub(self.lit.raw)..]
+            };
+            if self.lit.raw + n > limit || self.lit.push(limit, plain, dict, packed).is_err() {
+                self.failed = true;
+                return;
+            }
+            if separate {
+                self.tail
+                    .drain(..(self.tail.len() + n).saturating_sub(LIT_PREFIX));
+                self.tail.extend(plain);
+            }
+            self.consecutive += n;
             bytes = &bytes[n..];
-            if self.lit.len() == WINDOW {
+            wire = wire.filter(|data| data.first() == Some(&LIT_RAW));
+            if self.lit.raw == WINDOW {
                 self.failed |= self.flush().is_err();
             }
         }
@@ -326,22 +369,24 @@ impl Write<'_> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.lit.is_empty() {
+        if self.lit.raw == 0 {
             return Ok(());
         }
-        let frame = frame(DATA, &self.lit)?;
+        self.lit.finish();
         let addr = {
             let mut log = self.store.log.lock().unwrap();
             let time = log.now();
-            log.append(&frame, time)?
+            log.append(&self.lit.bytes, time)?
         };
         for s in &mut self.v.spans {
             if s.raw == 0 {
                 s.addr = addr;
-                s.raw = self.lit.len() as u32;
+                s.raw = self.lit.raw as u32;
             }
         }
         self.lit.clear();
+        self.tail.clear();
+        self.consecutive = 0;
         Ok(())
     }
 
@@ -363,6 +408,7 @@ impl Write<'_> {
                 self.append(b);
             } else {
                 self.push(s);
+                self.consecutive = 0;
             }
             Ok(())
         })?;
@@ -393,6 +439,7 @@ impl Write<'_> {
             .is_some_and(|r| r.cache.read > self.v.size * 2);
         self.flush()?;
         drop(self.lit);
+        drop(self.tail);
         let mut layout = Cache::default();
         for &s in &self.v.spans {
             layout.visit(s);

@@ -14,7 +14,7 @@ fn backward_step_while_stopped_is_logged_at_start() {
         .unwrap()
         .as_secs();
     let last = now + 3600;
-    let mut volume = [&b"NR1U"[..], &old].concat();
+    let mut volume = [&b"NR2U"[..], &old].concat();
     volume.extend_from_slice(&last.to_le_bytes());
     volume.extend_from_slice(&0u32.to_le_bytes());
     std::fs::write(root.join("volume"), volume).unwrap();

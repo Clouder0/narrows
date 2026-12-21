@@ -165,7 +165,7 @@ fn torn_checkpoint_torn_tail_reopen_twice_and_ignore_orphan() {
     store.checkpoint().unwrap();
     let second = child(&store, &first, b"next", true);
     store.checkpoint().unwrap();
-    fs::write(dir.0.join("index.0"), b"NR1I").unwrap();
+    fs::write(dir.0.join("index.0"), b"NR2I").unwrap();
     let third = child(&store, &second, b"valid tail", true);
     let lost = child(&store, &third, b"torn", true);
     let log = store.log.lock().unwrap();
@@ -182,7 +182,7 @@ fn torn_checkpoint_torn_tail_reopen_twice_and_ignore_orphan() {
     let orphan = open(42, &body);
     let mut w = store.begin(&orphan).unwrap().unwrap();
     w.append(&body);
-    assert_eq!(w.lit.len(), 67);
+    assert_eq!(w.lit.raw, 67);
     drop(w);
     let last = child(&store, &third, b"after tear", true);
     drop(store);
@@ -519,9 +519,9 @@ fn hundred_mib_literal_and_copy_stay_windowed() {
     for _ in 0..100 {
         for chunk in block.chunks(crate::dedup::MAX_LITERAL) {
             write.append(chunk);
-            assert!(write.lit.capacity() <= WINDOW);
+            assert!(write.lit.bytes.capacity() <= HEADER + data::bound(WINDOW));
         }
-        assert!(write.lit.is_empty());
+        assert!(write.lit.raw == 0);
     }
     assert_eq!(write.commit().as_ref(), o.hash);
     let reply = store.best(&o).unwrap();
@@ -543,7 +543,7 @@ fn hundred_mib_literal_and_copy_stay_windowed() {
         })
         .unwrap();
     assert_eq!(copied, size);
-    assert!(write.lit.is_empty());
+    assert!(write.lit.raw == 0);
     assert_eq!(write.base.as_ref().unwrap().cache.seeks, 1);
     assert_eq!(write.commit().as_ref(), o.hash);
 }
@@ -591,8 +591,8 @@ fn contains_x(root: &Path, x: &[u8]) -> bool {
                 let (tag, n, raw) = header(cursor).unwrap();
                 let (record, rest) = cursor.split_at(HEADER + n);
                 check(record).unwrap();
-                if tag == DATA && raw > n {
-                    let bytes = zstd::bulk::decompress(&record[HEADER..], raw).unwrap();
+                if tag == DATA {
+                    let bytes = data::decode(&mut None, &record[HEADER..], raw).unwrap();
                     found |= memchr::memmem::find(&bytes, x).is_some();
                 }
                 cursor = rest;
@@ -629,7 +629,7 @@ fn volume_vector(root: &Path, name: &str) {
 impl Store {
     pub(crate) fn for_vectors() -> Self {
         let dir = Temp::create();
-        let mut volume = [&b"NR1U"[..], &crate::vectors::VOLUME].concat();
+        let mut volume = [&b"NR2U"[..], &crate::vectors::VOLUME].concat();
         volume.extend([0; 12]);
         fs::write(dir.0.join("volume"), volume).unwrap();
         let mut store = simulated(&dir.0, 0);
@@ -861,7 +861,7 @@ fn log_headers_need_a_known_tag_and_consistent_lengths() {
         (DATA, w, w, true),
         (0x1234_5678, 10, 10, false),
         (TOUCH, 0, 0, false),
-        (DATA, 11, 10, false),
+        (DATA, 13, 10, false),
         (DATA, 1, w + 1, false),
         (TOUCH, 5, 10, false),
     ] {
@@ -881,7 +881,7 @@ fn addresses_are_valid_only_inside_a_written_file() {
         offset,
         bytes,
     };
-    let full = (HEADER + WINDOW) as u32;
+    let full = (HEADER + data::bound(WINDOW)) as u32;
     for (addr, ok) in [
         (at(3, 0, HEADER as u32 + 1), true),
         (at(3, 0, full), true),
@@ -1046,4 +1046,31 @@ fn literal_appends_fill_each_window_exactly() {
         .map(|s| s.raw as usize)
         .collect();
     assert_eq!(raws, [WINDOW, WINDOW / 2]);
+}
+mod literals;
+
+impl Store {
+    // Every span of a version: its range in a DATA record decoded alone
+    // (fresh scratch, no window cache), and the record's literal payloads.
+    pub(crate) fn records_for_test(&self, tenant: i64, name: Name) -> Vec<(Bytes, Vec<Vec<u8>>)> {
+        use bytes::Buf;
+        let spans = self.access((tenant, name)).unwrap().unwrap().spans;
+        let mut out = vec![];
+        for s in spans {
+            let file = self.log.lock().unwrap().file(s.addr).unwrap();
+            let decoded = reader::load(&file, s.addr, DATA).unwrap();
+            let mut disk = vec![0; s.addr.bytes as usize];
+            file.read_exact_at(&mut disk, s.addr.offset as u64).unwrap();
+            let mut cursor = &disk[HEADER..];
+            let mut pieces = vec![];
+            while !cursor.is_empty() {
+                let len = (cursor.get_u16_le() & 0x7fff) as usize;
+                pieces.push(cursor[..len].to_vec());
+                cursor = &cursor[len..];
+            }
+            let range = decoded.slice(s.start as usize..(s.start + s.len) as usize);
+            out.push((range, pieces));
+        }
+        out
+    }
 }

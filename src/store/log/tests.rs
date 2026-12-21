@@ -43,3 +43,62 @@ fn volume_requires_exact_length_and_magic() {
         assert!(Log::discover_at(&dir.0, Some(100)).is_err());
     }
 }
+
+#[test]
+fn old_volume_or_log_invalidates_before_announcing_the_uuid() {
+    for old in ["volume", "log", "orphan"] {
+        let dir = Temp::create();
+        let store = Store::open(&dir.0).unwrap();
+        let uuid = store.volume;
+        let mut log = store.log.lock().unwrap();
+        let addr = log.append(&frame(DATA, b"old").unwrap(), now()).unwrap();
+        let path = log.path_for_test(addr.file).to_owned();
+        drop(log);
+        store.checkpoint().unwrap();
+        drop(store);
+        let volume = dir.0.join("volume");
+        if old == "volume" {
+            File::options()
+                .write(true)
+                .open(&volume)
+                .unwrap()
+                .write_all_at(b"NR1U", 0)
+                .unwrap();
+        } else {
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .write_all_at(b"NR1D", 4)
+                .unwrap();
+            if old == "orphan" {
+                fs::remove_file(&volume).unwrap();
+            }
+        }
+        let next = Store::open(&dir.0).unwrap();
+        assert_ne!(uuid, next.volume);
+        assert!(fs::read(&volume).unwrap().starts_with(b"NR2U"));
+        assert!(!path.exists() && !dir.0.join("index.1").exists());
+        assert_eq!(next.test_sequence(), 0);
+        let fresh = next.volume;
+        drop(next);
+        assert_eq!(Store::open(&dir.0).unwrap().volume, fresh);
+    }
+}
+
+#[test]
+fn old_record_in_an_nr2_tail_cannot_be_truncated_and_reused_under_the_same_uuid() {
+    let dir = Temp::create();
+    let store = Store::open(&dir.0).unwrap();
+    let uuid = store.volume;
+    let mut log = store.log.lock().unwrap();
+    log.append(&frame(DATA, b"new").unwrap(), now()).unwrap();
+    let old = u32::from_le_bytes(*b"NR1D");
+    log.append(&frame(old, b"old").unwrap(), now()).unwrap();
+    drop(log);
+    drop(store);
+    assert!(Store::open(&dir.0).is_err());
+    let next = Store::open(&dir.0).unwrap();
+    assert_ne!(uuid, next.volume);
+    assert!(next.log.lock().unwrap().segments.is_empty());
+}

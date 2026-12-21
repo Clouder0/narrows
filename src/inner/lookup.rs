@@ -120,3 +120,152 @@ async fn stale_name_returns_scoped_base_then_miss_without_upstream() {
         assert!(rx.uploads.is_empty() && data.try_recv().is_err() && replies.try_recv().is_err());
     }
 }
+
+// A JSON array of strings drawn from a small vocabulary, so that relay
+// literals match into their prefix as conversation text does, and so
+// that fingerprint parts can be COPYed.
+fn text(seed: u8, n: usize) -> Vec<String> {
+    const WORDS: [&str; 16] = [
+        "let", "match", "self", "bytes", "record", "frame", "prefix", "store", "fn", "return",
+        "Some", "None", "error", "window", "copy", "literal",
+    ];
+    let mut raw = vec![0; n * 700];
+    blake3::Hasher::new()
+        .update(&[seed])
+        .finalize_xof()
+        .fill(&mut raw);
+    raw.chunks(700)
+        .map(|c| {
+            c.iter()
+                .map(|b| WORDS[(b & 15) as usize])
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+// Send one relay-encoded upload as the outer would, within the window.
+// Return the relay's compressed literal payloads and the STORED name.
+async fn relay(
+    rx: &mut Receiver,
+    replies: &mut mpsc::Receiver<Frame>,
+    id: u64,
+    open: &Open,
+    body: &[u8],
+    plan: crate::dedup::Plan,
+) -> (Vec<Vec<u8>>, Bytes) {
+    // One chunk: every literal frame but the last is 16,383 bytes long.
+    let chunks = [Bytes::copy_from_slice(body)];
+    let upload = crate::upload::Upload::encode(id, open, &chunks, plan).unwrap();
+    rx.receive(Frame(OPEN, id, open.encode().unwrap()))
+        .within("OPEN")
+        .await
+        .unwrap();
+    let mut credit = INITIAL_WINDOW;
+    let mut others = vec![];
+    let mut frames = Frames::default();
+    let mut packed = vec![];
+    for block in upload.body {
+        frames.push(&block.bytes);
+        while let Some(frame) = frames.next().unwrap() {
+            let cost = crate::upload::piece_cost(&frame.2);
+            while credit < cost {
+                let f = replies.recv().within("a GRANT").await.unwrap();
+                match f.0 {
+                    GRANT => credit += u32::from_le_bytes(f.2[..4].try_into().unwrap()) as usize,
+                    _ => others.push(f),
+                }
+            }
+            credit -= cost;
+            if frame.0 == BODY && frame.2[0] == crate::dedup::LIT_ZSTD {
+                packed.push(frame.2[1..].to_vec());
+            }
+            rx.receive(frame).within("BODY").await.unwrap();
+        }
+    }
+    while others.len() < 2 {
+        others.push(crate::test_support::reply(replies).await);
+    }
+    let tags: Vec<_> = others.iter().map(|f| f.0).collect();
+    assert_eq!(tags, [READY, STORED]);
+    (packed, others.pop().unwrap().2)
+}
+
+// A cold upload keeps the relay's frames, re-compressing only those whose
+// prefix reaches into the previous record: two per 1 MiB boundary, one
+// of them split by it. Each record decodes alone. An edited body then
+// COPYs from it; a literal after COPY is re-compressed without COPY bytes.
+// A shorter prefix often encodes the same bytes, so store::tests::literals
+// pins which frames are re-encoded; this checks the real encoder and worker.
+#[tokio::test]
+async fn relay_frames_are_journaled_as_sent_and_each_record_decodes_alone() {
+    use crate::dedup::Plan;
+    let (target, mut requests, server) = crate::test_support::upstream(2).await;
+    let inner = Arc::new(Inner::new(vec![target]));
+    let (mut rx, _data, mut replies) = crate::test_support::receiver(inner.clone(), 64);
+    let mut strings = text(0, 790);
+    let body = serde_json::to_vec(&strings).unwrap();
+    assert!((3 << 20..4 << 20).contains(&body.len()));
+    let open = Open {
+        target: target.into(),
+        ..crate::test_support::open(1, &body)
+    };
+    let (packed, name) = relay(
+        &mut rx,
+        &mut replies,
+        1,
+        &open,
+        &body,
+        Plan::literal(body.len()),
+    )
+    .await;
+    assert_eq!(name.as_ref(), open.hash);
+    assert_eq!(requests.recv().within("upstream").await.unwrap(), body);
+    let records = inner.store.records_for_test(1, open.hash);
+    assert_eq!(records.len(), 4);
+    let mut kept = 0;
+    let mut joined = vec![];
+    for (range, pieces) in &records {
+        joined.extend_from_slice(range);
+        kept += pieces.iter().filter(|p| packed.contains(p)).count();
+    }
+    assert!(joined == body);
+    // 3 boundaries, each costing the frame it splits and the next one.
+    assert!(
+        packed.len() - kept <= 3 * 2,
+        "{kept} of {} frames",
+        packed.len()
+    );
+    assert!(inner.store.read(1, open.hash).unwrap() == body);
+
+    // Long enough to compress, against a wire prefix of COPYed bytes.
+    strings.insert(400, text(1, 1).remove(0));
+    let edited = serde_json::to_vec(&strings).unwrap();
+    let (hash, points, parts) =
+        crate::upload::scan(std::slice::from_ref(&Bytes::from(edited.clone()))).unwrap();
+    let plan = Plan::choose(
+        hash,
+        &parts,
+        Some((open.hash, crate::fingerprint(&body).unwrap())),
+        false,
+    );
+    assert!(matches!(plan.base, Base::Named { .. }) && plan.lit < 8000);
+    let next = Open {
+        hash,
+        points,
+        size: edited.len(),
+        base: plan.base,
+        ..open.clone()
+    };
+    let (_, name) = relay(&mut rx, &mut replies, 2, &next, &edited, plan).await;
+    assert_eq!(name.as_ref(), hash);
+    assert!(requests.recv().within("upstream").await.unwrap() == edited);
+    let joined: Vec<u8> = inner
+        .store
+        .records_for_test(1, hash)
+        .into_iter()
+        .flat_map(|(range, _)| range.to_vec())
+        .collect();
+    assert!(joined == edited);
+    server.abort();
+}

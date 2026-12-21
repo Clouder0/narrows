@@ -143,6 +143,13 @@ class BenchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 machine.journal(root, 2)
 
+            raw = struct.pack("<I4sII", 0, b"NR2D", 3, 1) + b"\x01\x80x"
+            path.write_bytes(raw + record(b"NR2V") + record(b"NR2T"))
+            self.assertEqual(machine.journal(root, 1), (36, 17))
+            path.write_bytes(raw + record(b"NR1V"))
+            with self.assertRaises(ValueError):
+                machine.journal(root, 1)
+
     def test_interleaved_data(self):
         def data(sid, block):
             return len(block).to_bytes(3) + struct.pack(">BBI", 0, 0, sid) + block

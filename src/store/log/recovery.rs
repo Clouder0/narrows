@@ -172,6 +172,12 @@ impl Log {
             if !read_exact(&mut reader, &mut buf)? {
                 break;
             }
+            if legacy(&buf[4..8]) {
+                // Discovery already announced the UUID. Force a new
+                // generation to acquire a fresh one before serving.
+                invalidate(&self.root, &self.dir)?;
+                return Err(invalid("mixed store versions, volume invalidated"));
+            }
             let Ok((_, len, _)) = header(&buf) else { break };
             buf.resize(HEADER + len, 0);
             let addr = Address {

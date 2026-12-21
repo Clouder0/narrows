@@ -307,3 +307,55 @@ link. The test allows 1,280 KiB above the warmed process, covering the
 96 KiB source window, 512 KiB metadata pool, 320 KiB in flight, and
 352 KiB of encoder and OPEN staging for this request. RSS includes
 allocator and runtime effects. Pool limits apply to live charges.
+
+## 9 · The journal keeps the relay's literal frames
+
+**What.** Store format NR2. A DATA record is still cut at 1 MiB of
+plaintext and covered by one CRC, but it is now a sequence of literal
+payloads, each with a little-endian u16 length (bit 15 marks a raw run).
+The worker appends a relay `LIT_ZSTD` frame as it arrived when the frame's
+whole 16 KiB wire prefix is literal bytes already in the same record. It
+compresses again, at level 1 against the record's own last ≤ 16 KiB, only
+where that does not hold: the frame a 1 MiB cut splits, the frame after
+it (a literal is at most 16,383 bytes and its prefix 16,384, so its prefix
+reaches into the previous record), a literal after COPY, and COPY bytes
+materialised near the span limit. `LIT_RAW` stays raw. A reader decodes
+a record alone, front to back, each payload with the last ≤ 16 KiB it has
+decoded as prefix, with the function the wire uses (`upload::decompress`).
+Compaction and relocation have only plaintext and compress it in 16 KiB
+pieces the same way. Verification does not change: the last-byte gate
+checks length and BLAKE3 on plaintext, and only a verified upload
+publishes. A record that does not decode is a read error, like a bad CRC.
+
+The magics of every log record, the volume and the checkpoints change
+from NR1 to NR2. A new inner that finds an NR1 volume record or a log
+whose first record is NR1 invalidates the store before announcing its
+UUID; an NR1 record later in a tail invalidates and fails recovery, so the
+next generation starts empty. An NR1 binary refuses an NR2 store
+(operations.md, Upgrade).
+
+**Why.** The worker spent about half of a cold upload's CPU on
+re-compressing the literals the relay had just compressed (1.9 ms/MB of
+3.6, T-478). Measured with `bench/profile/profile.py`, three ABABAB pairs
+on one load slot against 6b7b182b, worker ms/MB:
+
+| Shape | Before | After |
+|---|---|---|
+| upload (cold 32 MiB) | 3.45 / 3.14 / 3.11 | 1.52 / 1.73 / 1.74 |
+| hits (mostly COPY) | 1.60 / 1.44 / 1.43 | 1.49 / 1.36 / 1.51 |
+
+With `--perf`, the worker samples under `narrows::store`, zstd compression
+or `pwrite` went from 1.45 to 0.28 ms/MB on upload and stayed at
+0.64–0.67 ms/MB on hits, where literals follow COPY and are compressed
+again as before. The other roles did not change beyond the spread.
+
+**Cost.** Disk: `just bench quick` writes 1.0 % fewer journal bytes
+(4,109,647 → 4,068,961); a record of highly repetitive bytes is larger,
+because each 16 KiB piece carries its own frame (131,073 `x`: 26 → 164
+bytes). A literal after COPY is compressed on its own against at most
+16 KiB, not inside a 1 MiB frame, which costs a little more CPU per byte
+on hits (the zstd share of the worker rose within the spread). A record
+may be up to `data::bound` (raw + 4 × raw / 256 + 2 bytes) on disk. The
+writer holds one encoded record and, for based requests, a 16 KiB
+plaintext tail, no longer the plaintext record, inside `REBUILD`. An
+upgrade starts with an empty store.

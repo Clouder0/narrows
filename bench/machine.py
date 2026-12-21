@@ -118,6 +118,8 @@ def resources(pids, start, samples, n, relays):
 
 def journal(directory, n):
     # Count appended records, not fallocate capacity or page-cache writeback.
+    # The baseline binary can still be NR1. Every run has its own store.
+    magic = None
     total = versions = touches = 0
     for path in directory.glob("*.log"):
         with path.open("rb") as f:
@@ -125,15 +127,19 @@ def journal(directory, n):
                 if not any(header):
                     break
                 _, tag, length, raw = struct.unpack("<I4sII", header)
+                magic = magic or tag[:3]
+                kind = tag[3:]
+                limit = raw + 4 * (raw // 256) + 2 if tag == b"NR2D" else raw
                 require(
-                    tag in (b"NR1D", b"NR1V", b"NR1T") and 0 < length <= raw <= 1 << 20,
+                    magic in (b"NR1", b"NR2") and tag[:3] == magic and kind in (b"D", b"V", b"T")
+                    and 0 < raw <= 1 << 20 and 0 < length <= limit,
                     "bad journal record",
                 )
-                if tag == b"NR1T":
+                if kind == b"T":
                     touches += length + 16
                 else:
                     total += length + 16
-                versions += tag == b"NR1V"
+                versions += kind == b"V"
                 f.seek(length, 1)
     require(versions == n, "missing journal versions")
     return total, touches

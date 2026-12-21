@@ -305,6 +305,23 @@ Upgrade all roles at once:
 
 To roll back, do the same with the old binary.
 
+The store format changed after 0.1.0, from NR1 to NR2: the journal now
+keeps the relay's compressed literals. Across a store-format change:
+
+- Upgrade the inner by restarting it on the new binary. It empties an NR1
+  store itself when it starts, and logs `store format NR1 replaced by
+  NR2, volume invalidated new_volume=...`; the relays then drop their
+  hints for the old volume, and reuse comes back as clients send requests.
+- Roll back only after emptying the store. An older inner refuses an NR2
+  store: it logs `store open failed` and exits with `invalid volume
+  record`. Stop the inner, empty its store directory (step 3), then start
+  the old binary. The store is a cache of bases; nothing in it is needed
+  for correctness.
+
+The note below about rebuilt binaries of the same version does not cover
+binaries on either side of a store-format change, even when both report
+the same version: restart them as above.
+
 A rebuilt binary of the same version (for example with another allocator)
 does not need this: replace the file, send the inner a SIGHUP for a
 handover, and restart the relay and outer.

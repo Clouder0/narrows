@@ -1,14 +1,14 @@
-//! Log v1. All integers little endian. The CRC covers the header (except
-//! its CRC field) as well as the payload, including the verbatim fallback.
+//! Log v2. All integers little endian. The CRC covers the header (except
+//! its CRC field) as well as the payload, including the DATA literal headers.
 use super::*;
 use bytes::{Buf, BufMut};
 
 pub(super) const WINDOW: usize = 1 << 20;
 pub(super) const MAX_SPANS: usize = 8192;
 pub(super) const HEADER: usize = 16;
-pub(super) const DATA: u32 = u32::from_le_bytes(*b"NR1D");
-pub(super) const VERSION: u32 = u32::from_le_bytes(*b"NR1V");
-pub(super) const TOUCH: u32 = u32::from_le_bytes(*b"NR1T");
+pub(super) const DATA: u32 = u32::from_le_bytes(*b"NR2D");
+pub(super) const VERSION: u32 = u32::from_le_bytes(*b"NR2V");
+pub(super) const TOUCH: u32 = u32::from_le_bytes(*b"NR2T");
 pub(super) use crate::CRC;
 
 pub(super) fn frame(tag: u32, raw: &[u8]) -> io::Result<Vec<u8>> {
@@ -16,29 +16,24 @@ pub(super) fn frame(tag: u32, raw: &[u8]) -> io::Result<Vec<u8>> {
         !raw.is_empty() && raw.len() <= WINDOW,
         "invalid log payload size",
     )?;
-    let mut out = vec![0; HEADER];
-    let packed = if tag == DATA {
-        out.resize(HEADER + zstd::zstd_safe::compress_bound(raw.len()), 0);
-        // Level 1 beats 3 on both disk bytes and worker CPU for 1 MiB
-        // records of request literals (docs/design/uplink.md §6).
-        zstd::bulk::compress_to_buffer(raw, &mut out[HEADER..], 1)?
-    } else {
-        raw.len()
-    };
-    if packed >= raw.len() {
-        out.truncate(HEADER);
-        out.extend_from_slice(raw);
-    } else {
-        out.truncate(HEADER + packed);
+    if tag == DATA {
+        return data::encode(raw);
     }
+    let mut out = Vec::with_capacity(HEADER + raw.len());
+    out.resize(HEADER, 0);
+    out.extend_from_slice(raw);
+    seal(&mut out, tag, raw.len());
+    Ok(out)
+}
+
+pub(super) fn seal(out: &mut [u8], tag: u32, raw: usize) {
     let len = out.len() - HEADER;
     let mut fields = &mut out[4..HEADER];
     fields.put_u32_le(tag);
     fields.put_u32_le(len as u32);
-    fields.put_u32_le(raw.len() as u32);
+    fields.put_u32_le(raw as u32);
     let crc = CRC.checksum(&out[4..]);
     out[..4].copy_from_slice(&crc.to_le_bytes());
-    Ok(out)
 }
 
 pub(super) fn header(mut data: &[u8]) -> io::Result<(u32, usize, usize)> {
@@ -50,9 +45,12 @@ pub(super) fn header(mut data: &[u8]) -> io::Result<(u32, usize, usize)> {
     ensure(
         matches!(tag, DATA | VERSION | TOUCH)
             && len > 0
-            && len <= raw
-            && raw <= WINDOW
-            && (len == raw || tag == DATA),
+            && (1..=WINDOW).contains(&raw)
+            && if tag == DATA {
+                len <= data::bound(raw)
+            } else {
+                len == raw
+            },
         "invalid log frame tag or lengths",
     )?;
     Ok((tag, len, raw))
@@ -91,7 +89,7 @@ impl Address {
     }
     pub fn valid(self, ends: &log::Ends) -> bool {
         self.bytes > HEADER as u32
-            && self.bytes <= (HEADER + WINDOW) as u32
+            && self.bytes <= (HEADER + data::bound(WINDOW)) as u32
             && ends
                 .get(&self.file)
                 .is_some_and(|&end| self.end() <= end as u64)

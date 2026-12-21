@@ -69,7 +69,7 @@ thread_local! {
 // A prefix that starts with the dictionary magic number would be read as a
 // formatted dictionary: use a scoped context in raw prefix mode, as the
 // inner's Expansion does.
-fn compress(dict: &[u8], raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+pub(crate) fn compress(dict: &[u8], raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     out.reserve(zstd_safe::compress_bound(raw.len()));
     let result = if dict.starts_with(&zstd_safe::MAGIC_DICTIONARY.to_le_bytes()) {
         let mut ctx = lit_context();
@@ -457,23 +457,32 @@ impl Expansion {
         };
         self.decoded.resize(MAX_LITERAL + 1, LIT_RAW);
         let dst = &mut self.decoded[1..charge(data).min(MAX_LITERAL + 1)];
-        // usingDict auto-detects a formatted dictionary (8 bytes or more
-        // starting with its magic number; anything shorter is raw content).
-        // Such a magic number can also be arbitrary body data. Force raw
-        // prefix mode there, with a context scoped to this borrow.
-        let n = if prefix.starts_with(&zstd_safe::MAGIC_DICTIONARY.to_le_bytes()) {
-            let mut ctx = DCtx::default();
-            ctx.ref_prefix(prefix)
-                .map_err(|_| invalid("cannot set LIT decompression prefix"))?;
-            ctx.decompress(dst, frame)
-        } else {
-            self.ctx
-                .get_or_insert_default()
-                .decompress_using_dict(dst, frame, prefix)
-        }
-        .map_err(|_| invalid("LIT decompression failed"))?;
+        let n = decompress(&mut self.ctx, prefix, dst, frame)?;
         Ok(&self.decoded[..n + 1])
     }
+}
+
+// Disk and wire literals must interpret every prefix identically.
+pub(crate) fn decompress(
+    ctx: &mut Option<DCtx<'static>>,
+    prefix: &[u8],
+    dst: &mut [u8],
+    frame: &[u8],
+) -> io::Result<usize> {
+    // usingDict auto-detects a formatted dictionary (8 bytes or more
+    // starting with its magic number; anything shorter is raw content).
+    // Such a magic number can also be arbitrary body data. Force raw
+    // prefix mode there, with a context scoped to this borrow.
+    if prefix.starts_with(&zstd_safe::MAGIC_DICTIONARY.to_le_bytes()) {
+        let mut ctx = DCtx::default();
+        ctx.ref_prefix(prefix)
+            .map_err(|_| invalid("cannot set LIT decompression prefix"))?;
+        ctx.decompress(dst, frame)
+    } else {
+        ctx.get_or_insert_default()
+            .decompress_using_dict(dst, frame, prefix)
+    }
+    .map_err(|_| invalid("LIT decompression failed"))
 }
 
 #[cfg(test)]

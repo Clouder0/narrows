@@ -62,10 +62,13 @@ impl Gate {
 const BATCH: usize = 256 << 10;
 
 // Reserve before opening a version or entering the blocking pool. At
-// most one 1 MiB pread, two decoded windows (store::reader's cache),
-// one literal and packed frame, plus zstd contexts, both span tables and
+// most one pread and one encoded DATA (each <= 1041 KiB), two 1 MiB
+// decoded windows and, on COPY, a 16 KiB literal tail. No plaintext
+// record on upload. The balance covers zstd contexts, span tables and
 // BASE scanning scratch. Publication releases the reader and literals
-// before allocating compaction buffers.
+// before allocating compaction buffers. Not charged: the literal
+// compression context (about 117 KiB) that upload::compress keeps per
+// blocking thread until the thread exits, as the relay's threads do.
 const REBUILD: usize = 9 << 20;
 // HTTP/1 input (64 KiB), IR pending + old/new templates and header scratch
 // outlive the reader. Queued records pay separately until their last slice.
@@ -320,6 +323,9 @@ impl Rebuild {
             let Ok(op) = Op::decode(data) else {
                 return miss();
             };
+            if let Op::Lit(..) = op {
+                write.literal(&data[1..], &piece.data, prefix.make_contiguous());
+            }
             // Only the tail of a long COPY can be referenced by the next LIT.
             let mut skip = match op {
                 Op::Copy(_, n) => (n as usize).saturating_sub(LIT_PREFIX),
@@ -346,10 +352,7 @@ impl Rebuild {
                 Ok(())
             };
             let result = match op {
-                Op::Lit(..) => {
-                    write.append(&data[1..]);
-                    emit(&data[1..])
-                }
+                Op::Lit(..) => emit(&data[1..]),
                 Op::Copy(at, len) => write.copy(at, len, emit),
             };
             // Return the window once a quarter of it is consumed. A piece

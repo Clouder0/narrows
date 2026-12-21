@@ -51,7 +51,7 @@ impl Windows {
 #[derive(Default)]
 struct Scratch {
     input: Vec<u8>,
-    decoder: Option<zstd::bulk::Decompressor<'static>>,
+    decoder: Option<zstd::zstd_safe::DCtx<'static>>,
 }
 
 impl Scratch {
@@ -80,15 +80,10 @@ impl Scratch {
         }
         let (tag, raw) = check(buf)?;
         ensure(tag == expected, "unexpected log frame tag")?;
-        if raw + HEADER == buf.len() {
+        if tag != DATA {
             return Ok(Bytes::copy_from_slice(&buf[HEADER..]));
         }
-        let decoder = match &mut self.decoder {
-            Some(ctx) => ctx,
-            None => self.decoder.insert(zstd::bulk::Decompressor::new()?),
-        };
-        let mut decoded = Bytes::from(decoder.decompress(&buf[HEADER..], raw)?);
-        ensure(decoded.len() == raw, "invalid DATA decompressed length")?;
+        let mut decoded = data::decode(&mut self.decoder, &buf[HEADER..], raw)?;
         if let Some((store, tenant)) = reuse
             && let Some(charge) = store.reserve(size + raw)
         {

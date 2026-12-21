@@ -15,8 +15,8 @@ mod recovery;
 const FILE_BYTES: u64 = 256 << 20;
 const MAX_CHECKPOINT: u64 = 104 << 20;
 const CLOCK_TOLERANCE: u64 = 5;
-const VOLUME_MAGIC: &[u8; 4] = b"NR1U";
-const MAGIC: &[u8] = b"NR1I";
+const VOLUME_MAGIC: &[u8; 4] = b"NR2U";
+const MAGIC: &[u8] = b"NR2I";
 pub(super) type Ends = BTreeMap<u32, u32>;
 
 pub(super) struct Segment {
@@ -189,6 +189,10 @@ fn invalidate(root: &Path, dir: &File) -> io::Result<()> {
     dir.sync_all()
 }
 
+fn legacy(tag: &[u8]) -> bool {
+    matches!(tag, b"NR1D" | b"NR1V" | b"NR1T")
+}
+
 impl Log {
     pub fn discover(root: &Path) -> io::Result<(Volume, Self)> {
         Self::discover_at(root, None)
@@ -200,6 +204,9 @@ impl Log {
         if root.join("invalid").try_exists()? {
             invalidate(root, &dir)?;
         }
+        let record = fs::read(root.join("volume"));
+        let mut upgrade =
+            matches!(&record, Ok(bytes) if bytes.len() == 32 && bytes.starts_with(b"NR1U"));
         let mut segments = BTreeMap::new();
         let mut next = 0;
         let mut last = 0;
@@ -225,6 +232,13 @@ impl Log {
                 .map_err(|_| invalid("invalid log expiry"))?;
             let path = item.path();
             let file = OpenOptions::new().read(true).write(true).open(&path)?;
+            // A whole old segment must not hide below a checkpoint.
+            let mut tag = [0; 4];
+            match file.read_exact_at(&mut tag, 4) {
+                Ok(()) => upgrade |= legacy(&tag),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+                Err(e) => return Err(e),
+            }
             if time.is_none() {
                 last = last.max(file.metadata()?.mtime().max(0) as u64);
             }
@@ -248,19 +262,36 @@ impl Log {
                 "duplicate log file id",
             )?;
         }
-        let mut volume: Volume = match fs::read(root.join("volume")) {
-            Ok(bytes) => {
-                ensure(
-                    bytes.len() == 32 && bytes.starts_with(VOLUME_MAGIC),
-                    "invalid volume record",
-                )?;
-                let mut fields = &bytes[20..];
-                last = last.max(fields.get_u64_le());
-                next = next.max(fields.get_u32_le());
-                bytes[4..20].try_into().unwrap()
+        let mut volume: Volume = if upgrade {
+            segments.clear();
+            invalidate(root, &dir)?;
+            next = 0;
+            last = 0;
+            let volume = rand::random();
+            // An expected step on upgrade: the store refills from new uploads.
+            narrows_log!(
+                Event,
+                "store format NR1 replaced by NR2, volume invalidated new_volume={}",
+                uuid(&volume)
+            );
+            volume
+        } else {
+            match record {
+                Ok(bytes) => {
+                    ensure(
+                        bytes.len() == 32 && bytes.starts_with(VOLUME_MAGIC),
+                        "invalid volume record",
+                    )?;
+                    let mut fields = &bytes[20..];
+                    last = last.max(fields.get_u64_le());
+                    next = next.max(fields.get_u32_le());
+                    bytes[4..20].try_into().unwrap()
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound && segments.is_empty() => {
+                    rand::random()
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && segments.is_empty() => rand::random(),
-            Err(e) => return Err(e),
         };
         let current = time.unwrap_or_else(now);
         if last.saturating_sub(current) > CLOCK_TOLERANCE {
