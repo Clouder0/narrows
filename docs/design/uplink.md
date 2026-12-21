@@ -162,8 +162,8 @@ and journal records (1 MiB, no dictionary) now use zstd level 1 instead of 3.
 
 **Why.** Measured with one core of a load slot on 67 MB of bodies: narrows'
 bench transcripts (`bench/corpus`, shapes cc, codex and image, turns 0, 15
-and 31) and 40 synthetic bodies of production request sizes, which are random
-text over 16 letters. "Ratio" is output over input bytes.
+and 31) and 40 synthetic bodies sized to resemble production requests,
+which are random text over 16 letters. "Ratio" is output over input bytes.
 
 | Corpus | Relay literal level 3 → 1: ratio, ms/MB | Journal level 3 → 1: ratio, ms/MB |
 |---|---|---|

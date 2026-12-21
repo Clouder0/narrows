@@ -105,8 +105,9 @@ def symmetric(name, rtt_ms, loss=0.0, rate_mbit=None, jitter_ms=0.0):
 
 
 def _profiles():
-    # Named by RTT ms and loss %; host a is the first host of the link (the
-    # client). l4-prod follows a measured production link.
+    # Named by RTT ms and loss %; `there` runs from host a to host b.
+    # l4-prod models a symmetric 30 Mbit/s WAN with 75 ms RTT and 0.1% loss
+    # per direction.
     up10 = Profile("wan300-l1-up10", Way(150, 0, 0.01, 10), Way(150, 0, 0.01))
     table = [
         symmetric("lan", 1),

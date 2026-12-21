@@ -241,9 +241,8 @@ the hop. Removed: `refusal_max_seconds`, `small_upload_max_seconds` and
   follows one failure.
 - **D14. One global limit on failure lines.** Each process writes at most 20
   failure lines per second, and the next written line carries the number it
-  skipped (`suppressed=N`). At a few hundred failures per run
-  every failure is written. Under heavier overload the counters stay exact,
-  and the written lines are a sample. A sample can differ between hops, so a
+  skipped (`suppressed=N`). Above the per-second limit the counters stay
+  exact, and the written lines are a sample. A sample can differ between hops, so a
   given id may be missing on one host.
 
 Existing lifecycle lines stay. One line changes: a failed peer handshake

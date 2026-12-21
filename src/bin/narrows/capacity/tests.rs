@@ -88,9 +88,9 @@ fn generations_that_coexist_share_the_limit() {
         assert!(inner.total() + OVERHEAD <= limit, "{limit}");
         assert!(2 * Memory::new(None, Some(limit), 1).unwrap().bytes + OVERHEAD > limit);
     }
-    let beijing = Memory::new(None, Some(1638 * MIB), 2).unwrap();
-    assert_eq!(beijing.bytes, 755 * MIB);
-    assert!(beijing.refused("x").contains("2 times the difference"));
+    let capped = Memory::new(None, Some(1638 * MIB), 2).unwrap();
+    assert_eq!(capped.bytes, 755 * MIB);
+    assert!(capped.refused("x").contains("2 times the difference"));
 }
 
 // A MemoryHigh or slice
