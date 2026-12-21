@@ -45,3 +45,7 @@ Run `python3 -B bench/test_bench.py` for accounting checks and `python3 -B bench
 History for `1a5e8a3` used concurrent counter replay. New rows mark serial replay in `counter_replay` to stabilize compaction and stream IDs.
 
 Historical binary hashes are keyed by role (relay, outer, inner). New runs record the single narrows executable. Both use relay and wan for hop counters.
+
+### Per-role profile
+
+[profile/profile.py](profile/profile.py) runs one shape on a fresh loopback stack and prints each role's core-ms per MB of request body, per event and per request, with faults and context switches (the inner and its worker share one core and are counted per process): `upload` (cold 32 MiB bodies), `hits` (corpus sessions, mostly COPY), `small` (32 KiB), `long` (31 replies of 2,052 SSE events at once) and `sparse` (events mostly alone). Run it under the host load lock; compare builds by alternating `--bins` ABABAB. `--perf` reruns it under one `perf record` that samples only the measured window; build a frame-pointer copy for stacks (see the script's header). [profile/stacks.py](profile/stacks.py) then splits each role's samples into stages (kernel net, runtime, zstd, TLS, h2, hashing, copies and allocation). `--strace` counts syscalls over each process's lifetime. narrows makes itself non-dumpable, so both start the process rather than attach to it.
