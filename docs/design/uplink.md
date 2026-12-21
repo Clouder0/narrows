@@ -44,6 +44,20 @@ tenant at 20 MB/s). It passes there with the old 4 MiB connection window and
 stalls again with 24 uploads, so the deadlock existed in cc58a65 and 42b6fe0
 only made it reachable.
 
+**WAN writes.** The outer packs consecutive ready large turns into one
+h2 write. If uploads are still on a fallback lane after recovery, the
+batch ends before changing lanes. Skipping a tenant to fill the current
+lane would give other tenants another quantum ahead of it. A small
+upload waiting for its body prevents batching so that it can take the
+next turn as soon as its body arrives. Nothing waits to fill a batch.
+
+The batch fits inside the existing send window with a priority quantum
+left even after a maximum OPEN and CANCEL (see
+`large_batch_leaves_priority_credit_after_a_maximum_open_and_cancel`).
+The relay credits in §8 are unchanged. Pacing charges the entire batch,
+so a small upload arriving just after the write can wait for more bytes
+than with single-frame writes.
+
 ## 2 · Admission counts turns, and shares the deadline budget
 
 **What.** A large upload is admitted if the bytes sent before its first

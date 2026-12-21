@@ -523,3 +523,92 @@ fn a_turn_polls_only_uploads_that_were_woken() {
     // Each waiting upload was polled once, when it first had a turn.
     assert_eq!(polls.load(Relaxed), 100);
 }
+
+#[tokio::test(start_paused = true)]
+async fn large_batch_drains_ready_turns_on_one_lane_without_waiting_for_more() {
+    let mut q = Queue::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(3);
+    let mut large = job(1, 1, 500_000);
+    large.stream = stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed();
+    q.submit(1, large);
+    assert_eq!(batch(&mut q, [true; 2])[0].0, OPEN);
+    q.submit(2, job(2, 0, 500_000));
+    let start = Instant::now();
+    for byte in 1..=3 {
+        tx.try_send(Ok(Frame(BODY, 1, vec![byte].into()))).unwrap();
+    }
+    let sent = batch(&mut q, [true; 2]);
+    assert_eq!(sent.len(), 3);
+    for (i, frame) in sent.iter().enumerate() {
+        assert_eq!(
+            (frame.0, frame.1, &frame.2[..]),
+            (BODY, 1, &[i as u8 + 1][..])
+        );
+    }
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert_eq!(batch(&mut q, [true; 2])[0].1, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_batch_leaves_priority_credit_after_a_maximum_open_and_cancel() {
+    // Widest OPEN and CANCEL have 14 and 12 bytes of framing.
+    for (before, combined) in [(QUANTUM - 26, true), (QUANTUM - 25, false)] {
+        let mut q = Queue::default();
+        let mut first = job(1, 1, 500_000);
+        first.open = None;
+        let body = Frame(BODY, 1, vec![1; before - 4].into());
+        assert_eq!(body.len(), before);
+        first.stream = stream::iter([Ok(body)]).boxed();
+        q.submit(1, first);
+        let mut next = job(u64::MAX, 1, 500_000);
+        next.open = Some(Frame(OPEN, u64::MAX, vec![0; MAX_FRAME].into()));
+        next.cancelled = true;
+        q.submit(1, next);
+        let sent = batch(&mut q, [true; 2]);
+        assert_eq!(sent.len(), if combined { 3 } else { 1 });
+        assert!(sent.iter().map(Frame::len).sum::<usize>() + QUANTUM <= crate::outer::SEND_WINDOW);
+        let end = if combined {
+            &sent[1..]
+        } else {
+            &batch(&mut q, [true; 2])[..]
+        };
+        assert_eq!((end[0].0, end[1].0), (OPEN, CANCEL));
+    }
+}
+
+fn ready_body(id: u64, lane: usize, payload: usize) -> Job {
+    let mut upload = job(id, lane, 1);
+    upload.open = None;
+    upload.remaining = 8 << 20;
+    let data = Bytes::from(vec![1; payload]);
+    upload.stream = stream::repeat_with(move || Ok(Frame(BODY, id, data.clone()))).boxed();
+    upload
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_batches_preserve_byte_shares_after_lane_recovery() {
+    // An earlier upload is still on the fallback lane.
+    let mut q = Queue::default();
+    q.submit(1, ready_body(1, 1, 1000));
+    q.submit(2, ready_body(2, 0, MAX_BODY_FRAME - 4));
+    let mut served = [0usize; 2];
+    for _ in 0..64 {
+        for frame in batch(&mut q, [true; 2]) {
+            served[frame.1 as usize - 1] += frame.len();
+        }
+    }
+    assert!(served[0].abs_diff(served[1]) <= 2 * QUANTUM, "{served:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_small_body_limits_a_large_batch_to_one_turn() {
+    let mut q = Queue::default();
+    q.submit(1, ready_body(1, 1, 4000));
+    let mut small = job(2, 0, 500);
+    small.open = None;
+    small.stream = stream::pending().boxed();
+    q.submit(2, small);
+    let sent = batch(&mut q, [true; 2]);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1, 1);
+}

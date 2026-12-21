@@ -210,7 +210,13 @@ impl Class {
         }
         Some(job)
     }
-    fn emit(&mut self, cx: &mut Context<'_>, ready: [bool; 2], buf: &mut Vec<u8>) -> Option<usize> {
+    fn emit(
+        &mut self,
+        cx: &mut Context<'_>,
+        ready: [bool; 2],
+        batch_lane: Option<usize>,
+        buf: &mut Vec<u8>,
+    ) -> Option<usize> {
         let mut blocked = 0;
         while blocked < self.active.len() {
             let tenant_id = self.active[0];
@@ -224,22 +230,29 @@ impl Class {
             // Oldest first, skipping uploads whose relay body has not
             // arrived. A served upload moves behind its siblings.
             let offset = buf.len();
-            let served = a.jobs.iter_mut().enumerate().find_map(|(i, job)| {
-                let before = job.pending();
-                if !ready[job.lane] || !job.wake.flag.swap(false, Relaxed) {
+            let mut served = None;
+            for (i, job) in a.jobs.iter_mut().enumerate() {
+                // A fallback lane can still have uploads after recovery.
+                // Flush before their turn instead of rotating past them
+                // and refilling another tenant's deficit in this batch.
+                if batch_lane.is_some_and(|lane| lane != job.lane) {
                     return None;
                 }
+                if !ready[job.lane] || !job.wake.flag.swap(false, Relaxed) {
+                    continue;
+                }
+                let before = job.pending();
                 job.wake.scheduler.register(cx.waker());
                 let waker = futures_util::task::waker(job.wake.clone());
-                match job.poll(&mut Context::from_waker(&waker), buf, &mut self.marks) {
-                    Poll::Ready(done) => {
-                        // It may have another frame on its next turn.
-                        job.wake.set();
-                        Some((i, before, done))
-                    }
-                    Poll::Pending => None,
+                if let Poll::Ready(done) =
+                    job.poll(&mut Context::from_waker(&waker), buf, &mut self.marks)
+                {
+                    // It may have another frame on its next turn.
+                    job.wake.set();
+                    served = Some((i, before, done));
+                    break;
                 }
-            });
+            }
             if let Some((i, before, done)) = served {
                 let job = a.jobs.remove(i).unwrap();
                 let lane = job.lane;
@@ -501,7 +514,7 @@ impl Queue {
         // send window. Give large uploads owed credit the same credit threshold as small.
         let share = percent as isize;
         let owed = self.debt >= share * QUANTUM as isize;
-        if owed && let Some(lane) = self.large.emit(cx, ready, buf) {
+        if owed && let Some(lane) = self.large.emit(cx, ready, None, buf) {
             self.debt -= (100 - share) * buf.len() as isize;
             return Some(lane);
         }
@@ -509,7 +522,7 @@ impl Queue {
         let mut allowed = ready;
         let deadline = Instant::now() + FLUSH;
         while buf.len() < QUANTUM {
-            let Some(l) = self.small.emit(cx, allowed, buf) else {
+            let Some(l) = self.small.emit(cx, allowed, None, buf) else {
                 break;
             };
             lane = Some(l);
@@ -528,7 +541,21 @@ impl Queue {
             }
             return lane;
         }
-        let lane = self.large.emit(cx, large_ready, buf)?;
+        let lane = self.large.emit(cx, large_ready, None, buf)?;
+        // With no small backlog, spend more ready DRR turns on this lane.
+        // Stop at an OPEN or END (one timing mark as before). Leave a
+        // priority quantum even if the last turn is a cancelled OPEN.
+        let max_turn = Frame::encoded_len(u64::MAX, MAX_FRAME) + Frame::encoded_len(u64::MAX, 0);
+        // Also bound time under the scheduler lock for tiny frames.
+        while self.small.pending == 0
+            && self.large.marks.is_empty()
+            && buf.len() + max_turn + QUANTUM <= crate::outer::SEND_WINDOW
+            && Instant::now() < deadline
+        {
+            if self.large.emit(cx, large_ready, Some(lane), buf).is_none() {
+                break;
+            }
+        }
         self.debt = 0;
         Some(lane)
     }
