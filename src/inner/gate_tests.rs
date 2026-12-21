@@ -563,50 +563,10 @@ async fn full_copy_queue_waits_for_connect_then_bounds_writer_stalls() {
     assert_eq!(start.elapsed(), Duration::from_millis(10));
 }
 
-#[tokio::test(start_paused = true)]
-async fn writer_stalls_use_the_connected_address_or_tls_and_the_configured_limit() {
-    let mut inner = Inner::new(vec![]);
-    let (tx, _rx) = mpsc::channel(1);
-    tx.send(Bytes::from_static(b"ab"))
-        .within("tx.send(Bytes::from_static(b'ab'))")
-        .await
-        .unwrap();
-    let cancel = CancellationToken::new();
-    for (https, ip, ms) in [
-        (false, "10.0.0.1", 10),
-        (false, "::1", 10),
-        (false, "::ffff:192.168.1.25", 10),
-        (false, "203.0.113.7", 1000),
-        (true, "127.0.0.1", 1000),
-        (true, "2001:db8::1", 1000),
-    ] {
-        let limit = inner.upstream.write_budget(https, ip.parse().unwrap());
-        let mut budget = WriteBudget::Ready(limit);
-        let start = tokio::time::Instant::now();
-        assert!(matches!(
-            reserve_upstream(&tx, &cancel, &mut budget).await,
-            Err(Some(crate::reason::Reason::InnerUpstreamStall))
-        ));
-        assert_eq!(start.elapsed(), Duration::from_millis(ms));
-    }
-    inner.upstream = Upstream::new("275".parse().unwrap());
-    assert_eq!(
-        inner
-            .upstream
-            .write_budget(false, "203.0.113.7".parse().unwrap()),
-        Duration::from_millis(275)
-    );
-    assert_eq!(
-        inner
-            .upstream
-            .write_budget(false, "127.0.0.1".parse().unwrap()),
-        Duration::from_millis(10)
-    );
-}
-
-#[tokio::test]
-async fn plain_http_reports_connection_and_local_budget() {
-    let (addr, mut requests) = upstream().await;
+// Upload a small body to a plain-HTTP loopback upstream and return the
+// stall limit the writer was given once the connection was ready.
+async fn loopback_limit(upstream: Upstream) -> Duration {
+    let (addr, mut requests) = self::upstream().await;
     let open = Open {
         target: format!("http://localhost:{}", addr.port()).parse().unwrap(),
         path: "/v1/messages".parse().unwrap(),
@@ -616,19 +576,98 @@ async fn plain_http_reports_connection_and_local_budget() {
     let (out, _data) = mpsc::channel(8);
     let (connected, ready) = oneshot::channel();
     let budget = WaitingPool::new(crate::budget::InnerMemory::default().down);
-    let inner = Inner::new(vec![]);
-    let upstream = send_upstream(open, 1, rx, &out, &budget, inner.upstream, connected);
+    let request = send_upstream(open, 1, rx, &out, &budget, upstream, connected);
     let upload = async move {
         // No body can be consumed before HTTP setup signals the writer.
-        assert_eq!(ready.await.unwrap(), Duration::from_millis(10));
+        let limit = ready.await.unwrap();
         tx.send(Bytes::from_static(b"{}"))
             .within("tx.send(Bytes::from_static(b'{}'))")
             .await
             .unwrap();
+        limit
     };
-    let (sent, ()) = tokio::join!(upstream, upload);
+    let (sent, limit) = tokio::join!(request, upload);
     sent.unwrap();
     assert_eq!(requests.try_recv().unwrap(), "{}");
+    limit
+}
+
+// Push `items` through the rebuild's two-item queue as the rebuild does,
+// to a reader that takes two items, stops for `pause`, then takes the rest.
+// Returns how the writer ended and when, and how many items were read.
+async fn deliver_with_reader_pause(
+    limit: Duration,
+    items: usize,
+    pause: Duration,
+) -> ((Result<(), Option<crate::reason::Reason>>, Duration), usize) {
+    let (tx, mut rx) = mpsc::channel::<Bytes>(2);
+    let cancel = CancellationToken::new();
+    let reader = async move {
+        let mut taken = 0;
+        while let Some(_item) = rx.recv().await {
+            taken += 1;
+            if taken == 2 {
+                tokio::time::sleep(pause).await;
+            }
+        }
+        taken
+    };
+    let start = tokio::time::Instant::now();
+    let writer = async move {
+        let mut budget = WriteBudget::Ready(limit);
+        let sent = async {
+            for _ in 0..items {
+                match reserve_upstream(&tx, &cancel, &mut budget).await? {
+                    Some(permit) => permit.send(Bytes::from_static(b"piece")),
+                    None => return Err(None),
+                }
+            }
+            Ok(())
+        }
+        .await;
+        (sent, start.elapsed())
+    };
+    tokio::join!(writer, reader)
+}
+
+#[tokio::test]
+async fn a_loopback_upstream_that_pauses_mid_body_still_gets_the_whole_body() {
+    let limit = loopback_limit(Inner::new(vec![]).upstream).await;
+    assert_eq!(limit, Duration::from_secs(1));
+    // A Python GC pause or a descheduled reader on a private upstream.
+    tokio::time::pause();
+    let ((sent, _), taken) = deliver_with_reader_pause(limit, 8, Duration::from_millis(50))
+        .within("delivery past a 50 ms pause")
+        .await;
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!(taken, 8);
+}
+
+#[tokio::test]
+async fn writer_stalls_use_the_configured_limit_for_every_upstream() {
+    for ms in [1000, 275] {
+        let limit = loopback_limit(Upstream::new(std::num::NonZeroU32::new(ms).unwrap())).await;
+        assert_eq!(limit, Duration::from_millis(ms.into()));
+        // HTTPS and public peers take the same value: nothing but the
+        // configuration feeds the limit.
+        tokio::time::pause();
+        let ((sent, failed_at), taken) = deliver_with_reader_pause(limit, 8, 2 * limit)
+            .within("a reader stopped past the limit")
+            .await;
+        assert!(matches!(
+            sent,
+            Err(Some(crate::reason::Reason::InnerUpstreamStall))
+        ));
+        // Two items read, two queued: the fifth waits out the limit, and
+        // the writer gives up then, not when the reader resumes. The clock
+        // left real time mid-millisecond and timers round up to the next.
+        assert!(
+            failed_at >= limit && failed_at <= limit + Duration::from_millis(1),
+            "{failed_at:?}"
+        );
+        assert_eq!(taken, 4);
+        tokio::time::resume();
+    }
 }
 
 #[tokio::test]

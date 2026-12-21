@@ -31,7 +31,7 @@ pub struct WorkerConfig {
     /// The TOML list is required: it allows any target only as `["*"]`.
     #[serde(deserialize_with = "allowlist")]
     pub allowlist: Vec<SocketAddr>,
-    /// Writer stall limit for HTTPS or public peers, in milliseconds.
+    /// How long any upstream may stop reading a request body, in milliseconds.
     #[serde(default = "write_timeout")]
     pub upstream_write_ms: std::num::NonZeroU32,
 }

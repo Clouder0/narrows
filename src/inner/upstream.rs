@@ -24,7 +24,7 @@ pub(super) struct Upstream {
     pub(super) dial: Option<std::net::SocketAddr>,
     pub(super) tls: TlsConnector,
     pub(super) connect: Arc<crate::observe::Histogram>,
-    remote_write: Duration,
+    write_limit: Duration,
 }
 
 impl Upstream {
@@ -36,18 +36,18 @@ impl Upstream {
                 webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
             )),
             connect: Default::default(),
-            remote_write: Duration::from_millis(write_ms.get().into()),
+            write_limit: Duration::from_millis(write_ms.get().into()),
         }
     }
     pub(super) fn set_write_timeout(&mut self, ms: std::num::NonZeroU32) {
-        self.remote_write = Duration::from_millis(ms.get().into());
+        self.write_limit = Duration::from_millis(ms.get().into());
     }
-    pub(super) fn write_budget(&self, https: bool, peer: std::net::IpAddr) -> Duration {
-        if https || !crate::transport::private_address(peer) {
-            self.remote_write
-        } else {
-            Duration::from_millis(10)
-        }
+    /// How long the upstream may stop reading the request body, the same
+    /// for every upstream: the timer only tells a dead reader from a paused
+    /// one, and what a paused reader holds is bounded elsewhere (reader
+    /// permits, the work pool, the WAN window).
+    pub(super) fn write_limit(&self) -> Duration {
+        self.write_limit
     }
 }
 
@@ -83,7 +83,7 @@ pub(super) async fn reserve_upstream<'a>(
 ) -> Result<Option<mpsc::Permit<'a, Bytes>>, Option<Reason>> {
     // A single COPY can fill the queue before DNS/TCP/TLS completes.
     // Connect already has a deadline. Start timing stalls once the writer
-    // can consume HTTP bytes, using the actual peer for named targets.
+    // can consume HTTP bytes.
     let limit = match budget {
         WriteBudget::Ready(limit) => *limit,
         WriteBudget::Connecting(ready) => {
@@ -123,21 +123,16 @@ pub(super) async fn send_upstream(
     connected: oneshot::Sender<Duration>,
 ) -> Result<(), Reason> {
     let start = tokio::time::Instant::now();
-    let (socket, limit) = connect(&open, &upstream)
+    let socket = connect(&open, &upstream)
         .await
         .map_err(|_| Reason::InnerUpstreamConnect)?;
     upstream
         .connect
         .interval(start, tokio::time::Instant::now());
+    let _ = connected.send(upstream.write_limit());
     match socket {
-        Connected::Tls(stream) => {
-            let _ = connected.send(limit);
-            http1(*stream, open, id, rx, output, queued).await
-        }
-        Connected::Tcp(socket) => {
-            let _ = connected.send(limit);
-            http1(socket, open, id, rx, output, queued).await
-        }
+        Connected::Tls(stream) => http1(*stream, open, id, rx, output, queued).await,
+        Connected::Tcp(socket) => http1(socket, open, id, rx, output, queued).await,
     }
 }
 
@@ -147,7 +142,7 @@ enum Connected {
 }
 
 // DNS, TCP and TLS within one deadline: every failure is inner_upstream_connect.
-async fn connect(open: &Open, upstream: &Upstream) -> io::Result<(Connected, Duration)> {
+async fn connect(open: &Open, upstream: &Upstream) -> io::Result<Connected> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let host = open.target.host();
     let socket = tokio::time::timeout_at(deadline, async {
@@ -164,16 +159,15 @@ async fn connect(open: &Open, upstream: &Upstream) -> io::Result<(Connected, Dur
     socket.set_nodelay(true)?;
     // Abort a partial HTTP/1 body with RST, including over TLS.
     socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO))?;
-    let limit = upstream.write_budget(open.target.https(), socket.peer_addr()?.ip());
     if open.target.https() {
         let name = ServerName::try_from(host)
             .map_err(|_| invalid("invalid upstream TLS name"))?
             .to_owned();
         let stream =
             tokio::time::timeout_at(deadline, upstream.tls.connect(name, socket)).await??;
-        Ok((Connected::Tls(Box::new(stream)), limit))
+        Ok(Connected::Tls(Box::new(stream)))
     } else {
-        Ok((Connected::Tcp(socket), limit))
+        Ok(Connected::Tcp(socket))
     }
 }
 

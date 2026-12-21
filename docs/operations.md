@@ -455,7 +455,9 @@ request reaches the upstream.
   more bandwidth or less load helps.
 - `inner_recovering`: the inner's worker is starting or handing over.
 - `inner_upstream_stall`: the upstream stopped reading the request body
-  for longer than `upstream_write_ms`.
+  for longer than `upstream_write_ms` (default 1000 ms, the same for every
+  upstream). Pauses shorter than that, such as a garbage-collection pause
+  on the upstream, only slow the upload.
 - `inner_readers`: check `narrows_inner_readers` and the tenant on the
   failure line. A single tenant can fill its large-upload share at 14
   readers, well below the total of 32. See [reader shares](design/uplink.md#7--readers-of-large-uploads-by-tenant).

@@ -166,7 +166,7 @@ and one worker process; the worker owns the store.
 | --- | --- | --- | --- | --- |
 | `store` | path | required | restart | Existing directory for the store. Use a dedicated filesystem; see [Disk](#disk). The store holds request bodies, so make the directory private (mode 0700). |
 | `allowlist` | list of IP:port, or `["*"]` | required | live | Upstreams the inner may connect to. A target must match an entry exactly, so a target with a host name is refused. `["*"]` alone allows any target, including host names and cloud metadata addresses; the inner logs a warning at start. An empty list does not start. |
-| `upstream_write_ms` | integer ≥ 1 | 1000 | live | How long the upstream may stop reading the request body (TCP backpressure) before the inner fails the request. Applies to HTTPS targets and to plain HTTP at public addresses. Plain HTTP to a private address always gets 10 ms. |
+| `upstream_write_ms` | integer ≥ 1 | 1000 | live | How long the upstream may stop reading the request body (TCP backpressure) before the inner fails the request with `inner_upstream_stall`. The same for every upstream, HTTPS or plain HTTP, public or private. It only tells a dead reader from a paused one: a paused reader holds its reader slot and window credit, which are bounded on their own. |
 
 ### Inner `[compression]`
 
